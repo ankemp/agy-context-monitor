@@ -2519,6 +2519,144 @@ def test_backfill_preserves_multimodel_steps_on_explicit_conversation(tmp_path: 
     assert s_conv["billed_cost"] == pytest.approx(0.0075)
 
 
+def test_extract_parent_id_from_message_skips_system_sender():
+    from context_monitor.subagent import (
+        extract_parent_id_from_message,
+        extract_swarm_worker_role_from_message,
+        is_valid_subagent_id,
+    )
+
+    step0 = "[Message] timestamp=2026-11-29T02:31:03Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #1"
+    step1 = "[Message] timestamp=2026-11-29T02:31:03Z sender=94aa141b-ea37-4efb-98ea-c5e60e2a00d0 priority=MESSAGE_PRIORITY_HIGH content=You have just started. Your assignment (recorded on the board as #1 for @env-prop-dedup):"
+    assert extract_parent_id_from_message(step0) is None
+    assert extract_parent_id_from_message(step1) == "94aa141b-ea37-4efb-98ea-c5e60e2a00d0"
+    assert extract_swarm_worker_role_from_message(step1) == "env-prop-dedup"
+    assert extract_swarm_worker_role_from_message(step0) is None
+
+    for stop_word in ("system", "coordinator", "scheduler", "timer", "user"):
+        assert is_valid_subagent_id(stop_word) is False
+        msg = f"[Message] timestamp=2026-11-29T02:31:03Z sender={stop_word} content=hello"
+        assert extract_parent_id_from_message(msg) is None
+
+    combined = f"{step0}\n{step1}"
+    assert extract_parent_id_from_message(combined) == "94aa141b-ea37-4efb-98ea-c5e60e2a00d0"
+
+
+def test_swarm_tool_call_and_output_parsing():
+    from context_monitor.subagent import (
+        extract_swarm_specs,
+        is_swarm_add_tool_call,
+        is_swarm_dispatch_output,
+        parse_swarm_add_output,
+    )
+
+    add_args = {"action": '"add"', "name": '"env-prop-dedup"', "workspace": '"share"'}
+    assert is_swarm_add_tool_call("swarm", add_args) is True
+    assert is_swarm_add_tool_call("swarm", {"action": '"status"'}) is False
+    assert is_swarm_add_tool_call("swarm", {"action": '"kill"', "name": '"env-prop-dedup"'}) is False
+    assert is_swarm_add_tool_call("swarm", None) is False
+    assert is_swarm_add_tool_call("invoke_subagent", add_args) is False
+
+    specs = extract_swarm_specs(add_args)
+    assert specs == [{
+        "role": "env-prop-dedup", "type": "worker", "model": "inherit",
+        "Role": "env-prop-dedup", "TypeName": "worker", "Model": "inherit",
+    }]
+
+    sharded = extract_swarm_specs({"action": '"add"', "name": '"lint"', "n": "2", "model": '"gemini-4-hydrogen-xhigh"'})
+    assert [s["role"] for s in sharded] == ["lint-1", "lint-2"]
+    assert all(s["model"] == "gemini-4-hydrogen-xhigh" for s in sharded)
+
+    tasks_specs = extract_swarm_specs({"action": '"add"', "name": '"fix"', "tasks": '["a.py", "b.py"]'})
+    assert [s["role"] for s in tasks_specs] == ["fix-1", "fix-2"]
+
+    output = (
+        "Created At: 2026-11-28T20:30:36-06:00\nCompleted At: 2026-11-28T20:31:00-06:00\n"
+        '{"status":"added","name":"env-prop-dedup","model":"gemini-4-hydrogen-xhigh",'
+        '"model_display_name":"Gemini 4 Hydrogen (XHigh)",'
+        '"conversation_id":"ad49d928-156b-476e-bb15-ac5de2b605bd"}'
+    )
+    assert is_swarm_dispatch_output("swarm", output) is True
+    assert is_swarm_dispatch_output("swarm", '{"status":"killed","name":"env-prop-dedup"}') is False
+    assert is_swarm_dispatch_output("swarm", "Encountered error in step execution: name is required") is False
+    assert is_swarm_dispatch_output(None, f"File Path: foo.json\n{output}") is False
+    assert is_swarm_dispatch_output("", output) is True
+
+    parsed = parse_swarm_add_output(output)
+    assert parsed == [{
+        "id": "ad49d928-156b-476e-bb15-ac5de2b605bd",
+        "role": "env-prop-dedup",
+        "type": "worker",
+        "model": "Gemini 4 Hydrogen (XHigh)",
+    }]
+
+    multi_output = json.dumps({
+        "status": "added",
+        "workers": [
+            {"name": "lint-1", "conversation_id": "11111111-1111-1111-1111-111111111111", "model": "gemini-4-hydrogen-xhigh"},
+            {"name": "lint-2", "conversation_id": "22222222-2222-2222-2222-222222222222"},
+            {"name": "lint-1-dup", "conversation_id": "11111111-1111-1111-1111-111111111111"},
+            {"name": "bad-id", "conversation_id": "system"},
+        ],
+    })
+    assert parse_swarm_add_output(multi_output) == [
+        {
+            "id": "11111111-1111-1111-1111-111111111111",
+            "role": "lint-1",
+            "type": "worker",
+            "model": "gemini-4-hydrogen-xhigh",
+        },
+        {
+            "id": "22222222-2222-2222-2222-222222222222",
+            "role": "lint-2",
+            "type": "worker",
+            "model": "inherit",
+        },
+    ]
+    assert parse_swarm_add_output('{"status":"killed","conversation_id":"11111111-1111-1111-1111-111111111111"}') == []
+
+
+def test_discover_brain_dispatched_subagents(tmp_path):
+    from context_monitor.subagent import discover_brain_dispatched_subagents
+
+    coord_id = "94aa141b-ea37-4efb-98ea-c5e60e2a00d0"
+    w1_id = "ad49d928-156b-476e-bb15-ac5de2b605bd"
+    w2_id = "100e2bb7-7a3f-469a-a34e-d5bacf0dcd4b"
+    sys_dir = tmp_path / ".system_generated"
+    (sys_dir / "subagents").mkdir(parents=True)
+    (sys_dir / "swarm").mkdir(parents=True)
+
+    (sys_dir / "subagents" / f"{w1_id}.json").write_text(
+        json.dumps({
+            "conversationId": w1_id,
+            "subagentDescriptor": {"typeName": "worker", "role": "Swarm Worker (env-prop-dedup)"},
+            "spawnStepIndex": 173,
+        }),
+        encoding="utf-8",
+    )
+    (sys_dir / "subagents" / "corrupt.json").write_text("{not valid json", encoding="utf-8")
+    (sys_dir / "swarm" / "members.json").write_text(
+        json.dumps({
+            "members": {
+                "coordinator": {"conversation_id": coord_id, "role": "coordinator", "model": "gemini-4-hydrogen-xhigh"},
+                "env-prop-dedup": {"conversation_id": w1_id, "role": "worker", "model": "gemini-4-hydrogen-xhigh"},
+                "audio-synth-split": {"conversation_id": w2_id, "role": "worker", "model": "gemini-4-hydrogen-xhigh"},
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    found = {d["id"]: d for d in discover_brain_dispatched_subagents(tmp_path, coord_id)}
+    assert set(found.keys()) == {w1_id, w2_id}
+    assert coord_id not in found
+    assert found[w1_id]["step_index"] == 173
+    assert found[w1_id]["model"] == "gemini-4-hydrogen-xhigh"
+    assert found[w1_id]["role"] == "env-prop-dedup"
+    assert found[w2_id]["role"] == "audio-synth-split"
+    assert found[w2_id]["type"] == "worker"
+    assert discover_brain_dispatched_subagents(tmp_path / "missing", coord_id) == []
+
+
 if __name__ == "__main__":
     unittest.main()
 

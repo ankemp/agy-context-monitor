@@ -21,13 +21,20 @@ __all__ = [
     "SUBAGENT_STOP_WORDS",
     "apply_native_step_models_fallback",
     "apply_step_model_switch",
+    "discover_brain_dispatched_subagents",
     "extract_invoked_subagent_ids",
     "extract_native_step_models",
+    "extract_parent_id_from_message",
     "extract_subagent_specs",
+    "extract_swarm_specs",
+    "extract_swarm_worker_role_from_message",
     "is_manage_subagents_output",
     "is_subagent_dispatch_output",
+    "is_swarm_add_tool_call",
+    "is_swarm_dispatch_output",
     "is_valid_subagent_id",
     "parse_manage_subagents_output",
+    "parse_swarm_add_output",
     "upsert_dispatched_subagent_stubs",
 ]
 
@@ -44,6 +51,7 @@ SUBAGENT_STOP_WORDS: set[str] = {
     "context", "directory", "logs", "dbs", "analytics", "echoes", "shim",
     "assertions", "discovers", "subagents", "subagent", "conversation",
     "conversations", "conversationid",
+    "system", "coordinator", "scheduler", "timer", "user",
 }
 
 _UUID_RE = re.compile(
@@ -295,6 +303,38 @@ def is_valid_subagent_id(cid: str) -> bool:
     if _HYPHENATED_ID_RE.match(clean):
         return True
     return False
+
+
+_MESSAGE_SENDER_RE = re.compile(
+    r"\[Message\]\s+timestamp=[^\s]+\s+sender=([a-zA-Z0-9_\-]+)"
+)
+_SWARM_ROLE_RE = re.compile(
+    r"\(recorded on the board as #\d+ for @([a-zA-Z0-9_\-]+)\)"
+)
+
+
+def extract_parent_id_from_message(content: str) -> str | None:
+    """
+    Extracts the first valid parent conversation ID from `[Message] ... sender=<id>` headers.
+    Skips non-conversation senders (e.g., `system`, `coordinator`, `scheduler`) via `is_valid_subagent_id`.
+    """
+    if not content or not isinstance(content, str):
+        return None
+    for match in _MESSAGE_SENDER_RE.finditer(content):
+        cand = match.group(1).strip()
+        if is_valid_subagent_id(cand):
+            return cand
+    return None
+
+
+def extract_swarm_worker_role_from_message(content: str) -> str | None:
+    """
+    Extracts the `@<role>` handle from a swarm worker's initial board assignment header.
+    """
+    if not content or not isinstance(content, str):
+        return None
+    match = _SWARM_ROLE_RE.search(content)
+    return match.group(1) if match else None
 
 
 def is_subagent_dispatch_output(tool_name: str | None, content: str | None) -> bool:
@@ -609,6 +649,329 @@ def parse_manage_subagents_output(content: str) -> list[dict[str, str]]:
             )
 
     return results
+
+
+def is_swarm_add_tool_call(
+    tool_name: str | None, tc_args: dict[str, Any] | None
+) -> bool:
+    """Returns True when the tool call is a `swarm(action="add")` dispatch."""
+    return (
+        tool_name == "swarm"
+        and isinstance(tc_args, dict)
+        and _clean_arg_str(tc_args.get("action")).lower() == "add"
+    )
+
+
+def extract_swarm_specs(tc_args: dict[str, Any]) -> list[dict[str, str]]:
+    """
+    Extracts normalized worker specs from `swarm(action="add")` tool arguments.
+    Supports single workers as well as `n` and `tasks` sharded dispatches (`<name>-1..k`).
+    """
+    if not isinstance(tc_args, dict):
+        return []
+
+    name = _clean_arg_str(tc_args.get("name")) or "Swarm Worker"
+    model = _clean_arg_str(tc_args.get("model")) or "inherit"
+
+    roles: list[str] = []
+    tasks_raw = tc_args.get("tasks")
+    tasks_list: list[Any] = []
+    if isinstance(tasks_raw, list):
+        tasks_list = tasks_raw
+    elif isinstance(tasks_raw, str):
+        s = _clean_arg_str(tasks_raw)
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, str):
+                parsed = json.loads(parsed)
+            if isinstance(parsed, list):
+                tasks_list = parsed
+        except Exception:
+            pass
+
+    if tasks_list:
+        roles = [f"{name}-{idx}" for idx in range(1, len(tasks_list) + 1)]
+    else:
+        n_val = 1
+        n_raw = tc_args.get("n")
+        if isinstance(n_raw, int) and not isinstance(n_raw, bool):
+            n_val = n_raw
+        elif n_raw is not None:
+            try:
+                n_val = int(_clean_arg_str(n_raw))
+            except (TypeError, ValueError):
+                n_val = 1
+        roles = (
+            [f"{name}-{idx}" for idx in range(1, n_val + 1)]
+            if n_val > 1
+            else [name]
+        )
+
+    return [
+        {
+            "role": role,
+            "type": "worker",
+            "model": model,
+            "Role": role,
+            "TypeName": "worker",
+            "Model": model,
+        }
+        for role in roles
+    ]
+
+
+def is_swarm_dispatch_output(
+    tool_name: str | None, content: str | None
+) -> bool:
+    """
+    Determines whether a tool output represents a successful `swarm(action="add")` dispatch.
+    Rejects error messages, killed/non-add outputs, and file/command output sentinels.
+    """
+    if not content or not isinstance(content, str):
+        return False
+    if (
+        "Encountered error" in content
+        or "Showing lines " in content
+        or "File Path:" in content
+        or "Command exited with code" in content
+    ):
+        return False
+    if tool_name:
+        return tool_name == "swarm" and "added" in content
+    return "conversation_id" in content and "added" in content
+
+
+def _extract_swarm_worker_entry(
+    item: dict[str, Any], default_model: str = "inherit"
+) -> dict[str, str] | None:
+    """Extracts a validated swarm worker record from a decoded JSON object."""
+    status = _clean_arg_str(item.get("status")).lower()
+    if status and status != "added":
+        return None
+    cid = _clean_arg_str(
+        item.get("conversation_id") or item.get("conversationId") or item.get("id") or ""
+    )
+    if not cid or not is_valid_subagent_id(cid):
+        return None
+    role = (
+        _clean_arg_str(item.get("name") or item.get("role") or item.get("Role") or "")
+        or "Swarm Worker"
+    )
+    model = (
+        _clean_arg_str(
+            item.get("model_display_name")
+            or item.get("modelDisplayName")
+            or item.get("model")
+            or item.get("Model")
+            or ""
+        )
+        or default_model
+        or "inherit"
+    )
+    return {
+        "id": cid,
+        "role": role,
+        "type": "worker",
+        "model": model,
+    }
+
+
+def parse_swarm_add_output(content: str) -> list[dict[str, str]]:
+    """
+    Parses JSON payloads from `swarm(action="add")` tool output using a `raw_decode` scan.
+    Supports single-worker dicts and multi-worker (`workers`/`members`/`added`) lists,
+    preferring `model_display_name` over `model` and deduplicating validated IDs in order.
+    """
+    if not content or not isinstance(content, str):
+        return []
+
+    payloads: list[Any] = []
+    decoder = json.JSONDecoder()
+    idx = 0
+    length = len(content)
+    while idx < length:
+        if content[idx] in "{[":
+            try:
+                obj, end_idx = decoder.raw_decode(content, idx)
+                payloads.append(obj)
+                idx = end_idx
+                continue
+            except ValueError:
+                pass
+        idx += 1
+
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add_entry(entry: dict[str, str] | None) -> None:
+        if entry and entry["id"] not in seen:
+            seen.add(entry["id"])
+            results.append(entry)
+
+    for obj in payloads:
+        if isinstance(obj, dict):
+            obj_status = _clean_arg_str(obj.get("status")).lower()
+            if obj_status and obj_status != "added":
+                continue
+            parent_model = (
+                _clean_arg_str(
+                    obj.get("model_display_name")
+                    or obj.get("modelDisplayName")
+                    or obj.get("model")
+                    or obj.get("Model")
+                    or ""
+                )
+                or "inherit"
+            )
+            found_nested = False
+            for list_key in ("workers", "members", "added"):
+                nested = obj.get(list_key)
+                if isinstance(nested, list):
+                    found_nested = True
+                    for item in nested:
+                        if isinstance(item, dict):
+                            _add_entry(
+                                _extract_swarm_worker_entry(
+                                    item, default_model=parent_model
+                                )
+                            )
+            if not found_nested:
+                _add_entry(
+                    _extract_swarm_worker_entry(obj, default_model=parent_model)
+                )
+        elif isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, dict):
+                    _add_entry(_extract_swarm_worker_entry(item))
+
+    return results
+
+
+def discover_brain_dispatched_subagents(
+    brain_conv_dir: Path, parent_id: str
+) -> list[dict[str, Any]]:
+    """
+    Discovers dispatched subagents and swarm workers from `<brain_conv_dir>/.system_generated/`
+    (`subagents/*.json` and `swarm/members.json`), merging roster roles, models, and spawn step indices.
+    """
+    base_dir = Path(brain_conv_dir)
+    sys_dir = base_dir / ".system_generated"
+    discovered: dict[str, dict[str, Any]] = {}
+
+    subagents_dir = sys_dir / "subagents"
+    try:
+        if subagents_dir.is_dir():
+            for json_path in sorted(subagents_dir.glob("*.json")):
+                try:
+                    data = json.loads(json_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                cid = _clean_arg_str(
+                    data.get("conversationId")
+                    or data.get("conversation_id")
+                    or data.get("id")
+                    or ""
+                )
+                if not cid or cid == parent_id or not is_valid_subagent_id(cid):
+                    continue
+                desc = data.get("subagentDescriptor")
+                if not isinstance(desc, dict):
+                    desc = {}
+                role = (
+                    _clean_arg_str(desc.get("role") or data.get("role") or "")
+                    or "Autonomous Worker"
+                )
+                if role.lower() == "coordinator":
+                    continue
+                sub_type = (
+                    _clean_arg_str(
+                        desc.get("typeName")
+                        or desc.get("type")
+                        or data.get("type")
+                        or ""
+                    )
+                    or "self"
+                )
+                model = (
+                    _clean_arg_str(desc.get("model") or data.get("model") or "")
+                    or "inherit"
+                )
+                step_idx = data.get("spawnStepIndex")
+                if not isinstance(step_idx, int) or isinstance(step_idx, bool):
+                    step_idx = None
+                discovered[cid] = {
+                    "id": cid,
+                    "role": role,
+                    "type": sub_type,
+                    "model": model,
+                    "step_index": step_idx,
+                }
+    except OSError:
+        pass
+
+    members_path = sys_dir / "swarm" / "members.json"
+    try:
+        if members_path.is_file():
+            mdata = json.loads(members_path.read_text(encoding="utf-8"))
+            members = (
+                mdata.get("members")
+                if isinstance(mdata, dict) and isinstance(mdata.get("members"), dict)
+                else (mdata if isinstance(mdata, dict) else {})
+            )
+            for member_name, info in members.items():
+                if not isinstance(info, dict):
+                    continue
+                cid = _clean_arg_str(
+                    info.get("conversation_id")
+                    or info.get("conversationId")
+                    or info.get("id")
+                    or ""
+                )
+                info_role = _clean_arg_str(info.get("role") or "")
+                clean_name = _clean_arg_str(member_name)
+                if (
+                    not cid
+                    or cid == parent_id
+                    or info_role.lower() == "coordinator"
+                    or clean_name.lower() == "coordinator"
+                    or not is_valid_subagent_id(cid)
+                ):
+                    continue
+                role = clean_name or info_role or "Swarm Worker"
+                sub_type = (
+                    _clean_arg_str(info.get("type") or info.get("typeName") or "")
+                    or (info_role if info_role else "worker")
+                )
+                model = (
+                    _clean_arg_str(
+                        info.get("model_display_name") or info.get("model") or ""
+                    )
+                    or "inherit"
+                )
+                if cid in discovered:
+                    existing = discovered[cid]
+                    existing["role"] = role
+                    if sub_type:
+                        existing["type"] = sub_type
+                    if model and model != "inherit":
+                        existing["model"] = model
+                else:
+                    step_idx = info.get("spawnStepIndex")
+                    if not isinstance(step_idx, int) or isinstance(step_idx, bool):
+                        step_idx = None
+                    discovered[cid] = {
+                        "id": cid,
+                        "role": role,
+                        "type": sub_type,
+                        "model": model,
+                        "step_index": step_idx,
+                    }
+    except (OSError, ValueError):
+        pass
+
+    return list(discovered.values())
 
 
 def apply_step_model_switch(
