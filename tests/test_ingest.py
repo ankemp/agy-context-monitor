@@ -1705,3 +1705,479 @@ def test_sync_to_sqlite_existing_multimodel_fallback_does_not_write_arrow_to_ste
     # Step 2 billed at Hydrogen rates ($1.50/M in + $7.50/M out = $0.009)
     assert step_rows[1]["billed_cost"] == pytest.approx(0.009)
 
+
+def test_ingest_swarm_worker_before_coordinator_creates_parent_stub_and_persists(
+    tmp_path: Path,
+):
+    """Verifies swarm worker ingested before coordinator skips sender=system, creates 0-step parent stub, and persists."""
+    db_file = tmp_path / "test_swarm_order.db"
+    init_db(db_file)
+    convs_dir = tmp_path / "conversations"
+    convs_dir.mkdir(parents=True)
+
+    coord_id = "94aa141b-ea37-4efb-98ea-c5e60e2a00d0"
+    worker_id = "ad49d928-156b-476e-bb15-ac5de2b605bd"
+
+    worker_dir = tmp_path / "brain" / worker_id / ".system_generated" / "logs"
+    worker_dir.mkdir(parents=True)
+    worker_t = worker_dir / "transcript.jsonl"
+    worker_t.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-11-29T02:31:03Z",
+                "content": (
+                    "[Message] timestamp=2026-11-29T02:31:03Z sender=system "
+                    "priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #1"
+                ),
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 1,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-11-29T02:31:03Z",
+                "content": (
+                    f"[Message] timestamp=2026-11-29T02:31:03Z sender={coord_id} "
+                    "priority=MESSAGE_PRIORITY_HIGH content=You have just started. "
+                    "Your assignment (recorded on the board as #1 for @env-prop-dedup):"
+                ),
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-29T02:31:20Z",
+                "model": "gemini-4-hydrogen-xhigh",
+                "content": "Completed the deduplication work.",
+                "input_tokens": 40000,
+                "cache_read_tokens": 10000,
+                "output_tokens": 1000,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    worker_analysis = analyze_transcript(
+        worker_t,
+        initial_model="Gemini 4 Hydrogen (XHigh)",
+        cid=worker_id,
+        conversations_dir=convs_dir,
+    )
+    assert worker_analysis["parent_id"] == coord_id
+    assert worker_analysis["subagent_role"] == "env-prop-dedup"
+    assert worker_analysis["subagent_type"] == "worker"
+    assert worker_analysis["billed_cost"] > 0
+
+    sync_to_sqlite(
+        worker_id,
+        worker_analysis["latest_model"],
+        worker_analysis,
+        attach_profile=False,
+        db_path=db_file,
+        conversations_dir=convs_dir,
+    )
+
+    with get_db_connection(db_file) as conn:
+        w_row = conn.execute(
+            "SELECT parent_id, root_id, depth, subagent_role, subagent_type, billed_cost, total_steps FROM conversations WHERE id = ?",
+            (worker_id,),
+        ).fetchone()
+        p_stub = conn.execute(
+            "SELECT id, total_steps, billed_cost FROM conversations WHERE id = ?",
+            (coord_id,),
+        ).fetchone()
+        w_steps = conn.execute(
+            "SELECT COUNT(*) FROM steps WHERE conversation_id = ?", (worker_id,)
+        ).fetchone()[0]
+
+    assert w_row is not None
+    assert w_row["parent_id"] == coord_id
+    assert w_row["root_id"] == coord_id
+    assert w_row["depth"] == 1
+    assert w_row["subagent_role"] == "env-prop-dedup"
+    assert w_row["subagent_type"] == "worker"
+    assert w_row["billed_cost"] > 0
+    assert w_row["total_steps"] == 3
+    assert w_steps == 3
+    assert p_stub is not None
+    assert p_stub["total_steps"] == 0
+
+    worker_cost = w_row["billed_cost"]
+
+    # Now ingest the coordinator transcript and verify stub upgrade + worker preservation
+    coord_dir = tmp_path / "brain" / coord_id / ".system_generated" / "logs"
+    coord_dir.mkdir(parents=True)
+    coord_t = coord_dir / "transcript.jsonl"
+    coord_t.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-11-29T02:30:00Z",
+                "content": "Run swarm cleanup",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-29T02:30:36Z",
+                "content": "Spawning worker",
+                "input_tokens": 20000,
+                "cache_read_tokens": 5000,
+                "output_tokens": 500,
+                "tool_calls": [
+                    {
+                        "name": "swarm",
+                        "args": {"action": '"add"', "name": '"env-prop-dedup"'},
+                    }
+                ],
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "created_at": "2026-11-29T02:31:00Z",
+                "content": (
+                    "Created At: 2026-11-28T20:30:36-06:00\n"
+                    "Completed At: 2026-11-28T20:31:00-06:00\n"
+                    f'{{"status":"added","name":"env-prop-dedup","model":"gemini-4-hydrogen-xhigh","model_display_name":"Gemini 4 Hydrogen (XHigh)","conversation_id":"{worker_id}"}}'
+                ),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    coord_analysis = analyze_transcript(
+        coord_t,
+        initial_model="Gemini 4 Hydrogen (XHigh)",
+        cid=coord_id,
+        conversations_dir=convs_dir,
+    )
+    assert any(d["id"] == worker_id for d in coord_analysis["dispatched_subagents"])
+
+    sync_to_sqlite(
+        coord_id,
+        coord_analysis["latest_model"],
+        coord_analysis,
+        attach_profile=False,
+        db_path=db_file,
+        conversations_dir=convs_dir,
+    )
+
+    assert coord_analysis["fleet_agent_count"] == 2
+
+    with get_db_connection(db_file) as conn:
+        c_row = conn.execute(
+            "SELECT total_steps, billed_cost FROM conversations WHERE id = ?",
+            (coord_id,),
+        ).fetchone()
+        w_row_after = conn.execute(
+            "SELECT total_steps, billed_cost, subagent_role FROM conversations WHERE id = ?",
+            (worker_id,),
+        ).fetchone()
+        fleet_count = conn.execute(
+            "SELECT COUNT(*) FROM conversations WHERE root_id = ? OR id = ?",
+            (coord_id, coord_id),
+        ).fetchone()[0]
+
+    assert c_row["total_steps"] == 3
+    assert c_row["billed_cost"] > 0
+    assert w_row_after["total_steps"] == 3
+    assert w_row_after["billed_cost"] == pytest.approx(worker_cost)
+    assert w_row_after["subagent_role"] == "env-prop-dedup"
+    assert fleet_count == 2
+
+
+def test_ingest_root_conversation_ignores_later_subagent_sender_message(
+    tmp_path: Path,
+):
+    """Verifies a root conversation receiving a subagent message after PLANNER_RESPONSE does not set parent_id."""
+    child_id = "ad49d928-156b-476e-bb15-ac5de2b605bd"
+    t_file = tmp_path / "transcript.jsonl"
+    t_file.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-11-29T02:30:00Z",
+                "content": "Investigate issue",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-29T02:30:10Z",
+                "content": "Dispatching helper",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 2,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-11-29T02:31:00Z",
+                "content": f"[Message] timestamp=2026-11-29T02:31:00Z sender={child_id} content=done",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    analysis = analyze_transcript(t_file)
+    assert analysis["parent_id"] is None
+
+
+def test_ingest_ignores_non_add_and_errored_swarm_calls(tmp_path: Path):
+    """Verifies non-add swarm actions and errored swarm(action='add') calls do not pollute dispatched_subagents or misalign specs."""
+    t_file = tmp_path / "transcript.jsonl"
+    t_file.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-11-29T02:30:00Z",
+                "content": "Manage swarm",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-29T02:30:05Z",
+                "tool_calls": [
+                    {"name": "swarm", "args": {"action": '"title"', "title": '"My Swarm"'}},
+                    {"name": "swarm", "args": {"action": '"add"', "name": '"bad-worker"'}},
+                    {"name": "swarm", "args": {"action": '"status"'}},
+                    {"name": "swarm", "args": {"action": '"kill"', "name": '"old-worker"'}},
+                ],
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "created_at": "2026-11-29T02:30:06Z",
+                "content": '{"status":"titled","title":"My Swarm"}',
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "created_at": "2026-11-29T02:30:07Z",
+                "error": True,
+                "content": "Encountered error in step execution: name is invalid",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 4,
+                "type": "GENERIC",
+                "created_at": "2026-11-29T02:30:08Z",
+                "content": '{"members":[]}',
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "created_at": "2026-11-29T02:30:09Z",
+                "content": '{"status":"killed","name":"old-worker"}',
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    analysis = analyze_transcript(t_file)
+    assert analysis["dispatched_subagents"] == []
+
+
+def test_ingest_errored_swarm_add_preserves_subsequent_spec_alignment(tmp_path: Path):
+    """Verifies an errored swarm(action='add') pops its pending spec so subsequent subagents get the right role."""
+    valid_child = "100e2bb7-7a3f-469a-a34e-d5bacf0dcd4b"
+    t_file = tmp_path / "transcript.jsonl"
+    t_file.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-11-29T02:30:00Z",
+                "content": "Dispatch",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-29T02:30:05Z",
+                "tool_calls": [
+                    {"name": "swarm", "args": {"action": '"add"', "name": '"bad-worker"'}},
+                    {"name": "invoke_subagent", "args": {"Role": '"Real Worker"', "TypeName": '"research"'}},
+                ],
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "created_at": "2026-11-29T02:30:06Z",
+                "content": "Encountered error in step execution: bad worker",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "created_at": "2026-11-29T02:30:07Z",
+                "content": f"Created the following subagent: {valid_child}",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    analysis = analyze_transcript(t_file)
+    assert len(analysis["dispatched_subagents"]) == 1
+    assert analysis["dispatched_subagents"][0]["id"] == valid_child
+    assert analysis["dispatched_subagents"][0]["role"] == "Real Worker"
+    assert analysis["dispatched_subagents"][0]["type"] == "research"
+
+
+def test_ingest_merges_brain_metadata_without_duplicating_and_clears_invalid_parent(
+    tmp_path: Path,
+):
+    """Verifies brain metadata discovery enriches missing fields without duplicating IDs and sync clears invalid parent_id."""
+    coord_id = "94aa141b-ea37-4efb-98ea-c5e60e2a00d0"
+    w1_id = "ad49d928-156b-476e-bb15-ac5de2b605bd"
+    w2_id = "100e2bb7-7a3f-469a-a34e-d5bacf0dcd4b"
+
+    conv_dir = tmp_path / "brain" / coord_id
+    sys_dir = conv_dir / ".system_generated"
+    (sys_dir / "logs").mkdir(parents=True)
+    (sys_dir / "subagents").mkdir(parents=True)
+    (sys_dir / "swarm").mkdir(parents=True)
+
+    (sys_dir / "subagents" / f"{w1_id}.json").write_text(
+        json.dumps(
+            {
+                "conversationId": w1_id,
+                "subagentDescriptor": {"typeName": "worker", "role": "Swarm Worker"},
+                "spawnStepIndex": 173,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sys_dir / "swarm" / "members.json").write_text(
+        json.dumps(
+            {
+                "members": {
+                    "coordinator": {
+                        "conversation_id": coord_id,
+                        "role": "coordinator",
+                        "model": "gemini-4-hydrogen-xhigh",
+                    },
+                    "env-prop-dedup": {
+                        "conversation_id": w1_id,
+                        "role": "worker",
+                        "model": "gemini-4-hydrogen-xhigh",
+                    },
+                    "audio-synth-split": {
+                        "conversation_id": w2_id,
+                        "role": "worker",
+                        "model": "gemini-4-hydrogen-xhigh",
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    t_file = sys_dir / "logs" / "transcript.jsonl"
+    t_file.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-11-29T02:30:00Z",
+                "content": "Run swarm",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-29T02:30:05Z",
+                "tool_calls": [
+                    {"name": "swarm", "args": {"action": '"add"', "name": '"env-prop-dedup"'}},
+                ],
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "created_at": "2026-11-29T02:30:06Z",
+                "content": f'{{"status":"added","name":"env-prop-dedup","conversation_id":"{w1_id}"}}',
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    analysis = analyze_transcript(t_file)
+    by_id = {d["id"]: d for d in analysis["dispatched_subagents"]}
+    assert len(analysis["dispatched_subagents"]) == 2
+    assert set(by_id.keys()) == {w1_id, w2_id}
+    assert by_id[w1_id]["model"] == "gemini-4-hydrogen-xhigh"
+    assert by_id[w1_id]["step_index"] == 2
+    assert by_id[w2_id]["role"] == "audio-synth-split"
+
+    # Also verify sync_to_sqlite rejects invalid stale parent_id='system'
+    db_file = tmp_path / "test_invalid_parent.db"
+    init_db(db_file)
+    stale_analysis = {
+        "title": "Worker",
+        "parent_id": "system",
+        "steps": [],
+        "total_chars": 10,
+        "total_tokens": 3,
+        "duration_seconds": 1.0,
+        "start_time": "2026-11-29T02:30:00Z",
+        "end_time": "2026-11-29T02:30:01Z",
+    }
+    sync_to_sqlite(w1_id, "Gemini 4 Hydrogen (XHigh)", stale_analysis, attach_profile=False, db_path=db_file)
+    with get_db_connection(db_file) as conn:
+        row = conn.execute(
+            "SELECT parent_id, root_id, depth FROM conversations WHERE id = ?",
+            (w1_id,),
+        ).fetchone()
+    assert row["parent_id"] is None
+    assert row["root_id"] == w1_id
+    assert row["depth"] == 0
+
+
+

@@ -45,12 +45,20 @@ from context_monitor.pricing import (  # noqa: E402
 from context_monitor.subagent import (  # noqa: E402
     apply_native_step_models_fallback,
     apply_step_model_switch,
+    discover_brain_dispatched_subagents,
     extract_invoked_subagent_ids,
     extract_native_step_models,
+    extract_parent_id_from_message,
     extract_subagent_specs,
+    extract_swarm_specs,
+    extract_swarm_worker_role_from_message,
     is_manage_subagents_output,
     is_subagent_dispatch_output,
+    is_swarm_add_tool_call,
+    is_swarm_dispatch_output,
+    is_valid_subagent_id,
     parse_manage_subagents_output,
+    parse_swarm_add_output,
     upsert_dispatched_subagent_stubs,
 )
 from context_monitor.project import (  # noqa: E402
@@ -385,6 +393,9 @@ def analyze_transcript(
         model_transitions = [cur_model]
     project = None
     detected_parent_id = None
+    detected_subagent_role: str | None = None
+    detected_subagent_type: str | None = None
+    seen_planner_response = False
     dispatched_subagents = []
     pending_subagent_specs = []
 
@@ -480,6 +491,7 @@ def analyze_transcript(
             primary_tool_name = ""
 
             if step_type == "PLANNER_RESPONSE":
+                seen_planner_response = True
                 activity = "Agent Reasoning & Text"
                 tool_or_source = "Agent"
                 category = "Agent Reasoning & Text"
@@ -526,6 +538,8 @@ def analyze_transcript(
                                     }
                                 ]
                             pending_subagent_specs.extend(specs)
+                        elif is_swarm_add_tool_call(tc_name, tc_args):
+                            pending_subagent_specs.extend(extract_swarm_specs(tc_args))
                         elif tc_name in ("view_file", "read_file") and clean_path:
                             norm_path = clean_path.lower()
                             if norm_path in seen_files:
@@ -607,13 +621,16 @@ def analyze_transcript(
                 category = "System: Background Task Outputs"
                 pending_tool_calls = []
                 detail = extract_system_message_detail(content)
-                if step_idx <= 2 and not detected_parent_id:
-                    m_snd = re.search(
-                        r"\[Message\]\s+timestamp=[^\s]+\s+sender=([a-zA-Z0-9_\-]+)",
-                        content,
-                    )
-                    if m_snd:
-                        detected_parent_id = m_snd.group(1)
+                if not seen_planner_response:
+                    if not detected_parent_id:
+                        cand_parent = extract_parent_id_from_message(content)
+                        if cand_parent:
+                            detected_parent_id = cand_parent
+                    if not detected_subagent_role:
+                        swarm_role = extract_swarm_worker_role_from_message(content)
+                        if swarm_role:
+                            detected_subagent_role = swarm_role
+                            detected_subagent_type = "worker"
 
             elif step_type == "EPHEMERAL_MESSAGE":
                 activity = "System Ephemeral Status"
@@ -703,6 +720,94 @@ def analyze_transcript(
                         if parsed_agents
                         else "Manage subagents"
                     )
+                elif is_swarm_dispatch_output(tool_name, content):
+                    activity = "Swarm Worker Dispatched"
+                    tool_or_source = "`swarm`"
+                    category = "Tool Output: `swarm`"
+                    parsed_workers = [] if is_error else parse_swarm_add_output(content)
+                    if not parsed_workers and is_error and pending_subagent_specs:
+                        if is_swarm_add_tool_call(tool_name, tool_args) or not tool_args:
+                            pop_count = min(
+                                (len(extract_swarm_specs(tool_args)) or 1)
+                                if tool_args
+                                else 1,
+                                len(pending_subagent_specs),
+                            )
+                            for _ in range(pop_count):
+                                pending_subagent_specs.pop(0)
+                    for pw in parsed_workers:
+                        spec = (
+                            pending_subagent_specs.pop(0)
+                            if pending_subagent_specs
+                            else {}
+                        )
+                        ch_id = pw["id"]
+                        role = (
+                            pw.get("role")
+                            or spec.get("role")
+                            or spec.get("Role")
+                            or "Swarm Worker"
+                        )
+                        sub_type = (
+                            pw.get("type")
+                            or spec.get("type")
+                            or spec.get("TypeName")
+                            or "worker"
+                        )
+                        model = pw.get("model")
+                        if not model or model == "inherit":
+                            model = spec.get("model") or spec.get("Model") or "inherit"
+
+                        matched = False
+                        for ds in dispatched_subagents:
+                            if ds.get("id") == ch_id:
+                                if role and (
+                                    ds.get("role")
+                                    in (None, "", "Autonomous Worker", "Swarm Worker")
+                                    or role not in ("Autonomous Worker", "Swarm Worker")
+                                ):
+                                    ds["role"] = role
+                                if sub_type:
+                                    ds["type"] = sub_type
+                                if model and model != "inherit":
+                                    ds["model"] = model
+                                if ds.get("step_index") is None:
+                                    ds["step_index"] = step_idx
+                                matched = True
+                                break
+                        if not matched:
+                            dispatched_subagents.append(
+                                {
+                                    "id": ch_id,
+                                    "role": role,
+                                    "type": sub_type,
+                                    "model": model or "inherit",
+                                    "step_index": step_idx,
+                                }
+                            )
+                    detail = (
+                        f"Dispatched {len(parsed_workers)} swarm worker(s)"
+                        if parsed_workers
+                        else "Swarm dispatch"
+                    )
+                elif tool_name == "swarm":
+                    if pending_subagent_specs and (
+                        is_swarm_add_tool_call(tool_name, tool_args)
+                        or (not tool_args and (is_error or "Encountered error" in content))
+                    ):
+                        pop_count = min(
+                            (len(extract_swarm_specs(tool_args)) or 1)
+                            if tool_args
+                            else 1,
+                            len(pending_subagent_specs),
+                        )
+                        for _ in range(pop_count):
+                            pending_subagent_specs.pop(0)
+                    activity = "Tool: swarm"
+                    tool_or_source = "`swarm`"
+                    category = "Tool Output: Other"
+                    clean = re.sub(r"\s+", " ", content).strip()
+                    detail = clean[:60] + ("..." if len(clean) > 60 else "")
                 elif tool_name in ("view_file", "read_file") or "File Path:" in content:
                     activity = "File Content"
                     tool_or_source = f"`{tool_name}`" if tool_name else "`view_file`"
@@ -871,7 +976,52 @@ def analyze_transcript(
         active_pairing_seconds=active_pairing_seconds,
     )
 
-    return {
+    resolved_tp = transcript_path.resolve()
+    if (
+        resolved_tp.parent.name == "logs"
+        and len(resolved_tp.parents) >= 3
+        and resolved_tp.parents[1].name == ".system_generated"
+    ):
+        brain_conv_dir = resolved_tp.parents[2]
+        meta_children = discover_brain_dispatched_subagents(
+            brain_conv_dir, cid or brain_conv_dir.name
+        )
+        by_id = {
+            ds["id"]: ds
+            for ds in dispatched_subagents
+            if isinstance(ds, dict) and ds.get("id")
+        }
+        for mc in meta_children:
+            mc_id = mc.get("id")
+            if not mc_id:
+                continue
+            if mc_id in by_id:
+                ds = by_id[mc_id]
+                mc_role = mc.get("role")
+                if mc_role and ds.get("role") in (
+                    None,
+                    "",
+                    "Autonomous Worker",
+                    "Swarm Worker",
+                ):
+                    ds["role"] = mc_role
+                mc_type = mc.get("type")
+                if mc_type and ds.get("type") in (None, "", "self"):
+                    ds["type"] = mc_type
+                mc_model = mc.get("model")
+                if (
+                    mc_model
+                    and mc_model != "inherit"
+                    and ds.get("model") in (None, "", "inherit")
+                ):
+                    ds["model"] = mc_model
+                if ds.get("step_index") is None and mc.get("step_index") is not None:
+                    ds["step_index"] = mc["step_index"]
+            else:
+                by_id[mc_id] = mc
+                dispatched_subagents.append(mc)
+
+    result = {
         "title": title or "Active Session",
         "start_time": start_time,
         "end_time": end_time,
@@ -905,6 +1055,11 @@ def analyze_transcript(
         "dispatched_subagents": dispatched_subagents,
         "has_explicit_model": has_explicit_model,
     }
+    if detected_subagent_role:
+        result["subagent_role"] = detected_subagent_role
+    if detected_subagent_type:
+        result["subagent_type"] = detected_subagent_type
+    return result
 
 
 def sync_to_sqlite(
@@ -1101,6 +1256,13 @@ def sync_to_sqlite(
                     comp_count += 1
                     pruned_toks += diff_res.removed_tokens
 
+                if parent_id and not is_valid_subagent_id(parent_id):
+                    parent_id = None
+                    root_id = cid
+                    depth = 0
+                    if not is_valid_subagent_id(str(analysis.get("parent_id") or "")):
+                        analysis["parent_id"] = None
+
                 if parent_id and not analysis.get("parent_id"):
                     analysis["parent_id"] = parent_id
                 if subagent_role and not analysis.get("subagent_role"):
@@ -1152,6 +1314,20 @@ def sync_to_sqlite(
                         else:
                             root_id = parent_id
                             depth = 1
+                            cur.execute(
+                                """
+                                INSERT OR IGNORE INTO conversations (
+                                    id, title, model_name, models_used, depth, total_steps, active_pairing_seconds
+                                )
+                                VALUES (?, ?, ?, ?, 0, 0, 0.0)
+                                """,
+                                (
+                                    parent_id,
+                                    f"Conversation {parent_id[:8]}",
+                                    model_name,
+                                    model_name,
+                                ),
+                            )
 
                 preserved_conv_model_name = None
                 if not analysis.get("has_explicit_model"):
@@ -1659,8 +1835,8 @@ def sync_to_sqlite(
             # Query fleet rollups across root + subagents
             try:
                 fleet_row = conn.execute(
-                    "SELECT COUNT(*), COALESCE(SUM(billed_cost), 0.0) FROM conversations WHERE root_id = ? OR id = ?",
-                    (root_id, root_id),
+                    "SELECT COUNT(*), COALESCE(SUM(billed_cost), 0.0) FROM conversations WHERE root_id = ? OR id = ? OR parent_id = ?",
+                    (root_id, root_id, root_id),
                 ).fetchone()
                 if fleet_row:
                     analysis["fleet_agent_count"] = max(fleet_row[0] or 1, 1)
