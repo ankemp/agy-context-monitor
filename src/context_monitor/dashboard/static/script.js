@@ -151,11 +151,23 @@
       try {
         const params = new URLSearchParams(window.location.search);
         const p = params.get('project');
-        if (p && p.trim() && p.trim().toLowerCase() !== 'all') {
-          return p.trim();
+        if (p !== null) {
+          const trimmed = p.trim();
+          if (trimmed.toLowerCase() === 'all') {
+            return 'all';
+          }
+          if (trimmed) {
+            return trimmed;
+          }
         }
       } catch (e) {
         console.error('Failed to read project from URL', e);
+      }
+      if (typeof STATIC_DATA !== 'undefined' && STATIC_DATA && STATIC_DATA.cost_by_project) {
+        const staticProj = STATIC_DATA.cost_by_project.filtered_project;
+        if (typeof staticProj === 'string' && staticProj.trim() && staticProj.trim().toLowerCase() !== 'all') {
+          return staticProj.trim();
+        }
       }
       return 'all';
     }
@@ -196,13 +208,16 @@
       }
       const modeGroup = document.getElementById('timelineModeGroup');
       const divider = document.getElementById('timelineDivider');
-      if (modeGroup) {
-        if (val !== 'all') {
-          modeGroup.classList.add('hidden');
-          if (divider) divider.classList.add('hidden');
+      const btnStacked = document.getElementById('btnTmStacked');
+      if (modeGroup) modeGroup.classList.remove('hidden');
+      if (divider) divider.classList.remove('hidden');
+      if (btnStacked) {
+        if (val && val !== 'all') {
+          btnStacked.textContent = 'By Model';
+          btnStacked.title = 'Break down daily tokens by model family';
         } else {
-          modeGroup.classList.remove('hidden');
-          if (divider) divider.classList.remove('hidden');
+          btnStacked.textContent = 'By Project';
+          btnStacked.title = 'Break down daily tokens by project';
         }
       }
     }
@@ -264,6 +279,7 @@
       if (updateUrl) {
         syncProjectToUrl(currentProject);
       }
+      allTimelineData = [];
       cycleTimelineData = null;
       cachedCycleProject = null;
       fetchDashboardData();
@@ -336,6 +352,7 @@
       '#6366f1', '#a855f7', '#06b6d4', '#10b981', '#f59e0b',
       '#ec4899', '#3b82f6', '#14b8a6', '#f43f5e', '#8b5cf6'
     ];
+    const MODEL_CHART_PALETTE = ['#6366f1', '#06b6d4', '#a855f7', '#10b981', '#f59e0b'];
     const OTHER_SLATE_COLOR = '#475569';
 
     function getDistinctPaletteColor(index, palette = PROJECT_PALETTE) {
@@ -2423,18 +2440,124 @@
     }
     window.setTimelineRange = setTimelineRange;
 
+    function buildStackedTimelineBarDatasets(data, opts) {
+      const {
+        fieldName,
+        costFieldName = null,
+        otherLabel,
+        palette,
+        otherColor = '#64748b',
+        formatLabel = null,
+        specialColorKeys = null,
+        fallbackLabel
+      } = opts;
+
+      const keySums = {};
+      data.forEach(d => {
+        const map = d && d[fieldName];
+        if (map && typeof map === 'object') {
+          Object.entries(map).forEach(([k, val]) => {
+            keySums[k] = (keySums[k] || 0) + (val || 0);
+          });
+        }
+      });
+
+      const sortedKeys = Object.entries(keySums)
+        .filter(([_, sum]) => sum > 0)
+        .sort((a, b) => b[1] - a[1])
+        .map(entry => entry[0]);
+
+      const topKeys = sortedKeys.slice(0, 5);
+      const otherKeys = new Set(sortedKeys.slice(5));
+
+      let colorIdx = 0;
+      const barDatasets = topKeys.map(k => {
+        const isSpecial = specialColorKeys && specialColorKeys.has(k);
+        const color = isSpecial ? otherColor : getDistinctPaletteColor(colorIdx++, palette);
+        const ds = {
+          label: formatLabel ? formatLabel(k) : k,
+          type: 'bar',
+          stack: 'tokens_stack',
+          data: data.map(d => (d[fieldName] ? d[fieldName][k] || 0 : 0)),
+          backgroundColor: colorWithAlpha(color, 0.7),
+          borderColor: color,
+          borderWidth: 1,
+          borderRadius: 2,
+          yAxisID: 'y',
+          order: 3
+        };
+        if (costFieldName) {
+          ds._dailyCosts = data.map(d => (d[costFieldName] ? Number(d[costFieldName][k] || 0) : 0));
+        }
+        return ds;
+      });
+
+      if (otherKeys.size > 0) {
+        const otherDs = {
+          label: otherLabel,
+          type: 'bar',
+          stack: 'tokens_stack',
+          data: data.map(d => {
+            if (!d[fieldName]) return 0;
+            let sumOther = 0;
+            for (const [k, val] of Object.entries(d[fieldName])) {
+              if (otherKeys.has(k)) {
+                sumOther += (val || 0);
+              }
+            }
+            return sumOther;
+          }),
+          backgroundColor: colorWithAlpha(otherColor, 0.7),
+          borderColor: otherColor,
+          borderWidth: 1,
+          borderRadius: 2,
+          yAxisID: 'y',
+          order: 3
+        };
+        if (costFieldName) {
+          otherDs._dailyCosts = data.map(d => {
+            if (!d[costFieldName]) return 0;
+            let sumOtherCost = 0;
+            for (const [k, costVal] of Object.entries(d[costFieldName])) {
+              if (otherKeys.has(k)) {
+                sumOtherCost += Number(costVal || 0);
+              }
+            }
+            return sumOtherCost;
+          });
+        }
+        barDatasets.push(otherDs);
+      }
+
+      if (barDatasets.length === 0) {
+        barDatasets.push({
+          label: fallbackLabel,
+          data: data.map(d => d.tokens),
+          backgroundColor: 'rgba(99, 102, 241, 0.65)',
+          borderColor: '#6366f1',
+          borderWidth: 1,
+          borderRadius: 4,
+          yAxisID: 'y',
+          order: 3
+        });
+      }
+
+      return barDatasets;
+    }
+
     function renderTimelineChart(data) {
       const canvas = document.getElementById('timelineChart');
       if (!canvas || !canvas.getContext || !Array.isArray(data)) return;
       const labels = data.map(d => d.label || d.day);
-      const isStacked = (currentTimelineViewMode === 'stacked' && currentProject === 'all');
+      const isProjectFiltered = currentProject !== 'all';
+      const isStacked = (currentTimelineViewMode === 'stacked');
 
       let barDatasets = [];
 
       if (!isStacked) {
         barDatasets = [
           {
-            label: currentProject !== 'all' ? `API Tokens (${currentProject})` : 'API Tokens Consumed',
+            label: isProjectFiltered ? `API Tokens (${currentProject})` : 'API Tokens Consumed',
             data: data.map(d => d.tokens),
             backgroundColor: 'rgba(99, 102, 241, 0.65)',
             borderColor: '#6366f1',
@@ -2444,84 +2567,28 @@
             order: 3
           }
         ];
+      } else if (isProjectFiltered) {
+        barDatasets = buildStackedTimelineBarDatasets(data, {
+          fieldName: 'models',
+          costFieldName: 'model_costs',
+          otherLabel: 'Other Models',
+          palette: MODEL_CHART_PALETTE,
+          otherColor: '#64748b',
+          formatLabel: formatModelChartLabel,
+          fallbackLabel: `API Tokens (${currentProject})`
+        });
       } else {
-        // Collect all project token sums across the current slice
-        const projectSums = {};
-        data.forEach(d => {
-          if (d.projects) {
-            Object.entries(d.projects).forEach(([proj, tok]) => {
-              projectSums[proj] = (projectSums[proj] || 0) + (tok || 0);
-            });
-          }
+        barDatasets = buildStackedTimelineBarDatasets(data, {
+          fieldName: 'projects',
+          otherLabel: 'Other Projects',
+          palette: ['#6366f1', '#38bdf8', '#a855f7', '#10b981', '#f59e0b'],
+          otherColor: '#64748b',
+          specialColorKeys: new Set(['(unassigned)']),
+          fallbackLabel: 'API Tokens Consumed'
         });
-
-        const sortedProjects = Object.entries(projectSums)
-          .filter(([_, sum]) => sum > 0)
-          .sort((a, b) => b[1] - a[1])
-          .map(entry => entry[0]);
-
-        const topProjects = sortedProjects.slice(0, 5);
-        const otherProjects = new Set(sortedProjects.slice(5));
-
-        const PROJECT_COLORS = ['#6366f1', '#38bdf8', '#a855f7', '#10b981', '#f59e0b'];
-        const OTHER_COLOR = '#64748b';
-
-        let colorIdx = 0;
-        barDatasets = topProjects.map((proj) => {
-          const color = proj === '(unassigned)'
-            ? OTHER_COLOR
-            : PROJECT_COLORS[colorIdx++ % PROJECT_COLORS.length];
-          return {
-            label: proj,
-            type: 'bar',
-            stack: 'tokens_stack',
-            data: data.map(d => (d.projects ? d.projects[proj] || 0 : 0)),
-            backgroundColor: color + 'B3', // ~70% opacity
-            borderColor: color,
-            borderWidth: 1,
-            borderRadius: 2,
-            yAxisID: 'y',
-            order: 3
-          };
-        });
-
-        if (otherProjects.size > 0) {
-          barDatasets.push({
-            label: 'Other Projects',
-            type: 'bar',
-            stack: 'tokens_stack',
-            data: data.map(d => {
-              if (!d.projects) return 0;
-              let sumOther = 0;
-              for (const [p, tok] of Object.entries(d.projects)) {
-                if (otherProjects.has(p)) {
-                  sumOther += (tok || 0);
-                }
-              }
-              return sumOther;
-            }),
-            backgroundColor: OTHER_COLOR + 'B3',
-            borderColor: OTHER_COLOR,
-            borderWidth: 1,
-            borderRadius: 2,
-            yAxisID: 'y',
-            order: 3
-          });
-        }
-
-        if (barDatasets.length === 0) {
-          barDatasets.push({
-            label: 'API Tokens Consumed',
-            data: data.map(d => d.tokens),
-            backgroundColor: 'rgba(99, 102, 241, 0.65)',
-            borderColor: '#6366f1',
-            borderWidth: 1,
-            borderRadius: 4,
-            yAxisID: 'y',
-            order: 3
-          });
-        }
       }
+
+      const hasStackedBars = barDatasets.some(ds => ds.stack === 'tokens_stack');
 
       const sessions = data.map(d => d.sessions);
       const costs = data.map(d => d.cost || 0);
@@ -2590,7 +2657,7 @@
             },
             tooltip: {
               filter: function(tooltipItem) {
-                if (isStacked && tooltipItem.dataset.stack === 'tokens_stack') {
+                if (hasStackedBars && tooltipItem.dataset.stack === 'tokens_stack') {
                   return (tooltipItem.raw || 0) > 0;
                 }
                 return true;
@@ -2622,16 +2689,23 @@
                     if (isFuture) return `Sessions: Upcoming${suffix}`;
                     return `Sessions: ${ctx.raw}${suffix}`;
                   }
-                  if (isStacked && ctx.dataset.stack === 'tokens_stack') {
+                  if (hasStackedBars && ctx.dataset.stack === 'tokens_stack') {
                     if (isFuture) {
                       return `${ctx.dataset.label}: Upcoming in cycle · 0 tokens${suffix}`;
                     }
                     const dayTotal = data[ctx.dataIndex]?.tokens || 0;
                     const dayCost = data[ctx.dataIndex]?.cost || 0;
                     const pct = dayTotal > 0 ? ((ctx.raw / dayTotal) * 100).toFixed(1) : '0.0';
-                    const projCost = dayTotal > 0 ? dayCost * (ctx.raw / dayTotal) : 0;
-                    const projQuotaPct = currentWeeklyQuotaCapacity > 0 ? ((projCost / currentWeeklyQuotaCapacity) * 100).toFixed(2) : '0.00';
-                    return `${ctx.dataset.label}: ${formatTokens(ctx.raw)} (${pct}% · ${projQuotaPct}% wk quota)${suffix}`;
+                    const hasExactModelCosts = isProjectFiltered && item?.model_costs && typeof item.model_costs === 'object' && Array.isArray(ctx.dataset._dailyCosts);
+                    const segCost = hasExactModelCosts
+                      ? Number(ctx.dataset._dailyCosts[ctx.dataIndex] || 0)
+                      : (dayTotal > 0 ? dayCost * (ctx.raw / dayTotal) : 0);
+                    const segQuotaPct = currentWeeklyQuotaCapacity > 0 ? ((segCost / currentWeeklyQuotaCapacity) * 100).toFixed(2) : '0.00';
+                    if (isProjectFiltered) {
+                      const segCostFormatted = segCost.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+                      return `${ctx.dataset.label}: ${formatTokens(ctx.raw)} (${pct}% · $${segCostFormatted} · ${segQuotaPct}% wk quota)${suffix}`;
+                    }
+                    return `${ctx.dataset.label}: ${formatTokens(ctx.raw)} (${pct}% · ${segQuotaPct}% wk quota)${suffix}`;
                   }
                   if (isFuture) {
                     return `${ctx.dataset.label || 'API Tokens'}: Upcoming in cycle · 0 tokens${suffix}`;
@@ -2641,7 +2715,7 @@
                   return `${ctx.dataset.label || 'API Tokens'}: ${formatTokens(ctx.raw)} (${dayQuotaPct}% of weekly quota)${suffix}`;
                 },
                 footer: (items) => {
-                  if (!isStacked) return '';
+                  if (!hasStackedBars) return '';
                   const idx = items[0]?.dataIndex;
                   const item = data[idx];
                   const suffix = getCycleItemSuffix(item);
@@ -2664,14 +2738,14 @@
           },
           scales: {
             x: { 
-              stacked: isStacked,
+              stacked: hasStackedBars,
               grid: { color: '#1f2937' }, 
               ticks: { color: '#9ca3af', maxTicksLimit: 12, font: { size: 10 } } 
             },
             y: {
               type: 'linear',
               position: 'left',
-              stacked: isStacked,
+              stacked: hasStackedBars,
               beginAtZero: true,
               grid: { color: '#1f2937' },
               ticks: { color: '#9ca3af', callback: v => formatTokens(v), font: { size: 10 } },
@@ -2868,8 +2942,6 @@
       velocityChart = timelineChart;
       window.velocityChart = timelineChart;
     }
-
-    const MODEL_CHART_PALETTE = ['#6366f1', '#06b6d4', '#a855f7', '#10b981', '#f59e0b'];
 
     function escapeModelText(str) {
       return String(str ?? '')

@@ -7827,3 +7827,194 @@ def test_js_quota_reset_filtering_grouping_and_tooltips():
     assert data["status"] == "ok"
     assert data["lineCount"] == 4
 
+
+def test_timeline_by_model_when_project_filtered():
+    """Verifies [By Model | Aggregate] toggle, stacked model-family bars, Top-5+Other rollup, tooltips, and cache clearing."""
+    node_script = r"""
+    const fs = require('fs');
+    const code = fs.readFileSync('src/context_monitor/dashboard/static/script.js', 'utf8');
+
+    const elements = {};
+    const makeEl = (id = '') => ({
+      id,
+      textContent: id === 'btnTmStacked' ? 'By Project' : '',
+      title: '',
+      value: '',
+      className: '',
+      style: {},
+      options: [],
+      children: [],
+      innerHTML: '',
+      classList: {
+        _set: new Set(),
+        add(...cls) { cls.forEach(c => this._set.add(c)); },
+        remove(...cls) { cls.forEach(c => this._set.delete(c)); },
+        contains(c) { return this._set.has(c); }
+      },
+      appendChild(c) { this.children.push(c); },
+      addEventListener: () => {}
+    });
+    const getEl = (id) => {
+      if (id === 'timelineChart') {
+        return elements.timelineChart || (elements.timelineChart = Object.assign(makeEl('timelineChart'), { getContext: () => ({}) }));
+      }
+      return elements[id] || (elements[id] = makeEl(id));
+    };
+
+    const mockDocument = {
+      getElementById: getEl,
+      createElement: () => makeEl(),
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    };
+    const mockWindow = {
+      location: { search: '?project=proj-alpha', href: 'http://localhost:8765/?project=proj-alpha', pathname: '/', hash: '' },
+      history: { pushState: () => {} },
+      addEventListener: () => {}
+    };
+    function mockChart() { return { update: () => {}, destroy: () => {} }; }
+    mockChart.defaults = { animation: true, animations: true };
+    mockChart.register = () => {};
+
+    const fetchCalls = [];
+    const mockFetch = async (url) => {
+      fetchCalls.push(String(url));
+      return { json: async () => [] };
+    };
+
+    const fn = new Function('window', 'document', 'Chart', 'lucide', 'fetch', `
+      let capturedConfig = null;
+      ${code.replace(
+        'function upsertChart(existingChart, canvas, config) {',
+        'function upsertChart(existingChart, canvas, config) { capturedConfig = config; return { update: () => {} };'
+      )}
+      return {
+        updateProjectFilterUI,
+        renderTimelineChart,
+        setTimelineViewMode: window.setTimelineViewMode,
+        setTimelineRange: window.setTimelineRange,
+        handleProjectChange: window.handleProjectChange,
+        setAllTimelineData: (d) => { allTimelineData = d; },
+        getAllTimelineData: () => allTimelineData,
+        setCycleTimelineData: (d) => { cycleTimelineData = d; },
+        setQuotaCap: (v) => { currentWeeklyQuotaCapacity = v; },
+        getConfig: () => capturedConfig
+      };
+    `);
+
+    const api = fn(mockWindow, mockDocument, mockChart, { createIcons: () => {} }, mockFetch);
+    api.setQuotaCap(100);
+    api.updateProjectFilterUI('proj-alpha');
+
+    const modeHiddenWhenFiltered = getEl('timelineModeGroup').classList.contains('hidden');
+    const dividerHiddenWhenFiltered = getEl('timelineDivider').classList.contains('hidden');
+    const stackedBtnTextFiltered = getEl('btnTmStacked').textContent;
+
+    // 7 model families -> Top 5 + Other Models
+    const sampleData = [
+      {
+        day: '2026-11-27',
+        sessions: 2,
+        steps: 10,
+        tokens: 1000,
+        cost: 1.00,
+        models: {
+          'Gemini 4 Hydrogen': 400,
+          'Gemini 4 Carbon': 250,
+          'Gemini 4 Neon': 150,
+          'Gemini 4 Argon': 100,
+          'Gemini 3.8 Flash': 60,
+          'Gemini 2.5 Pro': 25,
+          'Claude 3.7 Sonnet': 15
+        },
+        model_costs: {
+          'Gemini 4 Hydrogen': 0.30,
+          'Gemini 4 Carbon': 0.25,
+          'Gemini 4 Neon': 0.22,
+          'Gemini 4 Argon': 0.12,
+          'Gemini 3.8 Flash': 0.03,
+          'Gemini 2.5 Pro': 0.05,
+          'Claude 3.7 Sonnet': 0.03
+        }
+      }
+    ];
+
+    api.setCycleTimelineData(sampleData);
+    api.setTimelineRange('cycle');
+    const cfgModel = api.getConfig();
+    const barDatasets = cfgModel.data.datasets.filter(ds => ds.stack === 'tokens_stack');
+    const tooltipLabel = cfgModel.options.plugins.tooltip.callbacks.label;
+    const hydrogenTooltip = tooltipLabel({ dataset: barDatasets[0], raw: 400, dataIndex: 0 });
+    const otherTooltip = tooltipLabel({ dataset: barDatasets[5], raw: 40, dataIndex: 0 });
+    const footerStr = cfgModel.options.plugins.tooltip.callbacks.footer([{ dataIndex: 0 }]);
+
+    // Toggle to Aggregate mode
+    api.setTimelineViewMode('aggregate');
+    const cfgAgg = api.getConfig();
+    const aggBarLabels = cfgAgg.data.datasets.filter(ds => ds.type !== 'line').map(ds => ds.label);
+
+    // Fallback when d.models missing in stacked mode
+    api.setTimelineViewMode('stacked');
+    api.setCycleTimelineData([{ day: '2026-11-28', sessions: 1, steps: 1, tokens: 500, cost: 0.20 }]);
+    api.setTimelineRange('cycle');
+    const cfgFallback = api.getConfig();
+    const fallbackBarLabels = cfgFallback.data.datasets.filter(ds => ds.type !== 'line').map(ds => ds.label);
+
+    // Switching back to all restores 'By Project' and clears allTimelineData
+    api.setAllTimelineData(sampleData);
+    api.handleProjectChange('all', false);
+    const stackedBtnTextAll = getEl('btnTmStacked').textContent;
+    const allTimelineLenAfterSwitch = api.getAllTimelineData().length;
+
+    // Verify STATIC_DATA.cost_by_project.filtered_project fallback when ?project= is absent
+    const mockWindowNoParam = {
+      location: { search: '', href: 'http://localhost:8765/', pathname: '/', hash: '' },
+      history: { pushState: () => {} },
+      addEventListener: () => {}
+    };
+    const fnStatic = new Function('window', 'document', 'Chart', 'lucide', 'fetch', 'STATIC_DATA', `
+      ${code}
+      return { getProjectFromUrl, getCurrentProject: () => currentProject };
+    `);
+    const apiStatic = fnStatic(mockWindowNoParam, mockDocument, mockChart, { createIcons: () => {} }, mockFetch, {
+      cost_by_project: { filtered_project: 'static-proj' }
+    });
+
+    console.log(JSON.stringify({
+      modeHiddenWhenFiltered,
+      dividerHiddenWhenFiltered,
+      stackedBtnTextFiltered,
+      barLabels: barDatasets.map(d => d.label),
+      xStacked: cfgModel.options.scales.x.stacked,
+      yStacked: cfgModel.options.scales.y.stacked,
+      hydrogenTooltip,
+      otherTooltip,
+      footerStr,
+      aggBarLabels,
+      fallbackBarLabels,
+      stackedBtnTextAll,
+      allTimelineLenAfterSwitch,
+      staticFallbackProject: apiStatic.getProjectFromUrl(),
+      staticCurrentProject: apiStatic.getCurrentProject()
+    }));
+    """
+    res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, cwd=Path.cwd())
+    assert res.returncode == 0, f"Node script failed: {res.stderr}"
+    out = json.loads(res.stdout)
+
+    assert out["modeHiddenWhenFiltered"] is False
+    assert out["dividerHiddenWhenFiltered"] is False
+    assert out["stackedBtnTextFiltered"] == "By Model"
+    assert out["barLabels"] == ["4 Hydrogen", "4 Carbon", "4 Neon", "4 Argon", "3.8 Flash", "Other Models"]
+    assert out["xStacked"] is True and out["yStacked"] is True
+    assert "4 Hydrogen: 400 (40.0% · $0.30 · 0.30% wk quota)" in out["hydrogenTooltip"]
+    assert "Other Models: 40 (4.0% · $0.08 · 0.08% wk quota)" in out["otherTooltip"]
+    assert "Total API Tokens: 1.0k" in out["footerStr"]
+    assert out["aggBarLabels"] == ["API Tokens (proj-alpha)"]
+    assert out["fallbackBarLabels"] == ["API Tokens (proj-alpha)"]
+    assert out["stackedBtnTextAll"] == "By Project"
+    assert out["allTimelineLenAfterSwitch"] == 0
+    assert out["staticFallbackProject"] == "static-proj"
+    assert out["staticCurrentProject"] == "static-proj"
+
+
