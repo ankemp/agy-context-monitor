@@ -1027,9 +1027,9 @@ def _append_project_filter(
 
 
 def _qualify_steps_where(where_clause: str, hour_expr: str) -> str:
-    """Adapts a rollup WHERE clause for a joined `steps s` query."""
+    """Adapts a rollup WHERE clause for a joined `steps` query."""
     return where_clause.replace("hour_key", hour_expr).replace(
-        "conversation_id IN", "s.conversation_id IN"
+        "conversation_id IN", "steps.conversation_id IN"
     )
 
 
@@ -1040,12 +1040,12 @@ def _query_steps_model_rows(
     return cur.execute(
         f"""
         SELECT
-            substr(replace(s.created_at, ' ', 'T'), 1, 13) AS hour_key,
-            COALESCE(NULLIF(TRIM(s.model_name), ''), NULLIF(TRIM(c.model_name), ''), 'Gemini Flash') AS resolved_model,
-            COALESCE(SUM(COALESCE(s.billed_input_tokens, 0) + COALESCE(s.billed_output_tokens, 0)), 0) AS tokens,
-            COALESCE(SUM(COALESCE(s.billed_cost, 0.0)), 0.0) AS cost
-        FROM steps s
-        LEFT JOIN conversations c ON s.conversation_id = c.id
+            substr(replace(steps.created_at, ' ', 'T'), 1, 13) AS hour_key,
+            COALESCE(NULLIF(TRIM(steps.model_name), ''), NULLIF(TRIM(c.model_name), ''), 'Gemini Flash') AS resolved_model,
+            COALESCE(SUM(COALESCE(steps.billed_input_tokens, 0) + COALESCE(steps.billed_output_tokens, 0)), 0) AS tokens,
+            COALESCE(SUM(COALESCE(steps.billed_cost, 0.0)), 0.0) AS cost
+        FROM steps
+        LEFT JOIN conversations c ON steps.conversation_id = c.id
         {where_sql}
         GROUP BY hour_key, resolved_model
         """,
@@ -1191,10 +1191,10 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
             or start_dt_utc.second > 0
             or start_dt_utc.microsecond > 0
         ):
-            boundary_where = ["s.created_at IS NOT NULL", "s.created_at != ''"]
+            boundary_where = ["steps.created_at IS NOT NULL", "steps.created_at != ''"]
             boundary_params: list[Any] = []
             _append_project_filter(
-                boundary_where, boundary_params, project, col_prefix="s."
+                boundary_where, boundary_params, project, col_prefix="steps."
             )
 
             start_hour_space = start_hour.replace("T", " ")
@@ -1205,15 +1205,15 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
             next_hour_t = next_hour_utc.strftime("%Y-%m-%dT%H")
 
             boundary_where.append(
-                "((s.created_at >= ? AND s.created_at < ?) OR (s.created_at >= ? AND s.created_at < ?))"
+                "((steps.created_at >= ? AND steps.created_at < ?) OR (steps.created_at >= ? AND steps.created_at < ?))"
             )
             boundary_params.extend(
                 [start_hour_space, next_hour_space, start_hour, next_hour_t]
             )
-            boundary_where.append("replace(s.created_at, ' ', 'T') >= ?")
+            boundary_where.append("replace(steps.created_at, ' ', 'T') >= ?")
             boundary_params.append(start_dt_utc_clean.strftime("%Y-%m-%dT%H:%M:%S"))
             boundary_where.append(
-                "substr(replace(s.created_at, ' ', 'T'), 1, 13) = ?"
+                "substr(replace(steps.created_at, ' ', 'T'), 1, 13) = ?"
             )
             boundary_params.append(start_hour)
             boundary_spec = (
@@ -1242,14 +1242,14 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                 b_rows = cur.execute(
                     f"""
                     SELECT 
-                        substr(replace(s.created_at, ' ', 'T'), 1, 13) as hour_key,
-                        s.conversation_id,
+                        substr(replace(steps.created_at, ' ', 'T'), 1, 13) as hour_key,
+                        steps.conversation_id,
                         COUNT(*) as step_count,
-                        SUM(COALESCE(s.billed_input_tokens, 0) + COALESCE(s.billed_output_tokens, 0)) as tokens,
-                        SUM(s.billed_cost) as cost
-                    FROM steps s
+                        SUM(COALESCE(steps.billed_input_tokens, 0) + COALESCE(steps.billed_output_tokens, 0)) as tokens,
+                        SUM(steps.billed_cost) as cost
+                    FROM steps
                     {b_clause}
-                    GROUP BY hour_key, s.conversation_id
+                    GROUP BY hour_key, steps.conversation_id
                 """,
                     tuple(b_params),
                 ).fetchall()
@@ -1275,7 +1275,7 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
 
         if is_project_filtered:
             model_legacy_where = _qualify_steps_where(
-                where_clause, "substr(replace(s.created_at, ' ', 'T'), 1, 13)"
+                where_clause, "substr(replace(steps.created_at, ' ', 'T'), 1, 13)"
             )
             model_rows = _query_timeline_model_rows(
                 cur,
@@ -1330,7 +1330,7 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
             ).fetchall()
 
         if is_project_filtered:
-            model_legacy_where = _qualify_steps_where(where_clause, "s.created_at")
+            model_legacy_where = _qualify_steps_where(where_clause, "steps.created_at")
             model_rows = _query_timeline_model_rows(
                 cur, where_clause, params, model_legacy_where
             )
