@@ -18,7 +18,7 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 # Import db layer
@@ -46,13 +46,20 @@ from context_monitor.pricing import (  # noqa: E402
 from context_monitor.subagent import (  # noqa: E402
     apply_native_step_models_fallback,
     apply_step_model_switch,
+    discover_brain_dispatched_subagents,
     extract_invoked_subagent_ids,
     extract_native_step_models,
+    extract_parent_id_from_message,
     extract_subagent_specs,
+    extract_swarm_specs,
+    extract_swarm_worker_role_from_message,
     is_manage_subagents_output,
     is_subagent_dispatch_output,
+    is_swarm_add_tool_call,
+    is_swarm_dispatch_output,
     is_valid_subagent_id,
     parse_manage_subagents_output,
+    parse_swarm_add_output,
     upsert_dispatched_subagent_stubs,
 )
 from context_monitor.project import (  # noqa: E402
@@ -176,20 +183,134 @@ def classify_phase(step_type: str, tool_name: str) -> str:
     return "reasoning"
 
 
+def _find_transcript_path(conv_dir: Path) -> Path | None:
+    """Returns the primary transcript JSONL path inside a brain conversation directory."""
+    for candidate in (
+        conv_dir / ".system_generated" / "logs" / "transcript.jsonl",
+        conv_dir / ".system_generated" / "logs" / "transcript_full.jsonl",
+        conv_dir / "transcript.jsonl",
+    ):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _parse_iso_to_utc_ts(val: str | None) -> float | None:
+    """Parses a YYYY-MM-DD or ISO-8601 timestamp string into a UTC epoch timestamp."""
+    if not val or not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.timestamp()
+
+
+def _discover_parent_id_fast(conv_dir: Path, transcript_path: Path | None) -> str | None:
+    """Fast O(1) parent ID probe from initial SYSTEM_MESSAGE steps or swarm members.json."""
+    if transcript_path is not None:
+        try:
+            with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+                for idx, line in enumerate(f):
+                    if idx >= 25:
+                        break
+                    if not line.strip():
+                        continue
+                    try:
+                        step = json.loads(line)
+                    except Exception:
+                        continue
+                    stype = step.get("type", "")
+                    if stype == "PLANNER_RESPONSE":
+                        break
+                    if stype == "SYSTEM_MESSAGE":
+                        pid = extract_parent_id_from_message(step.get("content", ""))
+                        if pid:
+                            return pid
+        except OSError:
+            pass
+    members_path = conv_dir / ".system_generated" / "swarm" / "members.json"
+    try:
+        if members_path.is_file():
+            mdata = json.loads(members_path.read_text(encoding="utf-8"))
+            members = mdata.get("members") if isinstance(mdata, dict) else None
+            if isinstance(members, dict):
+                coord = members.get("coordinator")
+                if isinstance(coord, dict):
+                    cid = str(
+                        coord.get("conversation_id") or coord.get("conversationId") or ""
+                    ).strip()
+                    if cid and cid != conv_dir.name and is_valid_subagent_id(cid):
+                        return cid
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _merge_dispatched_subagent(
+    dispatched_subagents: list[dict[str, Any]],
+    entry: dict[str, Any],
+) -> None:
+    """Merges or appends a dispatched subagent/swarm-worker record without duplicating IDs."""
+    cid_found = entry.get("id") or entry.get("conversationId")
+    if not cid_found or not is_valid_subagent_id(cid_found):
+        return
+    generic_roles = (None, "", "Autonomous Worker", "Swarm Worker")
+    new_role = entry.get("role") or ""
+    new_type = entry.get("type") or ""
+    new_model = entry.get("model") or ""
+    new_step = entry.get("step_index")
+
+    for ds in dispatched_subagents:
+        if ds.get("id") != cid_found:
+            continue
+        cur_role = ds.get("role") or ""
+        is_generic_wrapper = new_role.startswith("Swarm Worker (")
+        if new_role and (
+            cur_role in generic_roles
+            or (new_role not in generic_roles and not is_generic_wrapper)
+        ):
+            ds["role"] = new_role
+        if new_type and (ds.get("type") in (None, "", "self") or new_type != "self"):
+            ds["type"] = new_type
+        if (
+            new_model
+            and new_model != "inherit"
+            and ds.get("model") in (None, "", "inherit")
+        ):
+            ds["model"] = new_model
+        if ds.get("step_index") is None and new_step is not None:
+            ds["step_index"] = new_step
+        return
+
+    dispatched_subagents.append(
+        {
+            "id": cid_found,
+            "role": new_role or "Autonomous Worker",
+            "type": new_type or "self",
+            "model": new_model or "inherit",
+            "step_index": new_step,
+        }
+    )
+
+
 def parse_conversation(
     conv_dir: Path,
     *,
     include_tool_schemas: bool = False,
     conversations_dir: Path | None = None,
 ) -> dict | None:
-    transcript_path = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
-    if not transcript_path.exists():
-        transcript_path = (
-            conv_dir / ".system_generated" / "logs" / "transcript_full.jsonl"
-        )
-    if not transcript_path.exists():
-        transcript_path = conv_dir / "transcript.jsonl"
-    if not transcript_path.exists():
+    transcript_path = _find_transcript_path(conv_dir)
+    if not transcript_path:
         return None
 
     cid = conv_dir.name
@@ -221,6 +342,9 @@ def parse_conversation(
     models_used = []
     model_transitions = []
     detected_parent_id = None
+    detected_subagent_role: str | None = None
+    detected_subagent_type: str | None = None
+    seen_planner_response = False
     dispatched_subagents = []
     pending_subagent_specs = []
 
@@ -316,6 +440,7 @@ def parse_conversation(
             primary_tool_name = ""
 
             if step_type == "PLANNER_RESPONSE":
+                seen_planner_response = True
                 activity = "Agent Reasoning & Text"
                 tool_or_source = "Agent"
                 category = "Agent Reasoning & Text"
@@ -369,6 +494,8 @@ def parse_conversation(
                                     }
                                 ]
                             pending_subagent_specs.extend(specs)
+                        elif is_swarm_add_tool_call(tc_name, tc_args):
+                            pending_subagent_specs.extend(extract_swarm_specs(tc_args))
                         elif tc_name in ("view_file", "read_file") and clean_path:
                             norm_path = clean_path.lower()
                             if norm_path in seen_files:
@@ -448,13 +575,16 @@ def parse_conversation(
                 category = "System: Background Task Outputs"
                 pending_tool_calls = []
                 detail = extract_system_message_detail(content)
-                if step_idx <= 2 and not detected_parent_id:
-                    m_snd = re.search(
-                        r"\[Message\]\s+timestamp=[^\s]+\s+sender=([a-zA-Z0-9_\-]+)",
-                        content,
-                    )
-                    if m_snd:
-                        detected_parent_id = m_snd.group(1)
+                if not seen_planner_response:
+                    if not detected_parent_id:
+                        cand_parent = extract_parent_id_from_message(content)
+                        if cand_parent:
+                            detected_parent_id = cand_parent
+                    if not detected_subagent_role:
+                        swarm_role = extract_swarm_worker_role_from_message(content)
+                        if swarm_role:
+                            detected_subagent_role = swarm_role
+                            detected_subagent_type = "worker"
 
             elif step_type == "CONVERSATION_HISTORY":
                 activity = "History Compaction"
@@ -470,6 +600,14 @@ def parse_conversation(
                 tool_name = tool_info[0]
                 tool_args = tool_info[1]
                 primary_tool_name = tool_name
+
+                if (
+                    not is_swarm_dispatch_output(tool_name, content)
+                    and is_swarm_add_tool_call(tool_name, tool_args)
+                    and pending_subagent_specs
+                    and (is_error or "Encountered error" in content)
+                ):
+                    pending_subagent_specs.pop(0)
 
                 if is_subagent_dispatch_output(tool_name, content):
                     activity = "Subagent Dispatched"
@@ -511,37 +649,65 @@ def parse_conversation(
                     category = "Tool Output: `manage_subagents`"
                     parsed_agents = parse_manage_subagents_output(content)
                     for pa in parsed_agents:
-                        cid_found = pa.get("id") or pa.get("conversationId")
-                        if not cid_found:
-                            continue
-                        matched = False
-                        for ds in dispatched_subagents:
-                            if ds.get("id") == cid_found:
-                                if pa.get("role") and (
-                                    ds.get("role") in (None, "", "Autonomous Worker")
-                                    or pa.get("role") != "Autonomous Worker"
-                                ):
-                                    ds["role"] = pa["role"]
-                                if pa.get("type"):
-                                    ds["type"] = pa["type"]
-                                if pa.get("model"):
-                                    ds["model"] = pa["model"]
-                                matched = True
-                                break
-                        if not matched:
-                            dispatched_subagents.append(
-                                {
-                                    "id": cid_found,
-                                    "role": pa.get("role", "Autonomous Worker"),
-                                    "type": pa.get("type", "self"),
-                                    "model": pa.get("model", "inherit"),
-                                    "step_index": step_idx,
-                                }
-                            )
+                        _merge_dispatched_subagent(
+                            dispatched_subagents,
+                            {
+                                "id": pa.get("id") or pa.get("conversationId"),
+                                "role": pa.get("role", "Autonomous Worker"),
+                                "type": pa.get("type", "self"),
+                                "model": pa.get("model", "inherit"),
+                                "step_index": step_idx,
+                            },
+                        )
                     detail = (
                         f"Active subagent(s): {len(parsed_agents)}"
                         if parsed_agents
                         else "Manage subagents"
+                    )
+                elif is_swarm_dispatch_output(tool_name, content):
+                    activity = "Subagent Dispatched"
+                    tool_or_source = "`swarm`"
+                    category = "Tool Output: `swarm`"
+                    parsed_workers = parse_swarm_add_output(content)
+                    if not parsed_workers and is_error and pending_subagent_specs:
+                        pending_subagent_specs.pop(0)
+                    for pw in parsed_workers:
+                        spec = (
+                            pending_subagent_specs.pop(0)
+                            if pending_subagent_specs
+                            else {}
+                        )
+                        pw_role = pw.get("role") or ""
+                        spec_role = spec.get("role") or spec.get("Role") or ""
+                        role = (
+                            pw_role
+                            if pw_role and pw_role != "Swarm Worker"
+                            else (spec_role or pw_role or "Swarm Worker")
+                        )
+                        pw_model = pw.get("model") or ""
+                        spec_model = spec.get("model") or spec.get("Model") or ""
+                        model = (
+                            pw_model
+                            if pw_model and pw_model != "inherit"
+                            else (spec_model or pw_model or "inherit")
+                        )
+                        _merge_dispatched_subagent(
+                            dispatched_subagents,
+                            {
+                                "id": pw["id"],
+                                "role": role,
+                                "type": pw.get("type")
+                                or spec.get("type")
+                                or spec.get("TypeName")
+                                or "worker",
+                                "model": model,
+                                "step_index": step_idx,
+                            },
+                        )
+                    detail = (
+                        f"Dispatched {len(parsed_workers)} swarm worker(s)"
+                        if parsed_workers
+                        else "Swarm dispatch"
                     )
                 elif tool_name in ("view_file", "read_file") or "File Path:" in content:
                     activity = "File Content"
@@ -673,6 +839,9 @@ def parse_conversation(
                 step_record.update(native_tok)
             steps.append(step_record)
 
+    for brain_sub in discover_brain_dispatched_subagents(conv_dir, cid):
+        _merge_dispatched_subagent(dispatched_subagents, brain_sub)
+
     duration_seconds, active_agent_seconds, active_pairing_seconds = (
         compute_session_timings(steps, is_subagent=bool(detected_parent_id))
     )
@@ -742,8 +911,8 @@ def parse_conversation(
             "project": project,
             "model_name": conv_model_name,
             "models_used": models_used_str,
-            "created_at": start_time or datetime.now().isoformat(),
-            "updated_at": end_time or datetime.now().isoformat(),
+            "created_at": start_time or datetime.now(timezone.utc).isoformat(),
+            "updated_at": end_time or datetime.now(timezone.utc).isoformat(),
             "total_steps": len(steps),
             "total_characters": total_chars,
             "total_tokens": total_tokens,
@@ -763,6 +932,8 @@ def parse_conversation(
             "billed_input_tokens": total_billed_input_tokens,
             "billed_output_tokens": total_billed_output_tokens,
             "parent_id": detected_parent_id,
+            "subagent_role": detected_subagent_role,
+            "subagent_type": detected_subagent_type,
             "dispatched_subagents": dispatched_subagents,
             "compaction_count": compaction_count,
             "pruned_tokens": pruned_tokens,
@@ -800,31 +971,154 @@ def _recompute_conv_costs(data: dict, active_model: str) -> None:
     data["velocity"] = conv["velocity"]
 
 
+def _expand_parent_dirs(
+    brain_dir: Path,
+    selected_dirs: list[Path],
+    db_parents: dict[str, str | None],
+) -> list[Path]:
+    """Includes existing parent/coordinator directories for any selected child conversations."""
+    selected_map = {d.name: d for d in selected_dirs}
+    queue = list(selected_dirs)
+    while queue:
+        cdir = queue.pop(0)
+        cid = cdir.name
+        tx_path = _find_transcript_path(cdir)
+        p_id = _discover_parent_id_fast(cdir, tx_path)
+        if not p_id:
+            p_id = db_parents.get(cid)
+        if p_id and p_id not in selected_map:
+            p_dir = brain_dir / p_id
+            if p_dir.is_dir() and _find_transcript_path(p_dir) is not None:
+                selected_map[p_id] = p_dir
+                queue.append(p_dir)
+    return list(selected_map.values())
+
+
 def run_backfill(
-    brain_dir: Path = Path(os.path.expanduser("~/.gemini/antigravity/brain")),
+    brain_dir: Path | None = None,
     conversation_id: str | None = None,
     force: bool = False,
     db_path: Path | None = None,
     conversations_dir: Path | None = None,
+    missing_only: bool = False,
+    since: str | None = None,
+    include_children: bool = False,
+    recalibrate_quota: bool = False,
 ):
+    brain_dir = (
+        Path(brain_dir)
+        if brain_dir is not None
+        else Path(os.path.expanduser("~/.gemini/antigravity/brain"))
+    )
     target_db = Path(db_path) if db_path else DEFAULT_DB_PATH
     init_db(target_db)
+
+    since_ts: float | None = None
+    if since is not None:
+        since_ts = _parse_iso_to_utc_ts(since)
+        if since_ts is None:
+            raise ValueError(f"Invalid --since timestamp: {since!r}")
 
     if not brain_dir.exists():
         print(f"Brain directory not found at {brain_dir}")
         return
 
     t_start = time.time()
+    parsed_cache: dict[str, dict | None] = {}
+
     if conversation_id:
         target = brain_dir / conversation_id
         if not target.exists():
             print(f"Conversation directory not found: {target}")
             return
         conv_dirs = [target]
+        if include_children:
+            seen_ids = {conversation_id}
+            queue = [target]
+            db_children_by_parent: dict[str, list[str]] = {}
+            pre_conn = get_db_connection(target_db)
+            try:
+                for row in pre_conn.execute(
+                    "SELECT id, parent_id FROM conversations WHERE parent_id IS NOT NULL"
+                ).fetchall():
+                    ch_id = row["id"] if isinstance(row, sqlite3.Row) else row[0]
+                    p_id = row["parent_id"] if isinstance(row, sqlite3.Row) else row[1]
+                    if p_id and ch_id:
+                        db_children_by_parent.setdefault(p_id, []).append(ch_id)
+            finally:
+                pre_conn.close()
+
+            while queue:
+                cur_dir = queue.pop(0)
+                cur_id = cur_dir.name
+                child_ids: list[str] = [
+                    sub["id"]
+                    for sub in discover_brain_dispatched_subagents(cur_dir, cur_id)
+                    if sub.get("id")
+                ]
+                if cur_id not in parsed_cache:
+                    parsed_cache[cur_id] = parse_conversation(
+                        cur_dir, conversations_dir=conversations_dir
+                    )
+                pdata = parsed_cache[cur_id]
+                if pdata:
+                    for ch in pdata["conversation"].get("dispatched_subagents", []):
+                        if ch.get("id"):
+                            child_ids.append(ch["id"])
+                child_ids.extend(db_children_by_parent.get(cur_id, []))
+                for ch_id in child_ids:
+                    if ch_id not in seen_ids:
+                        seen_ids.add(ch_id)
+                        ch_dir = brain_dir / ch_id
+                        if ch_dir.is_dir():
+                            conv_dirs.append(ch_dir)
+                            queue.append(ch_dir)
     else:
-        conv_dirs = [
+        all_dirs = [
             p for p in brain_dir.iterdir() if p.is_dir() and not p.name.startswith(".")
         ]
+        if not missing_only and since_ts is None:
+            conv_dirs = all_dirs
+        else:
+            db_updated_at: dict[str, str | None] = {}
+            db_parents: dict[str, str | None] = {}
+            if missing_only:
+                pre_conn = get_db_connection(target_db)
+                try:
+                    for row in pre_conn.execute(
+                        "SELECT id, updated_at, parent_id FROM conversations"
+                    ).fetchall():
+                        r_id = row["id"] if isinstance(row, sqlite3.Row) else row[0]
+                        r_upd = row["updated_at"] if isinstance(row, sqlite3.Row) else row[1]
+                        r_pid = row["parent_id"] if isinstance(row, sqlite3.Row) else row[2]
+                        db_updated_at[r_id] = r_upd
+                        db_parents[r_id] = r_pid
+                finally:
+                    pre_conn.close()
+
+            selected_dirs: list[Path] = []
+            for cdir in all_dirs:
+                tx_path = _find_transcript_path(cdir)
+                if tx_path is None:
+                    continue
+                try:
+                    mtime = tx_path.stat().st_mtime
+                except OSError:
+                    continue
+
+                if since_ts is not None and mtime < since_ts:
+                    continue
+
+                if missing_only:
+                    cid = cdir.name
+                    if cid in db_updated_at:
+                        upd_ts = _parse_iso_to_utc_ts(db_updated_at[cid])
+                        if upd_ts is not None and mtime <= upd_ts + 60.0:
+                            continue
+
+                selected_dirs.append(cdir)
+
+            conv_dirs = _expand_parent_dirs(brain_dir, selected_dirs, db_parents)
 
     total_convs = len(conv_dirs)
     print(
@@ -844,7 +1138,11 @@ def run_backfill(
         "  [Pass 1/2] Parsing transcripts and discovering agent lineage...", flush=True
     )
     for i, cdir in enumerate(conv_dirs, 1):
-        data = parse_conversation(cdir, conversations_dir=conversations_dir)
+        c_name = cdir.name
+        if c_name in parsed_cache:
+            data = parsed_cache[c_name]
+        else:
+            data = parse_conversation(cdir, conversations_dir=conversations_dir)
         if not data:
             continue
         cid = data["conversation"]["id"]
@@ -953,7 +1251,7 @@ def run_backfill(
                         e_role = el[4]
                         e_type = el[5]
                         e_step = el[6]
-                    if e_pid and e_id not in parent_map:
+                    if e_pid and is_valid_subagent_id(e_pid) and e_id not in parent_map:
                         parent_map[e_id] = e_pid
                     if e_role and e_id not in subagent_meta:
                         subagent_meta[e_id] = {
@@ -1085,7 +1383,7 @@ def run_backfill(
                         s["model_name"] = resolved_m
                     _recompute_conv_costs(data, resolved_m)
 
-            if conversation_id is None:
+            if conversation_id is None and not missing_only and not since:
                 # Clean invalid/orphan zero-step stub rows from conversations
                 valid_stub_ids = set(data_by_id.keys()) | set(subagent_meta.keys())
                 # Delete any total_steps = 0 rows that are not valid subagents or have invalid IDs
@@ -1128,8 +1426,22 @@ def run_backfill(
                 conv["depth"] = depth
 
                 meta = subagent_meta.get(cid, {})
-                conv["subagent_role"] = meta.get("role") or conv.get("subagent_role")
-                conv["subagent_type"] = meta.get("type") or conv.get("subagent_type")
+                meta_role = meta.get("role")
+                conv_role = conv.get("subagent_role")
+                if conv_role and (
+                    not meta_role or meta_role in ("Autonomous Worker", "Swarm Worker")
+                ):
+                    conv["subagent_role"] = conv_role
+                else:
+                    conv["subagent_role"] = meta_role or conv_role
+
+                meta_type = meta.get("type")
+                conv_type = conv.get("subagent_type")
+                if conv_type and (not meta_type or meta_type == "self"):
+                    conv["subagent_type"] = conv_type
+                else:
+                    conv["subagent_type"] = meta_type or conv_type
+
                 conv["invoking_step_index"] = meta.get("step_index") or conv.get(
                     "invoking_step_index"
                 )
@@ -1448,7 +1760,9 @@ def run_backfill(
 
         # Calibrate and initialize quota state for historical backfill
         try:
-            sync_and_get_quota_state(conn, force_refresh=True)
+            sync_and_get_quota_state(
+                conn, force_refresh=True, recalibrate=recalibrate_quota
+            )
             conn.commit()
         except Exception:
             pass
@@ -1497,10 +1811,35 @@ if __name__ == "__main__":
         default=None,
         help="Path to native conversations directory (~/.gemini/antigravity/conversations)",
     )
+    parser.add_argument(
+        "--missing-only",
+        action="store_true",
+        help="Only backfill conversations missing from DB or with newer transcripts (plus their parent coordinators)",
+    )
+    parser.add_argument(
+        "--since",
+        type=str,
+        default=None,
+        help="Only backfill conversations whose transcript mtime is at or after this ISO date/timestamp",
+    )
+    parser.add_argument(
+        "--include-children",
+        action="store_true",
+        help="When used with --conversation-id, also backfill dispatched child subagents/workers",
+    )
+    parser.add_argument(
+        "--recalibrate-quota",
+        action="store_true",
+        help="Bypass prior EMA smoothing when recalibrating quota capacity after backfill",
+    )
     args = parser.parse_args()
     run_backfill(
         conversation_id=args.conversation_id,
         force=args.force,
         db_path=args.db_path,
         conversations_dir=args.conversations_dir,
+        missing_only=args.missing_only,
+        since=args.since,
+        include_children=args.include_children,
+        recalibrate_quota=args.recalibrate_quota,
     )
