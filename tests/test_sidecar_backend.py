@@ -2057,6 +2057,138 @@ def test_sse_hub_max_clients_eviction_and_dead_client_cleanup():
     assert data["fallbackCalled"] is True
 
 
+def test_sidecar_recursive_fleet_resolution_with_null_root_id_and_grandchild(tmp_path):
+    db_path = tmp_path / "test_recursive_fleet.db"
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.executescript("""
+    CREATE TABLE conversations (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        project TEXT,
+        model_name TEXT,
+        created_at TEXT,
+        updated_at TEXT,
+        total_steps INTEGER DEFAULT 0,
+        total_tokens INTEGER DEFAULT 0,
+        billed_cost REAL DEFAULT 0.0,
+        billed_input_tokens INTEGER DEFAULT 0,
+        billed_output_tokens INTEGER DEFAULT 0,
+        parent_id TEXT,
+        root_id TEXT,
+        depth INTEGER DEFAULT 0,
+        subagent_role TEXT,
+        subagent_type TEXT,
+        compaction_count INTEGER DEFAULT 0,
+        pruned_tokens INTEGER DEFAULT 0
+    );
+    CREATE TABLE steps (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id TEXT NOT NULL,
+        step_index INTEGER NOT NULL,
+        created_at TEXT,
+        step_type TEXT,
+        category TEXT,
+        activity TEXT,
+        tool_or_source TEXT,
+        est_tokens INTEGER DEFAULT 0,
+        billed_cost REAL DEFAULT 0.0,
+        billed_input_tokens INTEGER DEFAULT 0,
+        billed_output_tokens INTEGER DEFAULT 0,
+        detail TEXT
+    );
+    """)
+    cur.executemany(
+        """
+        INSERT INTO conversations (
+            id, title, model_name, created_at, updated_at, total_steps, total_tokens,
+            billed_cost, parent_id, root_id, depth, subagent_role, subagent_type
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                "root-1",
+                "Root Coordinator",
+                "Gemini 4 Carbon (Medium)",
+                "2026-11-29T10:00:00Z",
+                "2026-11-29T10:05:00Z",
+                10,
+                20000,
+                2.0,
+                None,
+                "root-1",
+                0,
+                None,
+                None,
+            ),
+            (
+                "child-1",
+                "Child Worker",
+                "Gemini 4 Hydrogen (High)",
+                "2026-11-29T10:01:00Z",
+                "2026-11-29T10:06:00Z",
+                15,
+                30000,
+                3.0,
+                "root-1",
+                None,
+                1,
+                "worker-1",
+                "worker",
+            ),
+            (
+                "grandchild-1",
+                "Grandchild Helper",
+                "Gemini 4 Hydrogen (High)",
+                "2026-11-29T10:02:00Z",
+                "2026-11-29T10:07:00Z",
+                25,
+                50000,
+                5.0,
+                "child-1",
+                None,
+                2,
+                "helper-1",
+                "worker",
+            ),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    worktree_root = Path(__file__).resolve().parents[1]
+    query_mjs_uri = (worktree_root / "sidecars" / "panel" / "query.mjs").as_uri()
+    node_code = f"""
+    import {{ DatabaseSync }} from 'node:sqlite';
+    import {{ openDatabase, getSessionData, getConversationFingerprint }} from '{query_mjs_uri}';
+    const db = openDatabase('{db_path}');
+    const session = getSessionData(db, 'root-1');
+    const fpBefore = getConversationFingerprint(db, 'root-1');
+    const rwDb = new DatabaseSync('{db_path}');
+    rwDb.prepare("UPDATE conversations SET billed_cost = 7.5, updated_at = '2026-11-29T10:12:00Z' WHERE id = 'grandchild-1'").run();
+    rwDb.close();
+    const fpAfter = getConversationFingerprint(db, 'root-1');
+    console.log(JSON.stringify({{ session, fpBefore, fpAfter }}));
+    """
+
+    res = subprocess.run(
+        ["node", "--input-type=module", "-e", node_code],
+        capture_output=True,
+        text=True,
+        cwd=worktree_root,
+    )
+    assert res.returncode == 0, f"Node script failed: {res.stderr}\nStdout: {res.stdout}"
+    data = json.loads(res.stdout)
+
+    fleet = data["session"]["fleet"]
+    assert fleet["is_swarm"] is True
+    assert len(fleet["nodes"]) == 3
+    assert {n["id"] for n in fleet["nodes"]} == {"root-1", "child-1", "grandchild-1"}
+    assert abs(fleet["total_cost"] - 10.0) < 1e-6
+    assert data["fpBefore"] != data["fpAfter"]
+
+
+
 
 
 

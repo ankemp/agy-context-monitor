@@ -446,19 +446,28 @@ def _sum_window_billed_cost(
     is_3p: bool,
 ) -> float | None:
     """Sums steps.billed_cost in [start_dt, end_dt] filtered to 3P or Gemini models."""
-    window_start_prefix = start_dt.strftime("%Y-%m-%dT%H:%M:%S")
-    window_end_prefix = end_dt.strftime("%Y-%m-%dT%H:%M:%S") + "z"
+    idx_start = start_dt.strftime("%Y-%m-%d")
+    start_norm = start_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    end_norm = end_dt.strftime("%Y-%m-%dT%H:%M:%S") + "z"
     total_billed_cost = 0.0
     try:
+        sql_where = (
+            "WHERE created_at >= ?"
+            " AND created_at <= ?"
+            " AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?"
+            " AND replace(created_at, ' ', 'T') <= ?"
+            " GROUP BY model_name"
+        )
+        params = (idx_start, end_norm, start_norm, end_norm)
         try:
             cur = conn.execute(
-                "SELECT model_name, SUM(billed_cost) FROM steps INDEXED BY idx_steps_created_cost WHERE created_at >= ? AND created_at <= ? GROUP BY model_name",
-                (window_start_prefix, window_end_prefix),
+                f"SELECT model_name, SUM(billed_cost) FROM steps INDEXED BY idx_steps_created_cost {sql_where}",
+                params,
             )
         except sqlite3.OperationalError:
             cur = conn.execute(
-                "SELECT model_name, SUM(billed_cost) FROM steps WHERE created_at >= ? AND created_at <= ? GROUP BY model_name",
-                (window_start_prefix, window_end_prefix),
+                f"SELECT model_name, SUM(billed_cost) FROM steps {sql_where}",
+                params,
             )
 
         for r in cur.fetchall():
@@ -635,6 +644,8 @@ def calibrate_capacity(
     remaining_fraction: float,
     reset_time: str,
     fallback_capacity: float,
+    *,
+    ignore_prior: bool = False,
 ) -> float:
     """
     Calibrates window compute capacity against steps recorded in SQLite:
@@ -645,9 +656,9 @@ def calibrate_capacity(
       returns existing persisted calibrated_capacity if > 0 else fallback_capacity
       (clamped to bucket bounds).
     - Applies Exponential Moving Average (EMA) smoothing when a valid prior
-      persisted_capacity > 0 exists:
+      persisted_capacity > 0 exists (unless ignore_prior=True):
           calibrated = 0.80 * persisted_capacity + 0.20 * raw_calibrated
-      Otherwise uses raw_calibrated directly for initial calibration.
+      Otherwise uses raw_calibrated directly for initial/re-anchored calibration.
     - Applies boundary clamping based on bucket family:
       * Gemini Weekly: [350.00, 1000.00]
       * Gemini 5-Hour: [100.00, 400.00]
@@ -732,7 +743,7 @@ def calibrate_capacity(
 
     raw_calibrated = total_billed_cost / used_fraction
 
-    if persisted_capacity > 0:
+    if persisted_capacity > 0 and not ignore_prior:
         prior_clamped = max(min_cap, min(max_cap, persisted_capacity))
         calibrated = 0.80 * prior_clamped + 0.20 * raw_calibrated
     else:
@@ -784,13 +795,14 @@ def sync_and_get_quota_state(
     force_refresh: bool = False,
     ttl_seconds: int | None = None,
     ls_fetcher: Any = None,
+    recalibrate: bool = False,
 ) -> QuotaStateList:
     """
     Checks cached quota_state from db. If cached rows exist, are younger than TTL (60s),
-    and not force_refresh, returns them.
+    and not force_refresh/recalibrate, returns them.
     Otherwise attempts discovery and RPC fetch under a single-flight lock.
-    If fetch succeeds, calibrates capacity and upserts into quota_state only if
-    remaining_fraction, reset_time, or calibrated_capacity changed (write suppression).
+    If fetch succeeds, calibrates capacity (bypassing EMA when recalibrate=True) and upserts
+    into quota_state only if remaining_fraction, reset_time, or calibrated_capacity changed (write suppression).
     If fetch fails, returns cached rows (even if expired) or synthesizes fallback rows.
     """
     if conn is None:
@@ -802,6 +814,7 @@ def sync_and_get_quota_state(
                 force_refresh=force_refresh,
                 ttl_seconds=ttl_seconds,
                 ls_fetcher=ls_fetcher,
+                recalibrate=recalibrate,
             )
 
     if ttl_seconds is None:
@@ -834,14 +847,14 @@ def sync_and_get_quota_state(
                     return False
         return True
 
-    if not force_refresh and _check_freshness(cached_rows):
+    if not force_refresh and not recalibrate and _check_freshness(cached_rows):
         return QuotaStateList(cached_rows)
 
     global _CACHED_LS_CREDS
     with _QUOTA_SYNC_LOCK:
         # Double-check freshness under lock
         cached_rows = get_quota_state(conn)
-        if not force_refresh and _check_freshness(cached_rows):
+        if not force_refresh and not recalibrate and _check_freshness(cached_rows):
             return QuotaStateList(cached_rows)
 
         raw_payload = None
@@ -952,6 +965,7 @@ def sync_and_get_quota_state(
                             remaining_fraction=rem_frac,
                             reset_time=reset_time,
                             fallback_capacity=fallback_cap,
+                            ignore_prior=recalibrate,
                         )
                         rows_to_upsert.append(
                             {
@@ -1408,10 +1422,18 @@ def calculate_quota_pacing(
                             WHERE h.hour_key >= ? AND h.hour_key <= ?
                         """
                         params = [start_h, end_h]
+                        three_p_cond = (
+                            "(LOWER(c.model_name) LIKE '%claude%'"
+                            " OR LOWER(c.model_name) LIKE '%sonnet%'"
+                            " OR LOWER(c.model_name) LIKE '%opus%'"
+                            " OR LOWER(c.model_name) LIKE '%gpt%'"
+                            " OR LOWER(c.model_name) LIKE '%o1%'"
+                            " OR LOWER(c.model_name) LIKE '%o3%')"
+                        )
                         if is_3p_bucket:
-                            join_sql += " AND (LOWER(c.model_name) LIKE '%claude%' OR LOWER(c.model_name) LIKE '%gpt%')"
+                            join_sql += f" AND {three_p_cond}"
                         else:
-                            join_sql += " AND (c.model_name IS NULL OR (NOT (LOWER(c.model_name) LIKE '%claude%' OR LOWER(c.model_name) LIKE '%gpt%')))"
+                            join_sql += f" AND (c.model_name IS NULL OR NOT {three_p_cond})"
                         cur = db_conn.execute(join_sql, params)
                     else:
                         cur = db_conn.execute(

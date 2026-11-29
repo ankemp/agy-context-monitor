@@ -2503,7 +2503,7 @@ def test_calibrate_capacity_clamps_stale_reset_time_and_upper_bound(tmp_path: Pa
     cal_sql, cal_params = step_queries[0]
     assert "created_at >=" in cal_sql
     assert "created_at <=" in cal_sql
-    assert len(cal_params) == 2
+    assert len(cal_params) == 4
 
     eqp = conn.execute(f"EXPLAIN QUERY PLAN {cal_sql}", cal_params).fetchall()
     eqp_str = " ".join(str(tuple(r)) for r in eqp)
@@ -2804,3 +2804,191 @@ def test_sync_refreshes_expired_reset_time_within_ttl_and_metrics_estimate(
     # $25 / $500 = 5% used -> 95.0% estimated remaining
     assert expired_metrics["weekly_estimated_remaining_pct"] == 95.0
     conn.close()
+
+
+def test_sum_window_billed_cost_handles_space_delimited_timestamps(tmp_path: Path):
+    """Verifies _sum_window_billed_cost sums both space-delimited and ISO 'T' timestamps in window."""
+    from context_monitor.quota import _sum_window_billed_cost
+
+    db_file = tmp_path / "test_space_ts.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute("INSERT INTO conversations (id, title) VALUES ('c1', 'Conv')")
+        conn.executemany(
+            """
+            INSERT INTO steps (conversation_id, step_index, created_at, model_name, billed_cost)
+            VALUES ('c1', ?, ?, 'Gemini 4 Neon', ?)
+            """,
+            [
+                (1, "2026-11-26 16:00:00", 12.5),
+                (2, "2026-11-26T16:30:00Z", 7.5),
+                (3, "2026-11-26 14:00:00", 100.0),  # Before window start
+            ],
+        )
+        conn.commit()
+
+        start_dt = datetime(2026, 11, 26, 15, 1, 47, tzinfo=timezone.utc)
+        end_dt = datetime(2026, 11, 26, 17, 0, 0, tzinfo=timezone.utc)
+        total = _sum_window_billed_cost(conn, start_dt, end_dt, is_3p=False)
+        assert total == pytest.approx(20.0, abs=1e-6)
+
+
+def test_calibrate_capacity_ignore_prior_bypasses_ema(tmp_path: Path):
+    """Verifies ignore_prior=True bypasses 80/20 EMA smoothing against prior calibrated_capacity."""
+    db_file = tmp_path / "test_ignore_prior.db"
+    init_db(db_file)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    reset_time = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    step_ts = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with get_db_connection(db_file) as conn:
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.5,
+                    "reset_time": reset_time,
+                    "calibrated_capacity": 400.0,
+                    "fetched_at": now.isoformat(),
+                }
+            ],
+        )
+        conn.execute("INSERT INTO conversations (id, title) VALUES ('c1', 'Conv')")
+        conn.execute(
+            """
+            INSERT INTO steps (conversation_id, step_index, created_at, model_name, billed_cost)
+            VALUES ('c1', 1, ?, 'Gemini 4 Neon', 300.0)
+            """,
+            (step_ts,),
+        )
+        conn.commit()
+
+        ema_val = calibrate_capacity(
+            conn, "gemini-weekly", 0.5, reset_time, 672.0, ignore_prior=False
+        )
+        assert ema_val == 440.0
+
+        direct_val = calibrate_capacity(
+            conn, "gemini-weekly", 0.5, reset_time, 672.0, ignore_prior=True
+        )
+        assert direct_val == 600.0
+
+
+def test_sync_and_get_quota_state_recalibrate_flag(tmp_path: Path):
+    """Verifies sync_and_get_quota_state(..., recalibrate=True) persists non-EMA recalibrated capacity."""
+    from context_monitor.db import get_quota_state
+
+    db_file = tmp_path / "test_recalibrate_flag.db"
+    init_db(db_file)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    reset_time = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    step_ts = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with get_db_connection(db_file) as conn:
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.8,
+                    "reset_time": reset_time,
+                    "calibrated_capacity": 400.0,
+                    "fetched_at": now.isoformat(),
+                }
+            ],
+        )
+        conn.execute("INSERT INTO conversations (id, title) VALUES ('c1', 'Conv')")
+        conn.execute(
+            """
+            INSERT INTO steps (conversation_id, step_index, created_at, model_name, billed_cost)
+            VALUES ('c1', 1, ?, 'Gemini 4 Neon', 300.0)
+            """,
+            (step_ts,),
+        )
+        conn.commit()
+
+        res = sync_and_get_quota_state(
+            conn,
+            force_refresh=True,
+            ls_fetcher=lambda: {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {
+                                "bucketId": "gemini-weekly",
+                                "window": "weekly",
+                                "remainingFraction": 0.5,
+                                "resetTime": reset_time,
+                            }
+                        ],
+                    }
+                ]
+            },
+            recalibrate=True,
+        )
+        assert res["gemini-weekly"]["calibrated_capacity"] == 600.0
+        persisted = {r["bucket_id"]: r for r in get_quota_state(conn)}
+        assert persisted["gemini-weekly"]["calibrated_capacity"] == 600.0
+
+
+def test_calculate_quota_pacing_3p_rollup_filter_includes_sonnet_opus_o1_o3(tmp_path: Path):
+    """Verifies hourly_step_rollups fallback classifies sonnet/opus/o1/o3 as 3p rather than gemini."""
+    db_file = tmp_path / "test_3p_rollup.db"
+    init_db(db_file)
+    now = datetime.now(timezone.utc).replace(minute=30, second=0, microsecond=0)
+    hour_key = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H")
+    reset_time = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, title, model_name) VALUES ('c-sonnet', 'S', 'Sonnet 4.5')"
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, title, model_name) VALUES ('c-o3', 'O3', 'o3-mini')"
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, title, model_name) VALUES ('c-gemini', 'G', 'Gemini 4 Neon')"
+        )
+        conn.executemany(
+            """
+            INSERT INTO hourly_step_rollups (hour_key, conversation_id, est_tokens, billed_tokens)
+            VALUES (?, ?, ?, ?)
+            """,
+            [
+                (hour_key, "c-sonnet", 1000, 5000),
+                (hour_key, "c-o3", 2000, 7000),
+                (hour_key, "c-gemini", 300, 900),
+            ],
+        )
+        conn.commit()
+
+        pacing_3p = calculate_quota_pacing(
+            remaining_fraction=0.9,
+            reset_time_iso=reset_time,
+            window_hours=168,
+            calibrated_capacity=200.0,
+            now=now,
+            conn=conn,
+            bucket_id="3p-weekly",
+        )
+        pacing_gem = calculate_quota_pacing(
+            remaining_fraction=0.9,
+            reset_time_iso=reset_time,
+            window_hours=168,
+            calibrated_capacity=672.0,
+            now=now,
+            conn=conn,
+            bucket_id="gemini-weekly",
+        )
+        # 168 - 120 = 48.0 elapsed hours: 3p has 12000 billed / 48 = 250.0, 3000 est / 48 = 62.5
+        assert pacing_3p["billed_tph"] == 250.0
+        assert pacing_3p["est_tph"] == 62.5
+        assert pacing_gem["billed_tph"] == 18.75
+        assert pacing_gem["est_tph"] == 6.25
+

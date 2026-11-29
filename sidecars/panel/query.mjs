@@ -1010,6 +1010,10 @@ export function getConversationFingerprint(db, cid = null, inspectCid = null) {
   }
 
   const effectiveRoot = targetConv ? (resolveConversationRoot(db, targetConv) || targetConv.id || cid) : cid;
+  const resolvedFleetIds = effectiveRoot ? resolveFleetIds(db, effectiveRoot) : [];
+  const fleetIds = (resolvedFleetIds && resolvedFleetIds.length > 0)
+    ? resolvedFleetIds
+    : [effectiveRoot].filter(Boolean);
 
   let nodeCount = 0;
   let maxUpdated = '';
@@ -1018,27 +1022,8 @@ export function getConversationFingerprint(db, cid = null, inspectCid = null) {
   let sumCost = 0;
   let sumCompactions = 0;
 
-  try {
-    const row = db.prepare(`
-      SELECT
-        COUNT(*) as node_count,
-        COALESCE(MAX(updated_at), '') as max_updated,
-        COALESCE(SUM(total_steps), 0) as sum_steps,
-        COALESCE(SUM(total_tokens), 0) as sum_tokens,
-        ROUND(COALESCE(SUM(billed_cost), 0.0), 6) as sum_cost,
-        COALESCE(SUM(compaction_count), 0) as sum_compactions
-      FROM conversations
-      WHERE id = ? OR root_id = ? OR parent_id = ?
-    `).get(effectiveRoot, effectiveRoot, effectiveRoot);
-    if (row) {
-      nodeCount = Number(row.node_count) || 0;
-      maxUpdated = row.max_updated || '';
-      sumSteps = Number(row.sum_steps) || 0;
-      sumTokens = Number(row.sum_tokens) || 0;
-      sumCost = Number(row.sum_cost) || 0;
-      sumCompactions = Number(row.sum_compactions) || 0;
-    }
-  } catch {
+  if (fleetIds.length > 0) {
+    const placeholders = fleetIds.map(() => '?').join(', ');
     try {
       const row = db.prepare(`
         SELECT
@@ -1049,8 +1034,8 @@ export function getConversationFingerprint(db, cid = null, inspectCid = null) {
           ROUND(COALESCE(SUM(billed_cost), 0.0), 6) as sum_cost,
           COALESCE(SUM(compaction_count), 0) as sum_compactions
         FROM conversations
-        WHERE id = ? OR root_id = ?
-      `).get(effectiveRoot, effectiveRoot);
+        WHERE id IN (${placeholders})
+      `).get(...fleetIds);
       if (row) {
         nodeCount = Number(row.node_count) || 0;
         maxUpdated = row.max_updated || '';
@@ -1070,28 +1055,8 @@ export function getConversationFingerprint(db, cid = null, inspectCid = null) {
             ROUND(COALESCE(SUM(billed_cost), 0.0), 6) as sum_cost,
             0 as sum_compactions
           FROM conversations
-          WHERE id = ? OR root_id = ? OR parent_id = ?
-        `).get(effectiveRoot, effectiveRoot, effectiveRoot);
-        if (row) {
-          nodeCount = Number(row.node_count) || 0;
-          maxUpdated = row.max_updated || '';
-          sumSteps = Number(row.sum_steps) || 0;
-          sumTokens = Number(row.sum_tokens) || 0;
-          sumCost = Number(row.sum_cost) || 0;
-        }
-      } catch {
-      try {
-        const row = db.prepare(`
-          SELECT
-            COUNT(*) as node_count,
-            COALESCE(MAX(updated_at), '') as max_updated,
-            COALESCE(SUM(total_steps), 0) as sum_steps,
-            COALESCE(SUM(total_tokens), 0) as sum_tokens,
-            ROUND(COALESCE(SUM(billed_cost), 0.0), 6) as sum_cost,
-            0 as sum_compactions
-          FROM conversations
-          WHERE id = ?
-        `).get(effectiveRoot);
+          WHERE id IN (${placeholders})
+        `).get(...fleetIds);
         if (row) {
           nodeCount = Number(row.node_count) || 0;
           maxUpdated = row.max_updated || '';
@@ -1110,8 +1075,8 @@ export function getConversationFingerprint(db, cid = null, inspectCid = null) {
               0.0 as sum_cost,
               0 as sum_compactions
             FROM conversations
-            WHERE id = ?
-          `).get(effectiveRoot);
+            WHERE id IN (${placeholders})
+          `).get(...fleetIds);
           if (row) {
             nodeCount = Number(row.node_count) || 0;
             maxUpdated = row.max_updated || '';
@@ -1122,7 +1087,6 @@ export function getConversationFingerprint(db, cid = null, inspectCid = null) {
       }
     }
   }
-}
 
   let inspectPart = inspectCid || '';
   if (inspectCid && inspectCid !== effectiveRoot) {
@@ -1311,29 +1275,36 @@ export function getSessionData(db, cid, inspectCid = null, now = null) {
 
   // Swarm fleet rollups and topology
   const effectiveRoot = resolveConversationRoot(db, targetConv);
+  const resolvedFleetIds = effectiveRoot ? resolveFleetIds(db, effectiveRoot) : [];
+  const fleetIds = (resolvedFleetIds && resolvedFleetIds.length > 0)
+    ? resolvedFleetIds
+    : [effectiveRoot].filter(Boolean);
   let swarmRows = [];
-  try {
-    swarmRows = db.prepare(`
-      SELECT id, title, model_name, total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens, parent_id, root_id, depth, subagent_role, subagent_type, compaction_count, pruned_tokens
-      FROM conversations
-      WHERE root_id = ? OR id = ?
-    `).all(effectiveRoot, effectiveRoot);
-  } catch {
+  if (fleetIds.length > 0) {
+    const placeholders = fleetIds.map(() => '?').join(', ');
     try {
       swarmRows = db.prepare(`
-        SELECT id, title, model_name, total_steps, total_tokens, billed_cost, parent_id, root_id
+        SELECT id, title, model_name, total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens, parent_id, root_id, depth, subagent_role, subagent_type, compaction_count, pruned_tokens
         FROM conversations
-        WHERE root_id = ? OR id = ?
-      `).all(effectiveRoot, effectiveRoot);
+        WHERE id IN (${placeholders})
+      `).all(...fleetIds);
     } catch {
       try {
         swarmRows = db.prepare(`
-          SELECT id, title, model_name, total_steps, total_tokens, billed_cost
+          SELECT id, title, model_name, total_steps, total_tokens, billed_cost, parent_id, root_id
           FROM conversations
-          WHERE id = ?
-        `).all(effectiveRoot);
+          WHERE id IN (${placeholders})
+        `).all(...fleetIds);
       } catch {
-        swarmRows = [targetConv];
+        try {
+          swarmRows = db.prepare(`
+            SELECT id, title, model_name, total_steps, total_tokens, billed_cost
+            FROM conversations
+            WHERE id IN (${placeholders})
+          `).all(...fleetIds);
+        } catch {
+          swarmRows = [targetConv];
+        }
       }
     }
   }
