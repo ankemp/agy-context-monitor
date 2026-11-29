@@ -159,6 +159,16 @@ CREATE TABLE IF NOT EXISTS hourly_step_rollups (
     billed_cost REAL DEFAULT 0.0,
     PRIMARY KEY (hour_key, conversation_id)
 );
+
+CREATE TABLE IF NOT EXISTS hourly_model_rollups (
+    hour_key TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    step_count INTEGER DEFAULT 0,
+    billed_tokens INTEGER DEFAULT 0,
+    billed_cost REAL DEFAULT 0.0,
+    PRIMARY KEY (hour_key, conversation_id, model_name)
+);
 """
 
 INDEXES_SQL = """
@@ -192,6 +202,7 @@ CREATE INDEX IF NOT EXISTS idx_blocks_conv_hash ON transcript_blocks(conversatio
 CREATE INDEX IF NOT EXISTS idx_blocks_conv_step ON transcript_blocks(conversation_id, step_index);
 CREATE INDEX IF NOT EXISTS idx_blocks_tools ON transcript_blocks(block_type) WHERE block_type = 'tools';
 CREATE INDEX IF NOT EXISTS idx_rollups_conv ON hourly_step_rollups(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_model_rollups_conv ON hourly_model_rollups(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_quota_resets_reset_at ON quota_reset_events(reset_at);
 CREATE INDEX IF NOT EXISTS idx_quota_resets_bucket_time ON quota_reset_events(bucket_id, reset_at DESC);
 """
@@ -944,10 +955,56 @@ def get_latest_quota_reset(
     return _row_to_quota_reset_dict(row) if row is not None else None
 
 
+def _populate_hourly_model_rollups(
+    conn: sqlite3.Connection, conversation_id: str | None = None
+) -> None:
+    """Deletes and recomputes hourly_model_rollups for all rows or one conversation."""
+    where_filter = "s.created_at IS NOT NULL AND s.created_at != ''"
+    params: tuple[Any, ...] = ()
+    try:
+        if conversation_id is not None:
+            conn.execute(
+                "DELETE FROM hourly_model_rollups WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            where_filter = f"s.conversation_id = ? AND {where_filter}"
+            params = (conversation_id,)
+        else:
+            conn.execute("DELETE FROM hourly_model_rollups")
+
+        conn.execute(
+            f"""
+            INSERT INTO hourly_model_rollups (
+                hour_key, conversation_id, model_name, step_count, billed_tokens, billed_cost
+            )
+            SELECT
+                substr(replace(s.created_at, ' ', 'T'), 1, 13) AS hour_key,
+                s.conversation_id,
+                COALESCE(NULLIF(TRIM(s.model_name), ''), NULLIF(TRIM(c.model_name), ''), 'Gemini Flash') AS resolved_model,
+                COUNT(*) AS step_count,
+                COALESCE(SUM(COALESCE(s.billed_input_tokens, 0) + COALESCE(s.billed_output_tokens, 0)), 0) AS billed_tokens,
+                COALESCE(SUM(COALESCE(s.billed_cost, 0.0)), 0.0) AS billed_cost
+            FROM steps s
+            LEFT JOIN conversations c ON s.conversation_id = c.id
+            WHERE {where_filter}
+            GROUP BY hour_key, s.conversation_id, resolved_model
+            """,
+            params,
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+
+
+def _rebuild_hourly_model_rollups(conn: sqlite3.Connection) -> None:
+    """Rebuilds hourly_model_rollups from steps joined with conversations."""
+    _populate_hourly_model_rollups(conn)
+
+
 def refresh_conversation_rollups(
     conn: sqlite3.Connection, conversation_id: str
 ) -> None:
-    """Recomputes and updates hourly_step_rollups for a specific conversation."""
+    """Recomputes and updates hourly rollup tables for a specific conversation."""
     was_in_transaction = getattr(conn, "in_transaction", False)
     conn.execute(
         "DELETE FROM hourly_step_rollups WHERE conversation_id = ?",
@@ -971,6 +1028,7 @@ def refresh_conversation_rollups(
         """,
         (conversation_id,),
     )
+    _populate_hourly_model_rollups(conn, conversation_id)
     if not was_in_transaction:
         conn.commit()
         _record_rollup_synced(conn)
@@ -1019,6 +1077,7 @@ def _rebuild_hourly_rollups(conn: sqlite3.Connection) -> None:
         GROUP BY hour_key, conversation_id
         """
     )
+    _rebuild_hourly_model_rollups(conn)
     if not was_in_transaction:
         conn.commit()
 
@@ -1066,8 +1125,27 @@ def _stats_differ(
     )
 
 
+def _ensure_model_rollups_populated(
+    conn: sqlite3.Connection, cur: sqlite3.Cursor, in_tx: bool
+) -> None:
+    """Backfills hourly_model_rollups on upgraded DBs where hourly_step_rollups is already populated."""
+    try:
+        has_model_rollups = (
+            cur.execute("SELECT 1 FROM hourly_model_rollups LIMIT 1").fetchone()
+            is not None
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return
+        raise
+    if not has_model_rollups:
+        _rebuild_hourly_model_rollups(conn)
+        if not in_tx:
+            conn.commit()
+
+
 def ensure_rollups_synced(conn: sqlite3.Connection, force: bool = False) -> None:
-    """Verifies that hourly_step_rollups matches the steps table and rebuilds if out of sync."""
+    """Verifies that hourly_step_rollups and hourly_model_rollups match steps and rebuilds if out of sync."""
     with _ROLLUP_SYNC_LOCK:
         cur = conn.cursor()
         in_tx = getattr(conn, "in_transaction", False)
@@ -1108,7 +1186,10 @@ def ensure_rollups_synced(conn: sqlite3.Connection, force: bool = False) -> None
                 _record_rollup_synced(conn)
             return
 
-        # 4. When _LAST_SYNCED_STATE misses (e.g. cross-process sync or after cache clear):
+        # 4. When _LAST_SYNCED_STATE misses (e.g. cross-process sync, upgraded DB, or after cache clear):
+        # Backfill hourly_model_rollups before any single-conversation refresh can seed a partial table.
+        _ensure_model_rollups_populated(conn, cur, in_tx)
+
         max_id_row = cur.execute("SELECT MAX(id) FROM steps").fetchone()
         max_id = (max_id_row[0] or 0) if max_id_row else 0
 

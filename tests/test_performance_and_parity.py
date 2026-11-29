@@ -1695,4 +1695,86 @@ def test_rollup_sync_latest_conv_heuristic_fast_path(tmp_path):
     conn.close()
 
 
+def test_hourly_model_rollups_sync_and_upgrade(tmp_path):
+    from context_monitor.db import (
+        ensure_rollups_synced,
+        invalidate_rollups_sync_cache,
+        refresh_conversation_rollups,
+    )
+
+    db_file = tmp_path / "test_model_rollups.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    cur = conn.cursor()
+
+    tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+    assert "hourly_model_rollups" in tables
+    indexes = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()]
+    assert "idx_model_rollups_conv" in indexes
+
+    # Seed conversation with NULL step model fallback + explicit model switch + raw alias
+    cur.execute(
+        """
+        INSERT INTO conversations (id, title, project, model_name, created_at, total_steps, total_tokens)
+        VALUES ('c_m1', 'Model Rollup Conv', 'proj-a', 'Gemini 4 Carbon (Medium)', '2026-10-18T10:00:00Z', 3, 1500)
+        """
+    )
+    cur.execute(
+        """
+        INSERT INTO steps (conversation_id, step_index, created_at, model_name, est_tokens, billed_cost, billed_input_tokens, billed_output_tokens)
+        VALUES
+        ('c_m1', 1, '2026-10-18T10:15:00Z', NULL, 500, 0.12, 100, 50),
+        ('c_m1', 2, '2026-10-18T10:45:00Z', 'model_placeholder_m525', 400, 0.25, 200, 100),
+        ('c_m1', 3, '2026-10-18T10:50:00Z', 'Gemini 4 Hydrogen (High)', 600, 0.30, 300, 100)
+        """
+    )
+    conn.commit()
+
+    refresh_conversation_rollups(conn, "c_m1")
+    rows = cur.execute(
+        """
+        SELECT hour_key, model_name, step_count, billed_tokens, billed_cost
+        FROM hourly_model_rollups
+        WHERE conversation_id = 'c_m1'
+        ORDER BY model_name ASC
+        """
+    ).fetchall()
+    by_model = {r["model_name"]: dict(r) for r in rows}
+    assert by_model["Gemini 4 Carbon (Medium)"]["billed_tokens"] == 150
+    assert abs(by_model["Gemini 4 Carbon (Medium)"]["billed_cost"] - 0.12) < 1e-6
+    assert by_model["Gemini 4 Hydrogen (High)"]["billed_tokens"] == 400
+    assert by_model["model_placeholder_m525"]["billed_tokens"] == 300
+
+    # Simulate upgraded DB: hourly_step_rollups populated, hourly_model_rollups empty
+    conn.execute("DELETE FROM hourly_model_rollups")
+    conn.commit()
+    invalidate_rollups_sync_cache()
+
+    ensure_rollups_synced(conn)
+    rebuilt_cnt = cur.execute("SELECT COUNT(*) FROM hourly_model_rollups").fetchone()[0]
+    assert rebuilt_cnt == 3
+
+    # Warm-cache O(1) check executes 0 queries against steps
+    executed = []
+    class SpyConn:
+        def __init__(self, real): self._r = real
+        def cursor(self):
+            real_c = self._r.cursor()
+            return type("C", (), {
+                "execute": lambda _, s, p=(): (executed.append(s), real_c.execute(s, p))[1],
+                "fetchall": lambda _: real_c.fetchall(),
+                "fetchone": lambda _: real_c.fetchone(),
+                "__getattr__": lambda _, n: getattr(real_c, n),
+            })()
+        def execute(self, s, p=()):
+            executed.append(s)
+            return self._r.execute(s, p)
+        def __getattr__(self, n): return getattr(self._r, n)
+
+    ensure_rollups_synced(SpyConn(conn))
+    assert not any("steps" in q.lower() for q in executed)
+    conn.close()
+
+
+
 
