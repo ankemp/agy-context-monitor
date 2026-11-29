@@ -2997,6 +2997,104 @@ def test_query_timeline_data_cycle_project_filtering(tmp_path: Path):
         assert today_all["projects"] == {"project-alpha": 4000, "project-beta": 7000}
 
 
+def test_query_timeline_data_project_model_breakdown(tmp_path: Path):
+    db_file = tmp_path / "test_tl_models.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+        today_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        today_str = now_utc.strftime("%Y-%m-%d")
+
+        conn.execute(
+            "INSERT INTO conversations (id, title, project, model_name, created_at) VALUES ('c1', 'C1', 'proj-alpha', 'Gemini 4 Carbon (Medium)', ?)",
+            (today_iso,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, title, project, model_name, created_at) VALUES ('c2', 'C2', 'proj-beta', 'Gemini 4 Neon (High)', ?)",
+            (today_iso,),
+        )
+        conn.execute(
+            """
+            INSERT INTO steps (conversation_id, step_index, created_at, model_name, est_tokens, billed_cost, billed_input_tokens, billed_output_tokens)
+            VALUES
+            ('c1', 1, ?, 'model_placeholder_m525', 1000, 0.40, 800, 200),
+            ('c1', 2, ?, 'Gemini 4 Hydrogen (Medium)', 500, 0.15, 400, 100),
+            ('c1', 3, ?, NULL, 300, 0.10, 200, 100),
+            ('c2', 1, ?, 'Gemini 4 Neon (High)', 2000, 1.50, 1500, 500)
+            """,
+            (today_iso, today_iso, today_iso, today_iso),
+        )
+        conn.commit()
+
+        # Filtered to proj-alpha: models grouped by family, proj-beta excluded
+        res_alpha = api_routes.query_timeline_data(conn, days=7, tz="UTC", project="proj-alpha")
+        day_alpha = next(d for d in res_alpha if d["day"] == today_str)
+        assert day_alpha["models"] == {
+            "Gemini 4 Hydrogen": 1500,
+            "Gemini 4 Carbon": 300,
+        }
+        assert abs(day_alpha["model_costs"]["Gemini 4 Hydrogen"] - 0.55) < 1e-4
+        assert abs(day_alpha["model_costs"]["Gemini 4 Carbon"] - 0.10) < 1e-4
+        assert sum(day_alpha["models"].values()) == day_alpha["tokens"]
+
+        # Bounded vs unbounded parity holds with models & model_costs
+        res_alpha_all = api_routes.query_timeline_data(conn, days=None, tz="UTC", project="proj-alpha")
+        assert res_alpha == res_alpha_all[-7:]
+
+        # All projects mode keeps models empty
+        res_all = api_routes.query_timeline_data(conn, days=7, tz="UTC", project="all")
+        day_all = next(d for d in res_all if d["day"] == today_str)
+        assert day_all["models"] == {}
+        assert day_all["model_costs"] == {}
+
+
+def test_query_timeline_data_cycle_project_model_boundary_and_fallback(tmp_path: Path):
+    db_file = tmp_path / "test_tl_cycle_models.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        now_utc = datetime.now(timezone.utc).replace(minute=30, second=0, microsecond=0)
+        reset_utc = now_utc + timedelta(days=3)
+        start_utc = reset_utc - timedelta(days=7)
+        before_boundary = (start_utc - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+        after_boundary = (start_utc + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        start_day_str = start_utc.strftime("%Y-%m-%d")
+
+        conn.execute(
+            """
+            INSERT INTO quota_state (bucket_id, group_name, window, remaining_fraction, reset_time, calibrated_capacity, fetched_at)
+            VALUES ('gemini-weekly', 'Gemini Weekly', 'weekly', 0.8, ?, 100.0, ?)
+            """,
+            (reset_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, title, project, model_name, created_at) VALUES ('cb1', 'Boundary', 'proj-b', 'Gemini 3.8 Flash (High)', ?)",
+            (before_boundary,),
+        )
+        conn.execute(
+            """
+            INSERT INTO steps (conversation_id, step_index, created_at, model_name, est_tokens, billed_cost, billed_input_tokens, billed_output_tokens)
+            VALUES
+            ('cb1', 1, ?, 'Gemini 4 Neon (High)', 999, 0.99, 900, 99),
+            ('cb1', 2, ?, 'gemini-pro-orchestrator-argon', 500, 0.25, 400, 100)
+            """,
+            (before_boundary, after_boundary),
+        )
+        conn.commit()
+
+        tl_cycle = api_routes.query_timeline_data(conn, days="cycle", tz="UTC", project="proj-b")
+        start_item = tl_cycle[0]
+        assert start_item["day"] == start_day_str
+        assert start_item["tokens"] == 500
+        assert start_item["models"] == {"Gemini 4 Argon": 500}
+        assert abs(start_item["model_costs"]["Gemini 4 Argon"] - 0.25) < 1e-4
+
+        # Fallback to steps if hourly_model_rollups is missing
+        conn.execute("DROP TABLE hourly_model_rollups")
+        conn.commit()
+        tl_fallback = api_routes.query_timeline_data(conn, days="cycle", tz="UTC", project="proj-b")
+        assert tl_fallback[0]["models"] == {"Gemini 4 Argon": 500}
+
+
 def test_get_target_tz_handles_zoneinfo_and_tzinfo_instances(monkeypatch):
     """Verifies get_target_tz directly returns ZoneInfo and tzinfo instances without
     raising TypeError or falling back to environment/system local timezone.

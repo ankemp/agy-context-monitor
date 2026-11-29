@@ -981,6 +981,8 @@ def _make_timeline_item(
     tokens: int = 0,
     cost: float = 0.0,
     projects: dict[str, int] | None = None,
+    models: dict[str, int] | None = None,
+    model_costs: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     item: dict[str, Any] = {
         "day": day,
@@ -989,6 +991,12 @@ def _make_timeline_item(
         "tokens": tokens,
         "cost": round(cost, 2),
         "projects": projects if projects is not None else {},
+        "models": models if models is not None else {},
+        "model_costs": (
+            {k: round(v, 4) for k, v in model_costs.items()}
+            if model_costs is not None
+            else {}
+        ),
     }
     if label is not None:
         item["label"] = label
@@ -996,6 +1004,87 @@ def _make_timeline_item(
         item["is_reset"] = is_reset
         item["is_future"] = is_future
     return item
+
+
+def _append_project_filter(
+    conditions: list[str],
+    params: list[Any],
+    project: str | None,
+    col_prefix: str = "",
+) -> None:
+    """Appends SQL conversation_id filter for a specific project or '(unassigned)'."""
+    if not project or project == "all":
+        return
+    if project == "(unassigned)":
+        conditions.append(
+            f"{col_prefix}conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = '')"
+        )
+    else:
+        conditions.append(
+            f"{col_prefix}conversation_id IN (SELECT id FROM conversations WHERE project = ?)"
+        )
+        params.append(project)
+
+
+def _qualify_steps_where(where_clause: str, hour_expr: str) -> str:
+    """Adapts a rollup WHERE clause for a joined `steps s` query."""
+    return where_clause.replace("hour_key", hour_expr).replace(
+        "conversation_id IN", "s.conversation_id IN"
+    )
+
+
+def _query_steps_model_rows(
+    cur: sqlite3.Cursor, where_sql: str, params: list[Any]
+) -> list[sqlite3.Row]:
+    """Queries hourly per-model billed tokens and costs directly from steps."""
+    return cur.execute(
+        f"""
+        SELECT
+            substr(replace(s.created_at, ' ', 'T'), 1, 13) AS hour_key,
+            COALESCE(NULLIF(TRIM(s.model_name), ''), NULLIF(TRIM(c.model_name), ''), 'Gemini Flash') AS resolved_model,
+            COALESCE(SUM(COALESCE(s.billed_input_tokens, 0) + COALESCE(s.billed_output_tokens, 0)), 0) AS tokens,
+            COALESCE(SUM(COALESCE(s.billed_cost, 0.0)), 0.0) AS cost
+        FROM steps s
+        LEFT JOIN conversations c ON s.conversation_id = c.id
+        {where_sql}
+        GROUP BY hour_key, resolved_model
+        """,
+        tuple(params),
+    ).fetchall()
+
+
+def _query_timeline_model_rows(
+    cur: sqlite3.Cursor,
+    where_clause: str,
+    params: list[Any],
+    legacy_where: str,
+    boundary_spec: tuple[str, str, list[Any]] | None = None,
+) -> list[sqlite3.Row]:
+    """Queries hourly per-model billed tokens and costs for a project-filtered timeline."""
+    try:
+        model_rows = cur.execute(
+            f"""
+            SELECT
+                hour_key,
+                model_name AS resolved_model,
+                billed_tokens AS tokens,
+                billed_cost AS cost
+            FROM hourly_model_rollups
+            {where_clause}
+            """,
+            tuple(params),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        model_rows = _query_steps_model_rows(cur, legacy_where, params)
+
+    if boundary_spec is not None:
+        start_hour, b_clause, b_params = boundary_spec
+        b_model_rows = _query_steps_model_rows(cur, b_clause, b_params)
+        model_rows = [r for r in model_rows if r["hour_key"] != start_hour] + list(
+            b_model_rows
+        )
+
+    return list(model_rows)
 
 
 def query_timeline_data(conn, days=None, tz=None, project=None):
@@ -1026,6 +1115,7 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
     cur = conn.cursor()
     target_tz = get_target_tz(tz)
     today = datetime.now(target_tz).date()
+    is_project_filtered = bool(project and project != "all")
 
     conv_proj = dict(
         cur.execute(
@@ -1038,20 +1128,12 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
     reset_dt_utc = None
     start_dt_local = None
     reset_dt_local = None
+    model_rows: list[Any] = []
 
     if is_cycle_mode:
         where_conditions = ["hour_key IS NOT NULL", "hour_key != ''"]
         params = []
-        if project and project != "all":
-            if project == "(unassigned)":
-                where_conditions.append(
-                    "conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = '')"
-                )
-            else:
-                where_conditions.append(
-                    "conversation_id IN (SELECT id FROM conversations WHERE project = ?)"
-                )
-                params.append(project)
+        _append_project_filter(where_conditions, params, project)
 
         try:
             quota_rows = get_quota_state(conn)
@@ -1103,6 +1185,43 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
             params.append(cutoff_date.isoformat())
 
         where_clause = "WHERE " + " AND ".join(where_conditions)
+        boundary_spec: tuple[str, str, list[Any]] | None = None
+        if has_valid_reset and (
+            start_dt_utc.minute > 0
+            or start_dt_utc.second > 0
+            or start_dt_utc.microsecond > 0
+        ):
+            boundary_where = ["s.created_at IS NOT NULL", "s.created_at != ''"]
+            boundary_params: list[Any] = []
+            _append_project_filter(
+                boundary_where, boundary_params, project, col_prefix="s."
+            )
+
+            start_hour_space = start_hour.replace("T", " ")
+            next_hour_utc = start_dt_utc_clean.replace(
+                minute=0, second=0
+            ) + timedelta(hours=1)
+            next_hour_space = next_hour_utc.strftime("%Y-%m-%d %H")
+            next_hour_t = next_hour_utc.strftime("%Y-%m-%dT%H")
+
+            boundary_where.append(
+                "((s.created_at >= ? AND s.created_at < ?) OR (s.created_at >= ? AND s.created_at < ?))"
+            )
+            boundary_params.extend(
+                [start_hour_space, next_hour_space, start_hour, next_hour_t]
+            )
+            boundary_where.append("replace(s.created_at, ' ', 'T') >= ?")
+            boundary_params.append(start_dt_utc_clean.strftime("%Y-%m-%dT%H:%M:%S"))
+            boundary_where.append(
+                "substr(replace(s.created_at, ' ', 'T'), 1, 13) = ?"
+            )
+            boundary_params.append(start_hour)
+            boundary_spec = (
+                start_hour,
+                "WHERE " + " AND ".join(boundary_where),
+                boundary_params,
+            )
+
         try:
             rows = cur.execute(
                 f"""
@@ -1118,58 +1237,21 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                 tuple(params),
             ).fetchall()
 
-            if has_valid_reset and (
-                start_dt_utc.minute > 0
-                or start_dt_utc.second > 0
-                or start_dt_utc.microsecond > 0
-            ):
-                boundary_where = ["created_at IS NOT NULL", "created_at != ''"]
-                boundary_params = []
-                if project and project != "all":
-                    if project == "(unassigned)":
-                        boundary_where.append(
-                            "conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = '')"
-                        )
-                    else:
-                        boundary_where.append(
-                            "conversation_id IN (SELECT id FROM conversations WHERE project = ?)"
-                        )
-                        boundary_params.append(project)
-
-                start_hour_space = start_hour.replace("T", " ")
-                next_hour_utc = start_dt_utc_clean.replace(
-                    minute=0, second=0
-                ) + timedelta(hours=1)
-                next_hour_space = next_hour_utc.strftime("%Y-%m-%d %H")
-                next_hour_t = next_hour_utc.strftime("%Y-%m-%dT%H")
-
-                boundary_where.append(
-                    "((created_at >= ? AND created_at < ?) OR (created_at >= ? AND created_at < ?))"
-                )
-                boundary_params.extend(
-                    [start_hour_space, next_hour_space, start_hour, next_hour_t]
-                )
-                boundary_where.append("replace(created_at, ' ', 'T') >= ?")
-                boundary_params.append(start_dt_utc_clean.strftime("%Y-%m-%dT%H:%M:%S"))
-                boundary_where.append(
-                    "substr(replace(created_at, ' ', 'T'), 1, 13) = ?"
-                )
-                boundary_params.append(start_hour)
-
-                b_clause = "WHERE " + " AND ".join(boundary_where)
+            if boundary_spec is not None:
+                _, b_clause, b_params = boundary_spec
                 b_rows = cur.execute(
                     f"""
                     SELECT 
-                        substr(replace(created_at, ' ', 'T'), 1, 13) as hour_key,
-                        conversation_id,
+                        substr(replace(s.created_at, ' ', 'T'), 1, 13) as hour_key,
+                        s.conversation_id,
                         COUNT(*) as step_count,
-                        SUM(COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)) as tokens,
-                        SUM(billed_cost) as cost
-                    FROM steps
+                        SUM(COALESCE(s.billed_input_tokens, 0) + COALESCE(s.billed_output_tokens, 0)) as tokens,
+                        SUM(s.billed_cost) as cost
+                    FROM steps s
                     {b_clause}
-                    GROUP BY hour_key, conversation_id
+                    GROUP BY hour_key, s.conversation_id
                 """,
-                    tuple(boundary_params),
+                    tuple(b_params),
                 ).fetchall()
                 rows = [r for r in rows if r["hour_key"] != start_hour] + list(b_rows)
         except (sqlite3.OperationalError, Exception):
@@ -1190,19 +1272,22 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
             """,
                 tuple(params),
             ).fetchall()
+
+        if is_project_filtered:
+            model_legacy_where = _qualify_steps_where(
+                where_clause, "substr(replace(s.created_at, ' ', 'T'), 1, 13)"
+            )
+            model_rows = _query_timeline_model_rows(
+                cur,
+                where_clause,
+                params,
+                model_legacy_where,
+                boundary_spec=boundary_spec,
+            )
     else:
         where_conditions = ["hour_key IS NOT NULL", "hour_key != ''"]
         params = []
-        if project and project != "all":
-            if project == "(unassigned)":
-                where_conditions.append(
-                    "conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = '')"
-                )
-            else:
-                where_conditions.append(
-                    "conversation_id IN (SELECT id FROM conversations WHERE project = ?)"
-                )
-                params.append(project)
+        _append_project_filter(where_conditions, params, project)
 
         if num_days is not None:
             try:
@@ -1244,6 +1329,12 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                 tuple(params),
             ).fetchall()
 
+        if is_project_filtered:
+            model_legacy_where = _qualify_steps_where(where_clause, "s.created_at")
+            model_rows = _query_timeline_model_rows(
+                cur, where_clause, params, model_legacy_where
+            )
+
     daily_map = {}
     day_sessions = {}
     hour_cache = {}
@@ -1275,6 +1366,8 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                 "tokens": 0,
                 "cost": 0.0,
                 "projects": {},
+                "models": {},
+                "model_costs": {},
             }
             day_sessions[day_str] = set()
 
@@ -1287,6 +1380,33 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
         daily_map[day_str]["projects"][proj] = (
             daily_map[day_str]["projects"].get(proj, 0) + tokens
         )
+
+    if is_project_filtered:
+        for r in model_rows:
+            hour_key = r["hour_key"]
+            cached_day = hour_cache.get(hour_key)
+            if cached_day is None:
+                try:
+                    dt = datetime.fromisoformat(hour_key + ":00:00+00:00").astimezone(
+                        target_tz
+                    )
+                    cached_day = dt.strftime("%Y-%m-%d")
+                    hour_cache[hour_key] = cached_day
+                except (ValueError, TypeError):
+                    continue
+            day_str = cached_day
+            if day_str not in daily_map:
+                continue
+
+            family = get_model_family(r["resolved_model"])
+            tokens = r["tokens"] or 0
+            cost = r["cost"] or 0.0
+            daily_map[day_str]["models"][family] = (
+                daily_map[day_str]["models"].get(family, 0) + tokens
+            )
+            daily_map[day_str]["model_costs"][family] = (
+                daily_map[day_str]["model_costs"].get(family, 0.0) + cost
+            )
 
     for day_str, s_set in day_sessions.items():
         daily_map[day_str]["sessions"] = len(s_set)
@@ -1355,6 +1475,8 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                             tokens=item["tokens"],
                             cost=item["cost"],
                             projects=item["projects"],
+                            models=item["models"],
+                            model_costs=item["model_costs"],
                         )
                     )
                 else:
@@ -1378,6 +1500,8 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                         tokens=item["tokens"],
                         cost=item["cost"],
                         projects=item["projects"],
+                        models=item["models"],
+                        model_costs=item["model_costs"],
                     )
                 )
             else:
