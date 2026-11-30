@@ -432,8 +432,7 @@ def _init_db_conn(conn: sqlite3.Connection) -> None:
                         pass
                 conn.execute("PRAGMA user_version = 2;")
                 conn.commit()
-        has_convs: bool | None = None
-        if user_ver < 3:
+        if user_ver < 4:
             has_convs = (
                 cur.execute("SELECT 1 FROM conversations LIMIT 1").fetchone()
                 is not None
@@ -441,22 +440,13 @@ def _init_db_conn(conn: sqlite3.Connection) -> None:
             if has_convs:
                 from context_monitor.project import backfill_db_projects
 
-                backfill_db_projects(conn)
-                conn.execute("PRAGMA user_version = 3;")
-                conn.commit()
-        if user_ver < 4:
-            if has_convs is None:
-                has_convs = (
-                    cur.execute("SELECT 1 FROM conversations LIMIT 1").fetchone()
-                    is not None
-                )
-            if has_convs:
-                if user_ver >= 3:
-                    from context_monitor.project import backfill_db_projects
-
-                    backfill_db_projects(conn)
-                conn.execute("PRAGMA user_version = 4;")
-                conn.commit()
+                try:
+                    backfill_db_projects(conn, commit=False)
+                    conn.execute("PRAGMA user_version = 4;")
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
     except Exception:
         pass
 

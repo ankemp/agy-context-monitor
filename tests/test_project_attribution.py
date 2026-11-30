@@ -754,3 +754,96 @@ def test_backfill_db_projects_commit_false_defers_commit(tmp_path):
     ]
     conn.close()
     assert proj == "ledger."
+
+
+def test_init_db_v4_migration_runs_in_single_commit(tmp_path, monkeypatch):
+    import context_monitor.project as project_mod
+
+    events: list[tuple] = []
+    real_backfill = project_mod.backfill_db_projects
+
+    def spy_backfill(conn, *, projects_dir=None, commit=True):
+        events.append(("backfill", commit))
+        return real_backfill(conn, projects_dir=projects_dir, commit=commit)
+
+    monkeypatch.setattr(project_mod, "backfill_db_projects", spy_backfill)
+
+    class ProxyConn:
+        def __init__(self, real: sqlite3.Connection) -> None:
+            self._r = real
+
+        @property
+        def row_factory(self):
+            return self._r.row_factory
+
+        @row_factory.setter
+        def row_factory(self, value) -> None:
+            self._r.row_factory = value
+
+        def cursor(self):
+            return self._r.cursor()
+
+        def execute(self, sql: str, params=()):
+            norm = " ".join(sql.split()).upper()
+            if "PRAGMA USER_VERSION = 3" in norm:
+                events.append(("pragma_v3", self._r.in_transaction))
+            elif "PRAGMA USER_VERSION = 4" in norm:
+                events.append(("pragma_v4", self._r.in_transaction))
+            return self._r.execute(sql, params)
+
+        def executescript(self, script: str):
+            events.append(("executescript",))
+            return self._r.executescript(script)
+
+        def commit(self):
+            events.append(("commit",))
+            return self._r.commit()
+
+        def __getattr__(self, name: str):
+            return getattr(self._r, name)
+
+    def _migration_events_after_indexes(ev: list[tuple]) -> list[tuple]:
+        # _init_db_conn runs executescript(INDEXES_SQL) then conn.commit() right before user_version checks
+        last_script_idx = max(i for i, e in enumerate(ev) if e == ("executescript",))
+        assert ev[last_script_idx + 1] == ("commit",)
+        return ev[last_script_idx + 2 :]
+
+    db_file = tmp_path / "atomic_v4.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+
+    # 1. v3 -> v4 upgrade commits backfill + PRAGMA user_version = 4 in a single commit
+    conn.execute(
+        "INSERT INTO conversations (id, title, project, root_id, depth) VALUES ('c1', 'T1', 'ledger.', 'c1', 0)"
+    )
+    conn.execute("PRAGMA user_version = 3;")
+    conn.commit()
+
+    events.clear()
+    init_db(ProxyConn(conn))
+    assert _migration_events_after_indexes(events) == [
+        ("backfill", False),
+        ("pragma_v4", True),
+        ("commit",),
+    ]
+    assert conn.execute("PRAGMA user_version;").fetchone()[0] == 4
+    assert conn.execute("SELECT project FROM conversations WHERE id = 'c1'").fetchone()["project"] == "ledger"
+
+    # 2. v2 -> v4 upgrade (< 3) goes straight to v4 without double-committing
+    conn.execute(
+        "INSERT INTO conversations (id, title, project, root_id, depth) VALUES ('c2', 'T2', 'ledger.', 'c2', 0)"
+    )
+    conn.execute("PRAGMA user_version = 2;")
+    conn.commit()
+
+    events.clear()
+    init_db(ProxyConn(conn))
+    assert _migration_events_after_indexes(events) == [
+        ("backfill", False),
+        ("pragma_v4", True),
+        ("commit",),
+    ]
+    assert conn.execute("PRAGMA user_version;").fetchone()[0] == 4
+    assert conn.execute("SELECT project FROM conversations WHERE id = 'c2'").fetchone()["project"] == "ledger"
+
+    conn.close()
