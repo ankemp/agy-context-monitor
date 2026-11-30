@@ -23,6 +23,7 @@ if str(_src) not in sys.path:
 
 from context_monitor.db import get_db_connection, init_db  # noqa: E402
 from context_monitor.dashboard import api_routes, sse_stream  # noqa: E402
+from context_monitor.project import load_project_registry, resolve_project_name  # noqa: E402
 
 DASHBOARD_DIR = Path(__file__).resolve().parent
 env = Environment(loader=FileSystemLoader(DASHBOARD_DIR / "templates"))
@@ -237,6 +238,10 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         project_param = qs.get("project", [None])[0]
         if project_param == "all" or not project_param:
             project_param = None
+        elif project_param != "(unassigned)":
+            canonical = resolve_project_name(project_param)
+            if canonical is not None:
+                project_param = canonical
 
         if path == "/" or path == "/index.html":
             template = env.get_template("index.html")
@@ -332,6 +337,18 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                     rows = cur.execute(
                         "SELECT DISTINCT project FROM conversations WHERE project IS NOT NULL AND project != '' ORDER BY project ASC"
                     ).fetchall()
+                    registry = load_project_registry()
+                    if registry.active:
+                        canonical_projects = set()
+                        for r in rows:
+                            resolved = resolve_project_name(
+                                r["project"], registry=registry
+                            )
+                            if resolved is not None:
+                                canonical_projects.add(resolved)
+                        return sorted(
+                            canonical_projects, key=lambda s: (s.lower(), s)
+                        )
                     return [r["project"] for r in rows]
                 elif path == "/api/quota-resets":
                     scope = qs.get("scope", ["all"])[0]

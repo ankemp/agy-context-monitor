@@ -2180,4 +2180,311 @@ def test_ingest_merges_brain_metadata_without_duplicating_and_clears_invalid_par
     assert row["depth"] == 0
 
 
+def test_analyze_transcript_and_parse_conversation_project_tier_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verifies tiered project extraction (<user_information> > PLANNER_RESPONSE/USER_INPUT > GENERIC/SYSTEM_MESSAGE) and strict registry resolution."""
+    from scripts.backfill_analytics import parse_conversation
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+    (projects_dir / "healer.json").write_text(
+        json.dumps(
+            {
+                "id": "348f31c6-5c12-4ca4-9b2f-0bdba1754b2e",
+                "name": "healer-roguelite",
+                "projectResources": {
+                    "resources": [
+                        {
+                            "gitFolder": {
+                                "folderUri": "file:///Users/akemp/Workspace/healer-roguelite"
+                            }
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (projects_dir / "dps.json").write_text(
+        json.dumps(
+            {
+                "id": "c087618f-1c6c-4b31-b821-1db526480e76",
+                "name": "DPS",
+                "projectResources": {
+                    "resources": [
+                        {
+                            "gitFolder": {
+                                "folderUri": "file:///Users/akemp/Workspace/cortex-ui"
+                            }
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (projects_dir / "ledger.json").write_text(
+        json.dumps(
+            {
+                "id": "11075bb5-8485-489c-b30f-6d403e328506",
+                "name": "ledger",
+                "projectResources": {
+                    "resources": [
+                        {
+                            "gitFolder": {
+                                "folderUri": "file:///Users/akemp/Workspace/ledger"
+                            }
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(projects_dir))
+
+    brain_dir = tmp_path / "brain"
+
+    def _write_conv(cid: str, steps: list[dict]) -> tuple[Path, Path]:
+        conv_dir = brain_dir / cid
+        logs_dir = conv_dir / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        tx = logs_dir / "transcript.jsonl"
+        tx.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+        return conv_dir, tx
+
+    # Case 1: GENERIC truncated + valid Tier 3 + Tier 2 overridden by Tier 1 (<user_information>)
+    c1_dir, t1 = _write_conv(
+        "11111111-1111-1111-1111-111111111111",
+        [
+            {
+                "step_index": 0,
+                "type": "GENERIC",
+                "created_at": "2026-11-30T10:00:00Z",
+                "content": "file:///Users/akemp/Workspace/healer-rog\n<truncated 500 bytes>",
+            },
+            {
+                "step_index": 1,
+                "type": "GENERIC",
+                "created_at": "2026-11-30T10:00:01Z",
+                "content": "Checked /Users/akemp/Workspace/ledger/README.md",
+            },
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-30T10:00:02Z",
+                "tool_calls": [
+                    {
+                        "name": "read_file",
+                        "args": {"Path": "/Users/akemp/Workspace/cortex-ui/src/App.tsx"},
+                    }
+                ],
+            },
+            {
+                "step_index": 3,
+                "type": "USER_INPUT",
+                "created_at": "2026-11-30T10:00:03Z",
+                "content": (
+                    "<user_information>\nActive Workspaces:\n"
+                    "- /Users/akemp/Workspace/healer-roguelite\n"
+                    "</user_information>\nFix bug"
+                ),
+            },
+        ],
+    )
+    assert analyze_transcript(t1)["project"] == "healer-roguelite"
+    assert parse_conversation(c1_dir)["conversation"]["project"] == "healer-roguelite"
+
+    # Case 2: Tier 2 (PLANNER_RESPONSE tool args) beats Tier 3 (SYSTEM_MESSAGE) and maps cortex-ui -> DPS
+    c2_dir, t2 = _write_conv(
+        "22222222-2222-2222-2222-222222222222",
+        [
+            {
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-11-30T10:00:00Z",
+                "content": "Output from /Users/akemp/Workspace/ledger/run.log",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-30T10:00:01Z",
+                "tool_calls": [
+                    {
+                        "name": "read_file",
+                        "args": {"Path": "/Users/akemp/Workspace/cortex-ui/src/App.tsx"},
+                    }
+                ],
+            },
+        ],
+    )
+    assert analyze_transcript(t2)["project"] == "DPS"
+    assert parse_conversation(c2_dir)["conversation"]["project"] == "DPS"
+
+    # Case 3: Unregistered repo resolves to None under active registry
+    c3_dir, t3 = _write_conv(
+        "33333333-3333-3333-3333-333333333333",
+        [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-11-30T10:00:00Z",
+                "content": (
+                    "<user_information>\nActive Workspaces:\n"
+                    "- /Users/akemp/Workspace/butler-ledger-migrate\n"
+                    "</user_information>\nMigrate"
+                ),
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-30T10:00:01Z",
+                "tool_calls": [
+                    {
+                        "name": "read_file",
+                        "args": {
+                            "Path": "/Users/akemp/Workspace/butler-ledger-migrate/main.py"
+                        },
+                    }
+                ],
+            },
+        ],
+    )
+    assert analyze_transcript(t3)["project"] is None
+    assert parse_conversation(c3_dir)["conversation"]["project"] is None
+
+
+def test_sync_to_sqlite_and_run_backfill_clear_unconfigured_existing_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verifies sync_to_sqlite, run_backfill, and subagent stub upserts clear unconfigured/UUID projects under an active registry."""
+    from context_monitor.subagent import upsert_dispatched_subagent_stubs
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+    (projects_dir / "dps.json").write_text(
+        json.dumps(
+            {
+                "id": "c087618f-1c6c-4b31-b821-1db526480e76",
+                "name": "DPS",
+                "projectResources": {
+                    "resources": [
+                        {
+                            "gitFolder": {
+                                "folderUri": "file:///Users/akemp/Workspace/cortex-ui"
+                            }
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(projects_dir))
+
+    # 1. sync_to_sqlite + upsert_dispatched_subagent_stubs
+    sync_db = tmp_path / "sync_clear.db"
+    init_db(sync_db)
+
+    cid_uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    cid_unreg = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    cid_alias = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+    stub_id = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+
+    with get_db_connection(sync_db) as conn:
+        conn.executemany(
+            "INSERT INTO conversations (id, title, project, root_id, depth) VALUES (?, ?, ?, ?, 0)",
+            [
+                (cid_uuid, "Stale UUID", "019f56f8-c692-422f-877b-f87941a852f7", cid_uuid),
+                (cid_unreg, "Stale Unreg", "butler-ledger-migrate", cid_unreg),
+                (cid_alias, "Alias", "cortex-ui", cid_alias),
+            ],
+        )
+        conn.commit()
+
+    def _minimal_analysis(proj: str | None) -> dict:
+        return {
+            "title": "Session",
+            "project": proj,
+            "steps": [],
+            "total_chars": 10,
+            "total_tokens": 3,
+            "duration_seconds": 1.0,
+            "start_time": "2026-11-30T10:00:00Z",
+            "end_time": "2026-11-30T10:00:01Z",
+        }
+
+    sync_to_sqlite(cid_uuid, "Gemini 3.8 Flash (High)", _minimal_analysis(None), attach_profile=False, db_path=sync_db)
+    sync_to_sqlite(cid_unreg, "Gemini 3.8 Flash (High)", _minimal_analysis("butler-ledger-migrate"), attach_profile=False, db_path=sync_db)
+    sync_to_sqlite(cid_alias, "Gemini 3.8 Flash (High)", _minimal_analysis(None), attach_profile=False, db_path=sync_db)
+
+    with get_db_connection(sync_db) as conn:
+        upsert_dispatched_subagent_stubs(
+            conn,
+            parent_id=cid_unreg,
+            root_id=cid_unreg,
+            parent_depth=0,
+            parent_title="Stale Unreg",
+            parent_project="butler-ledger-migrate",
+            parent_model="Gemini 3.8 Flash (High)",
+            dispatched_subagents=[{"id": stub_id, "role": "Worker", "type": "self"}],
+        )
+        conn.commit()
+        rows = dict(conn.execute("SELECT id, project FROM conversations").fetchall())
+
+    assert rows[cid_uuid] is None
+    assert rows[cid_unreg] is None
+    assert rows[cid_alias] == "DPS"
+    assert rows[stub_id] is None
+
+    # 2. run_backfill clears pre-existing unconfigured rows & resolves cortex-ui -> DPS
+    brain_dir = tmp_path / "brain"
+    for cid, text in (
+        (cid_uuid, "Working in /Users/akemp/Workspace/butler-ledger-migrate/a.py"),
+        (cid_unreg, "Working in /Users/akemp/Workspace/butler-ledger-migrate/b.py"),
+        (cid_alias, "Working in /Users/akemp/Workspace/cortex-ui/src/App.tsx"),
+    ):
+        logs_dir = brain_dir / cid / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / "transcript.jsonl").write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "created_at": "2026-11-30T10:00:00Z",
+                    "content": text,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    backfill_db = tmp_path / "backfill_clear.db"
+    init_db(backfill_db)
+    with get_db_connection(backfill_db) as conn:
+        conn.executemany(
+            "INSERT INTO conversations (id, title, project, root_id, depth) VALUES (?, ?, ?, ?, 0)",
+            [
+                (cid_uuid, "Stale UUID", "019f56f8-c692-422f-877b-f87941a852f7", cid_uuid),
+                (cid_unreg, "Stale Unreg", "butler-ledger-migrate", cid_unreg),
+            ],
+        )
+        conn.commit()
+
+    with patch(
+        "context_monitor.quota.discover_language_server_credentials",
+        return_value=(None, None),
+    ):
+        run_backfill(brain_dir=brain_dir, db_path=backfill_db)
+
+    with get_db_connection(backfill_db) as conn:
+        b_rows = dict(conn.execute("SELECT id, project FROM conversations").fetchall())
+
+    assert b_rows[cid_uuid] is None
+    assert b_rows[cid_unreg] is None
+    assert b_rows[cid_alias] == "DPS"
+
+
+
 

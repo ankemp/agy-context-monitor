@@ -15,6 +15,7 @@ import sqlite3
 from typing import Any
 
 from context_monitor.pricing import DEFAULT_MODEL, resolve_subagent_model
+from context_monitor.project import resolve_project_name
 
 __all__ = [
     "DEFAULT_CONVERSATIONS_DIR",
@@ -1072,6 +1073,8 @@ def upsert_dispatched_subagent_stubs(
     Upserts child stub records for dispatched subagents and purges orphan 0-step stubs.
     Preserves child model_name and models_used if total_steps > 0.
     """
+    parent_project = resolve_project_name(parent_project)
+
     # 1. Purge stale / false-positive 0-step stubs for this parent
     valid_child_ids = [
         ch["id"]
@@ -1144,7 +1147,10 @@ def upsert_dispatched_subagent_stubs(
                 END,
                 subagent_type = COALESCE(excluded.subagent_type, conversations.subagent_type),
                 invoking_step_index = COALESCE(excluded.invoking_step_index, conversations.invoking_step_index),
-                project = COALESCE(conversations.project, excluded.project),
+                project = COALESCE(
+                    NULLIF(NULLIF(NULLIF(conversations.project, ''), '(unassigned)'), 'unassigned'),
+                    excluded.project
+                ),
                 model_name = CASE
                     WHEN conversations.total_steps IS NULL OR conversations.total_steps = 0 OR conversations.model_name IS NULL OR conversations.model_name = '' THEN excluded.model_name
                     ELSE conversations.model_name

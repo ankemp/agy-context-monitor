@@ -66,7 +66,9 @@ from context_monitor.project import (  # noqa: E402
     backfill_db_projects,
     extract_project_from_text,
     extract_project_from_tool_args,
+    load_project_registry,
     normalize_project_name,
+    resolve_project_name,
 )
 from context_monitor.quota import sync_and_get_quota_state  # noqa: E402
 from context_monitor.timings import compute_session_timings  # noqa: E402
@@ -337,7 +339,11 @@ def parse_conversation(
     lines_written = 0
     lines_edited = 0
     failed_tool_calls = 0
+    registry = load_project_registry()
     project = None
+    project_tier1: str | None = None
+    project_tier2: str | None = None
+    project_tier3: str | None = None
     cur_model = DEFAULT_MODEL
     models_used = []
     model_transitions = []
@@ -401,8 +407,30 @@ def parse_conversation(
                     model_transitions,
                 )
 
-            if not project and content:
-                project = extract_project_from_text(content)
+            if content:
+                if "<user_information>" in content and not project_tier1:
+                    for ui_match in re.finditer(
+                        r"<user_information>.*?(?:</user_information>|$)",
+                        content,
+                        re.DOTALL,
+                    ):
+                        cand = extract_project_from_text(
+                            ui_match.group(0), registry=registry
+                        )
+                        if cand:
+                            project_tier1 = cand
+                            break
+                if step_type == "USER_INPUT" and not project_tier2:
+                    project_tier2 = extract_project_from_text(
+                        content, registry=registry
+                    )
+                elif (
+                    step_type != "USER_INPUT"
+                    and not project_tier3
+                ):
+                    project_tier3 = extract_project_from_text(
+                        content, registry=registry
+                    )
 
             if is_error:
                 failed_tool_calls += 1
@@ -472,8 +500,10 @@ def parse_conversation(
                         )
                         if not proj_path and tc_args.get("CommandLine"):
                             proj_path = tc_args.get("CommandLine")
-                        if not project:
-                            project = extract_project_from_tool_args(tc_args)
+                        if not project_tier2:
+                            project_tier2 = extract_project_from_tool_args(
+                                tc_args, registry=registry
+                            )
 
                         cmd_line = tc_args.get("CommandLine", "")
                         clean_path = str(target_p).strip("\"'") if target_p else None
@@ -904,6 +934,8 @@ def parse_conversation(
         active_pairing_seconds=active_pairing_seconds,
     )
 
+    project = project_tier1 or project_tier2 or project_tier3
+
     return {
         "conversation": {
             "id": cid,
@@ -1183,8 +1215,10 @@ def run_backfill(
 
     try:
         with conn:
+            registry = load_project_registry()
             # Pre-resolve swarm root_id and map swarm projects
             swarm_project_map = {}
+            valid_db_projects: dict[str, str] = {}
             for data in data_list:
                 c_conv = data["conversation"]
                 c_id = c_conv["id"]
@@ -1196,7 +1230,8 @@ def run_backfill(
                     c_curr = parent_map[c_curr]
                     c_depth += 1
                 c_root = c_curr
-                c_proj = c_conv.get("project")
+                c_proj = resolve_project_name(c_conv.get("project"), registry=registry)
+                c_conv["project"] = c_proj
                 if c_proj:
                     if c_root == c_id:
                         swarm_project_map[c_root] = c_proj
@@ -1217,11 +1252,13 @@ def run_backfill(
                     try:
                         r_row_id = r["id"]
                         r_id = r["root_id"] or r_row_id
-                        p_val = normalize_project_name(r["project"])
+                        p_val = resolve_project_name(r["project"], registry=registry)
                     except (IndexError, TypeError):
                         r_row_id = r[0]
                         r_id = r[1] or r[0]
-                        p_val = normalize_project_name(r[2])
+                        p_val = resolve_project_name(r[2], registry=registry)
+                    if r_row_id and p_val:
+                        valid_db_projects[r_row_id] = p_val
                     if r_id and p_val:
                         if r_id == r_row_id and (
                             r_id not in swarm_project_map
@@ -1480,20 +1517,30 @@ def run_backfill(
                     data["velocity"] = conv["velocity"]
 
                 # Inherit project from swarm or ancestors if missing
+                if conv.get("project"):
+                    conv["project"] = resolve_project_name(
+                        conv["project"], registry=registry
+                    )
                 if not conv.get("project"):
-                    conv["project"] = swarm_project_map.get(root_id)
+                    conv["project"] = valid_db_projects.get(cid) or swarm_project_map.get(root_id)
 
                 if not conv.get("project") and depth > 0:
                     curr_ancestor = parent_id
                     while curr_ancestor:
                         anc_data = data_by_id.get(curr_ancestor)
                         if anc_data and anc_data["conversation"].get("project"):
-                            conv["project"] = anc_data["conversation"]["project"]
-                            break
+                            anc_proj = resolve_project_name(
+                                anc_data["conversation"]["project"], registry=registry
+                            )
+                            if anc_proj:
+                                conv["project"] = anc_proj
+                                break
                         curr_ancestor = parent_map.get(curr_ancestor)
 
                 if conv.get("project"):
-                    conv["project"] = normalize_project_name(conv["project"])
+                    conv["project"] = resolve_project_name(
+                        conv["project"], registry=registry
+                    )
 
                 # Generate clean semantic title if generic
                 role = conv.get("subagent_role") or "Autonomous Worker"
@@ -1554,7 +1601,7 @@ def run_backfill(
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
-                        project = COALESCE(excluded.project, conversations.project),
+                        project = excluded.project,
                         model_name = excluded.model_name,
                         models_used = excluded.models_used,
                         created_at = excluded.created_at,

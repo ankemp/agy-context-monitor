@@ -1,19 +1,28 @@
 """Unified Project Extraction, Normalization, and DB Backfill Module.
 
-Handles extracting project names from Antigravity worktrees, workspace paths,
-<user_information> blocks, and tool arguments, as well as bidirectionally propagating
-projects across subagent swarms and backfilling historical database records.
+Handles loading the strict ~/.gemini/config/projects registry, extracting project
+names from Antigravity worktrees, workspace paths, <user_information> blocks, and
+tool arguments, as well as bidirectionally propagating projects across subagent
+swarms and backfilling historical database records.
 """
 
 from __future__ import annotations
 
 import collections
+from dataclasses import dataclass, field
 import json
+import os
+from pathlib import Path
 import re
 import sqlite3
+import threading
 from typing import Any
+from urllib.parse import unquote
 
 __all__ = [
+    "ProjectRegistry",
+    "load_project_registry",
+    "resolve_project_name",
     "normalize_project_name",
     "extract_project_from_text",
     "extract_project_from_tool_args",
@@ -21,8 +30,13 @@ __all__ = [
 ]
 
 # Pre-compiled regex patterns for project extraction
+_USER_INFO_BLOCK_RE = re.compile(
+    r"<user_information>(.*?)(?:</user_information>|$)",
+    re.DOTALL,
+)
+
 _USER_INFO_ARROW_RE = re.compile(
-    r"(?:/Users/[^\s]+)\s*->\s*[^\s]+/([^\s/\"\'<>`(),;:]+)"
+    r"(?:/Users/[^\s]+)\s*->\s*[^\s]+/([^\s/\"\'<>`(),;:?&#=]+)"
 )
 
 _USER_INFO_WORKSPACE_RE = re.compile(
@@ -30,18 +44,30 @@ _USER_INFO_WORKSPACE_RE = re.compile(
 )
 
 _WORKTREE_PATH_RE = re.compile(
-    r"[/\\]+\.gemini[/\\]+antigravity[/\\]+worktrees[/\\]+([^/\\\"'\s<>`(),;:]+)"
+    r"[/\\]+\.gemini[/\\]+antigravity[/\\]+worktrees[/\\]+([^/\\\"'\s<>`(),;:?&#=]+)"
 )
 
 _WORKSPACE_PATH_RE = re.compile(
-    r"(?:(?:file://)?(?:/Users/[^/\\\"'\s<>`]+|~|[A-Za-z]:[/\\]Users[/\\][^/\\\"'\s<>`]+|/home/[^/\\\"'\s<>`]+|/[a-zA-Z0-9_.-]+)?[/\\]+|^|[\"'\s])[Ww]orkspaces?[/\\]+([^/\\\"'\s<>`(),;:]+)"
+    r"(?:(?:file://)?(?:~|[A-Za-z]:[/\\]Users[/\\][^/\\\"'\s<>`]+|[A-Za-z]:|/Users/[^/\\\"'\s<>`]+|/home/[^/\\\"'\s<>`]+|/[a-zA-Z0-9_.-]+)?[/\\]+)[Ww]orkspaces?[/\\]+([^/\\\"'\s<>`(),;:?&#=]+)"
 )
 
 _GENERIC_ROOT_PATHS = re.compile(
     r"^(?:/Users/[^/]+|/home/[^/]+|~|[A-Za-z]:[/\\]Users[/\\][^/\\]+|/tmp|/var/tmp|/)$"
 )
 
-_PUNCT_STRIP_CHARS = " \"'`.,;:()[]{}<>\\/"
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+_DOTTED_SYMBOL_RE = re.compile(r"^workspaces?\.[A-Za-z_]", re.IGNORECASE)
+
+_TRUNCATED_AFTER_RE = re.compile(
+    r"[^\S\r\n]*(?:\r?\n[^\S\r\n]*<truncated\b|<truncated\b)"
+)
+
+_LEADING_PUNCT_STRIP_CHARS = " \"'`,;:()[]{}<>\\/"
+_TRAILING_PUNCT_STRIP_CHARS = " \"'`.,;:()[]{}<>\\/"
 
 _INVALID_PROJECT_EXTENSIONS = (
     ".md", ".json", ".ts", ".js", ".py", ".txt", ".yaml", ".yml",
@@ -49,8 +75,258 @@ _INVALID_PROJECT_EXTENSIONS = (
 )
 _INVALID_PROJECT_NAMES = {
     "tmp", "temp", "project", "workspace", "workspaces", "worktree", "worktrees",
-    "n", "src", "dist", "build", "node_modules", "vendor"
+    "n", "src", "dist", "build", "node_modules", "vendor", "outside of project",
 }
+
+_REGISTRY_CACHE_LOCK = threading.Lock()
+_REGISTRY_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], ProjectRegistry]] = {}
+
+
+def _normalize_fs_path(path_str: str) -> str:
+    """Normalizes a filesystem path or file:// URI into a clean slash path."""
+    p = str(path_str).strip().strip("\"'`")
+    if not p:
+        return ""
+    if p.lower().startswith("file://"):
+        p = p[7:]
+    p = p.split("?", 1)[0].split("#", 1)[0]
+    p = unquote(p)
+    p = p.replace("\\", "/")
+    p = re.sub(r"^/([A-Za-z]:/)", r"\1", p)
+    p = re.sub(r"/+", "/", p)
+    if len(p) > 1:
+        p = p.rstrip("/")
+    return p
+
+
+@dataclass
+class ProjectRegistry:
+    """Strict project allowlist and path index built from Antigravity project configs."""
+
+    active: bool
+    projects: tuple[str, ...]
+    name_map: dict[str, str]
+    path_map: dict[str, str]
+    folder_name_map: dict[str, str]
+    rel_path_map: dict[str, str]
+    _sorted_path_items: tuple[tuple[str, str], ...] = field(
+        init=False, repr=False, compare=False
+    )
+    _sorted_rel_items: tuple[tuple[str, str], ...] = field(
+        init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        self._sorted_path_items = tuple(
+            sorted(self.path_map.items(), key=lambda kv: len(kv[0]), reverse=True)
+        )
+        self._sorted_rel_items = tuple(
+            sorted(self.rel_path_map.items(), key=lambda kv: len(kv[0]), reverse=True)
+        )
+
+    def match_path(self, path_str: str) -> str | None:
+        """Matches a filesystem path or URI against configured resource/environment paths."""
+        if not self.active or not path_str:
+            return None
+
+        norm = _normalize_fs_path(path_str)
+        if not norm:
+            return None
+        norm_lower = norm.lower()
+
+        for cfg_path, canonical in self._sorted_path_items:
+            if norm_lower == cfg_path or norm_lower.startswith(cfg_path + "/"):
+                return canonical
+
+        m = re.search(r"/workspaces?/(.+)$", norm_lower)
+        if m:
+            rel = m.group(1).strip("/")
+            for cfg_rel, canonical in self._sorted_rel_items:
+                if rel == cfg_rel or rel.startswith(cfg_rel + "/"):
+                    return canonical
+
+        return None
+
+
+def _inactive_registry() -> ProjectRegistry:
+    return ProjectRegistry(
+        active=False,
+        projects=(),
+        name_map={},
+        path_map={},
+        folder_name_map={},
+        rel_path_map={},
+    )
+
+
+def _extract_resource_uris(data: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Extracts (project_resource_uris, environment_uris) from a project config dict."""
+    resource_uris: list[str] = []
+    env_uris: list[str] = []
+
+    pr = data.get("projectResources")
+    if isinstance(pr, dict):
+        resources = pr.get("resources")
+        if isinstance(resources, list):
+            for res in resources:
+                if not isinstance(res, dict):
+                    continue
+                uri = None
+                if isinstance(res.get("gitFolder"), dict):
+                    uri = res["gitFolder"].get("folderUri")
+                elif isinstance(res.get("folder"), dict):
+                    uri = res["folder"].get("folderUri")
+                if not uri:
+                    uri = res.get("folderUri")
+                if isinstance(uri, str) and uri.strip():
+                    resource_uris.append(uri.strip())
+
+    envs = data.get("environments")
+    if isinstance(envs, dict):
+        env_list = envs.get("environments")
+        if isinstance(env_list, list):
+            for env in env_list:
+                if not isinstance(env, dict):
+                    continue
+                res_obj = env.get("resources")
+                if isinstance(res_obj, dict):
+                    res_list = res_obj.get("resources")
+                    if isinstance(res_list, list):
+                        for res in res_list:
+                            if not isinstance(res, dict):
+                                continue
+                            uri = res.get("folderUri")
+                            if not uri and isinstance(res.get("gitFolder"), dict):
+                                uri = res["gitFolder"].get("folderUri")
+                            if isinstance(uri, str) and uri.strip():
+                                env_uris.append(uri.strip())
+
+    return resource_uris, env_uris
+
+
+def load_project_registry(projects_dir: Path | str | None = None) -> ProjectRegistry:
+    """Loads and caches the configured project allowlist from ~/.gemini/config/projects.
+
+    Respects the AGY_PROJECTS_DIR environment variable when `projects_dir` is None.
+    Returns an inactive ProjectRegistry when the directory does not exist.
+    """
+    if projects_dir is not None:
+        target_dir = Path(projects_dir).expanduser()
+    else:
+        env_dir = os.environ.get("AGY_PROJECTS_DIR", "").strip()
+        if env_dir:
+            target_dir = Path(env_dir).expanduser()
+        else:
+            target_dir = Path.home() / ".gemini" / "config" / "projects"
+
+    if not target_dir.is_dir():
+        return _inactive_registry()
+
+    entries: list[tuple[Path, int, int]] = []
+    try:
+        candidates = sorted(target_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return _inactive_registry()
+
+    for entry in candidates:
+        if not entry.name.endswith(".json") or entry.name == "outside-of-project.json":
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            st = entry.stat()
+        except OSError:
+            continue
+        entries.append((entry, st.st_mtime_ns, st.st_size))
+
+    signature = tuple((p.name, mtime_ns, size) for p, mtime_ns, size in entries)
+    cache_key = str(target_dir)
+
+    with _REGISTRY_CACHE_LOCK:
+        cached = _REGISTRY_CACHE.get(cache_key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+
+    canonical_names: set[str] = set()
+    name_map: dict[str, str] = {}
+    path_map: dict[str, str] = {}
+    folder_name_map: dict[str, str] = {}
+    rel_path_map: dict[str, str] = {}
+    ambiguous_folders: set[str] = set()
+
+    for entry, _, _ in entries:
+        try:
+            data = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+
+        if not isinstance(data, dict):
+            continue
+        if data.get("id") == "outside-of-project":
+            continue
+        if data.get("sidecar"):
+            continue
+
+        raw_name = data.get("name")
+        if not isinstance(raw_name, str):
+            continue
+        canonical = raw_name.strip()
+        if not canonical or canonical.lower() in _INVALID_PROJECT_NAMES:
+            continue
+
+        canonical_names.add(canonical)
+        name_map[canonical.lower()] = canonical
+
+        resource_uris, env_uris = _extract_resource_uris(data)
+
+        for uri in resource_uris:
+            norm_path = _normalize_fs_path(uri)
+            if not norm_path:
+                continue
+            norm_lower = norm_path.lower()
+            path_map[norm_lower] = canonical
+
+            folder_name = norm_lower.rsplit("/", 1)[-1]
+            if (
+                folder_name
+                and not folder_name.startswith(".")
+                and not _UUID_RE.match(folder_name)
+                and folder_name not in _INVALID_PROJECT_NAMES
+            ):
+                if folder_name not in ambiguous_folders:
+                    if (
+                        folder_name in folder_name_map
+                        and folder_name_map[folder_name] != canonical
+                    ):
+                        del folder_name_map[folder_name]
+                        ambiguous_folders.add(folder_name)
+                    else:
+                        folder_name_map[folder_name] = canonical
+
+            m_rel = re.search(r"/workspaces?/(.+)$", norm_lower)
+            if m_rel:
+                rel = m_rel.group(1).strip("/")
+                if rel:
+                    rel_path_map[rel] = canonical
+
+        for uri in env_uris:
+            norm_path = _normalize_fs_path(uri)
+            if norm_path:
+                path_map[norm_path.lower()] = canonical
+
+    reg = ProjectRegistry(
+        active=True,
+        projects=tuple(sorted(canonical_names, key=lambda s: (s.lower(), s))),
+        name_map=name_map,
+        path_map=path_map,
+        folder_name_map=folder_name_map,
+        rel_path_map=rel_path_map,
+    )
+
+    with _REGISTRY_CACHE_LOCK:
+        _REGISTRY_CACHE[cache_key] = (signature, reg)
+
+    return reg
 
 
 def normalize_project_name(raw: str | None) -> str | None:
@@ -58,8 +334,9 @@ def normalize_project_name(raw: str | None) -> str | None:
 
     Strips surrounding whitespace, quotes, backticks, escaped quotes, and trailing
     punctuation (periods, commas, parens, brackets, colons).
-    Returns None if the resulting string is empty, consists only of punctuation,
-    matches '(unassigned)', is a single character, or has a file extension.
+    Returns None if the resulting string is empty, starts with '.', is a UUID or
+    dotted symbol, contains query delimiters, matches '(unassigned)', is a single
+    character, or has a file extension.
     """
     if raw is None:
         return None
@@ -72,10 +349,23 @@ def normalize_project_name(raw: str | None) -> str | None:
     val = re.sub(r"^(?:[\"\'`\\]+)", "", val)
     val = re.sub(r"(?:[\"\'`\\]+)$", "", val)
 
-    # Strip leading/trailing punctuation characters
-    val = val.strip(_PUNCT_STRIP_CHARS)
+    # Strip leading non-dot punctuation first so hidden dotfiles like '.gemini' fail cleanly
+    val = val.lstrip(_LEADING_PUNCT_STRIP_CHARS)
+    if not val or val.startswith("."):
+        return None
+
+    # Strip trailing punctuation characters (including periods)
+    val = val.rstrip(_TRAILING_PUNCT_STRIP_CHARS)
 
     if not val or val.lower() in ("(unassigned)", "unassigned"):
+        return None
+
+    # Reject URL query/fragment characters
+    if any(ch in val for ch in ("?", "&", "=")):
+        return None
+
+    # Reject UUIDs and dotted API/symbol tokens (e.g. workspaces.CreateForkedWorkspaces)
+    if _UUID_RE.match(val) or _DOTTED_SYMBOL_RE.match(val):
         return None
 
     # Must contain at least one alphanumeric character
@@ -94,66 +384,187 @@ def normalize_project_name(raw: str | None) -> str | None:
     return val
 
 
-def extract_project_from_text(text: str | None) -> str | None:
-    """Extracts and normalizes a project name from text content.
+def resolve_project_name(
+    raw: str | None, *, registry: ProjectRegistry | None = None
+) -> str | None:
+    """Normalizes `raw` and resolves it against `registry` when active."""
+    if raw is None:
+        return None
+
+    reg = registry if registry is not None else load_project_registry()
+
+    if reg.active and isinstance(raw, str) and ("/" in raw or "\\" in raw):
+        matched = reg.match_path(raw)
+        if matched:
+            return matched
+
+    norm = normalize_project_name(raw)
+    if norm is None:
+        return None
+
+    if not reg.active:
+        return norm
+
+    lower_norm = norm.lower()
+    if lower_norm in reg.name_map:
+        return reg.name_map[lower_norm]
+    if lower_norm in reg.folder_name_map:
+        return reg.folder_name_map[lower_norm]
+    if lower_norm in reg.rel_path_map:
+        return reg.rel_path_map[lower_norm]
+
+    return None
+
+
+def _is_truncated_at(text: str, end_idx: int) -> bool:
+    """Returns True if `end_idx` is immediately followed by a `<truncated` marker."""
+    return _TRUNCATED_AFTER_RE.match(text, end_idx) is not None
+
+
+def _iter_user_info_paths(block: str) -> list[str]:
+    """Extracts candidate paths from Active Workspaces bullets and Command Working Directory."""
+    paths: list[str] = []
+    in_active_ws = False
+    for line in block.splitlines():
+        m_aw = re.match(r"^\s*Active Workspaces:\s*(.*)$", line, re.IGNORECASE)
+        if m_aw:
+            in_active_ws = True
+            rest = m_aw.group(1).strip()
+            if rest and not rest.startswith("-"):
+                paths.append(rest)
+            continue
+
+        if in_active_ws:
+            m_bullet = re.match(r"^\s*-\s+(.+)$", line)
+            if m_bullet:
+                paths.append(m_bullet.group(1).strip())
+                continue
+            if not line.strip():
+                continue
+            in_active_ws = False
+
+        m_cwd = re.match(r"^\s*Command Working Directory:\s*(.+)$", line, re.IGNORECASE)
+        if m_cwd:
+            paths.append(m_cwd.group(1).strip())
+
+    # Preserve fallback for any regex-only edge cases
+    if not paths:
+        for m in _USER_INFO_WORKSPACE_RE.finditer(block):
+            paths.append(m.group(1).strip())
+
+    return paths
+
+
+def extract_project_from_text(
+    text: str | None, *, registry: ProjectRegistry | None = None
+) -> str | None:
+    """Extracts, normalizes, and resolves a project name from text content.
 
     Matches:
-    1. <user_information> blocks:
-       - Legacy arrow syntax: /Users/... -> /Users/.../<project>
-       - Modern Active Workspaces / Command Working Directory: .../<project>
-    2. Antigravity worktrees: .../.gemini/antigravity/worktrees/<project>/...
-    3. Workspace paths (case-insensitive): .../[Ww]orkspaces?/<project>/...
+    1. <user_information> blocks (arrow syntax, Active Workspaces, Command Working Directory)
+    2. Longest configured resource/environment paths in `registry.path_map` (when active)
+    3. Antigravity worktrees: .../.gemini/antigravity/worktrees/<project>/...
+    4. Workspace paths (case-insensitive): .../[Ww]orkspaces?/<project>/...
     """
     if not text:
         return None
 
     s = str(text)
+    reg = registry if registry is not None else load_project_registry()
 
     # 1. <user_information> blocks
     if "<user_information>" in s:
-        m = _USER_INFO_ARROW_RE.search(s)
-        if m:
-            proj = normalize_project_name(m.group(1))
-            if proj:
-                return proj
+        for block_match in _USER_INFO_BLOCK_RE.finditer(s):
+            block = block_match.group(1)
 
-        m_ws = _USER_INFO_WORKSPACE_RE.search(s)
-        if m_ws:
-            raw_path = m_ws.group(1).strip().strip("\"'`")
-            clean_path = raw_path.rstrip("/\\")
-            if clean_path and not _GENERIC_ROOT_PATHS.match(clean_path):
-                # If clean_path contains an explicit worktree or workspace segment, extract from it first
-                m_sub = _WORKTREE_PATH_RE.search(clean_path) or _WORKSPACE_PATH_RE.search(clean_path)
-                if m_sub:
-                    proj = normalize_project_name(m_sub.group(1))
-                    if proj:
-                        return proj
-                base = clean_path.split("/")[-1].split("\\")[-1]
-                proj = normalize_project_name(base)
+            for m in _USER_INFO_ARROW_RE.finditer(block):
+                if _is_truncated_at(block, m.end()):
+                    continue
+                proj = resolve_project_name(m.group(1), registry=reg)
                 if proj:
                     return proj
 
-    # 2. Antigravity worktrees
-    m = _WORKTREE_PATH_RE.search(s)
-    if m:
-        proj = normalize_project_name(m.group(1))
+            for raw_path in _iter_user_info_paths(block):
+                clean_path = raw_path.strip().strip("\"'`").rstrip("/\\")
+                if not clean_path or _GENERIC_ROOT_PATHS.match(clean_path):
+                    continue
+
+                if reg.active:
+                    matched = reg.match_path(clean_path)
+                    if matched:
+                        return matched
+
+                for m_sub in _WORKTREE_PATH_RE.finditer(clean_path):
+                    proj = resolve_project_name(m_sub.group(1), registry=reg)
+                    if proj:
+                        return proj
+
+                for m_sub in _WORKSPACE_PATH_RE.finditer(clean_path):
+                    proj = resolve_project_name(m_sub.group(1), registry=reg)
+                    if proj:
+                        return proj
+
+                base = clean_path.replace("\\", "/").rsplit("/", 1)[-1]
+                proj = resolve_project_name(base, registry=reg)
+                if proj:
+                    return proj
+
+    # 2. Longest-matching configured resource path in registry.path_map
+    if reg.active and reg._sorted_path_items:
+        s_norm_lower = s.replace("\\", "/").lower()
+        for cfg_path, canonical in reg._sorted_path_items:
+            start = 0
+            while True:
+                idx = s_norm_lower.find(cfg_path, start)
+                if idx == -1:
+                    break
+                end = idx + len(cfg_path)
+                left_ok = (
+                    idx == 0
+                    or s_norm_lower[idx - 1] in " \t\r\n\"'`([<=:,;"
+                    or (idx >= 7 and s_norm_lower[idx - 7 : idx] == "file://")
+                )
+                right_ok = (
+                    end == len(s_norm_lower)
+                    or s_norm_lower[end] in "/ \t\r\n\"'`)]}>.,;:?&#"
+                )
+                if left_ok and right_ok and not _is_truncated_at(s, end):
+                    return canonical
+                start = idx + 1
+
+    # 3. Antigravity worktrees
+    for m in _WORKTREE_PATH_RE.finditer(s):
+        if _is_truncated_at(s, m.end()):
+            continue
+        proj = resolve_project_name(m.group(1), registry=reg)
         if proj:
             return proj
 
-    # 3. Workspace paths
-    m = _WORKSPACE_PATH_RE.search(s)
-    if m:
-        proj = normalize_project_name(m.group(1))
+    # 4. Workspace paths
+    for m in _WORKSPACE_PATH_RE.finditer(s):
+        if _is_truncated_at(s, m.end()):
+            continue
+        if reg.active:
+            tail_m = re.match(r"[^\s\"'<>`(),;?&#]+", s[m.start():])
+            if tail_m:
+                matched = reg.match_path(tail_m.group(0))
+                if matched:
+                    return matched
+        proj = resolve_project_name(m.group(1), registry=reg)
         if proj:
             return proj
 
     return None
 
 
-def extract_project_from_tool_args(tc_args: Any) -> str | None:
+def extract_project_from_tool_args(
+    tc_args: Any, *, registry: ProjectRegistry | None = None
+) -> str | None:
     """Extracts project name from tool call arguments dict or string."""
     if not tc_args:
         return None
+
+    reg = registry if registry is not None else load_project_registry()
 
     if isinstance(tc_args, dict):
         # Priority check on standard path keys
@@ -176,18 +587,18 @@ def extract_project_from_tool_args(tc_args: Any) -> str | None:
         ):
             val = tc_args.get(key)
             if val:
-                proj = extract_project_from_text(str(val))
+                proj = extract_project_from_text(str(val), registry=reg)
                 if proj:
                     return proj
 
         # Fallback to stringifying the entire dictionary
         try:
-            return extract_project_from_text(json.dumps(tc_args))
+            return extract_project_from_text(json.dumps(tc_args), registry=reg)
         except Exception:
-            return extract_project_from_text(str(tc_args))
+            return extract_project_from_text(str(tc_args), registry=reg)
 
     elif isinstance(tc_args, str):
-        return extract_project_from_text(tc_args)
+        return extract_project_from_text(tc_args, registry=reg)
 
     return None
 
@@ -223,7 +634,9 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     )
 
 
-def backfill_db_projects(conn: sqlite3.Connection) -> int:
+def backfill_db_projects(
+    conn: sqlite3.Connection, *, projects_dir: Path | str | None = None
+) -> int:
     """Repairs, extracts, and bidirectionally propagates project names across conversations in the DB.
 
     Returns the total number of conversation rows updated.
@@ -231,6 +644,7 @@ def backfill_db_projects(conn: sqlite3.Connection) -> int:
     if not _table_exists(conn, "conversations"):
         return 0
 
+    registry = load_project_registry(projects_dir)
     orig_factory = conn.row_factory
     try:
         conn.row_factory = sqlite3.Row
@@ -243,22 +657,31 @@ def backfill_db_projects(conn: sqlite3.Connection) -> int:
         if not conv_rows:
             return 0
 
-        total_updates = 0
+        updated_cids: set[str] = set()
         updates_to_apply: dict[str, str | None] = {}
         current_projects: dict[str, str] = {}
 
-        # 1. Normalize existing non-empty project names
+        # 1. Normalize/resolve existing non-empty project names
         for row in conv_rows:
             cid = row["id"]
             proj = row["project"]
             if proj:
-                norm = normalize_project_name(proj)
-                if norm != proj:
-                    # If norm is None (e.g. '(unassigned)'), schedule setting to NULL
-                    # If norm is a cleaned project name (e.g. 'ledger.' -> 'ledger'), schedule update
-                    updates_to_apply[cid] = norm
-                if norm:
-                    current_projects[cid] = norm
+                resolved = resolve_project_name(proj, registry=registry)
+                if resolved != proj:
+                    # If resolved is None (e.g. '(unassigned)', UUID, unregistered), schedule NULL
+                    # If resolved is a canonical name (e.g. 'Ledger' -> 'ledger', 'cortex-ui' -> 'DPS'), schedule update
+                    updates_to_apply[cid] = resolved
+                if resolved:
+                    current_projects[cid] = resolved
+
+        # Flush Step 1 updates before Step 3 so SQL queries for unassigned rows see cleared NULLs
+        if updates_to_apply:
+            cur.executemany(
+                "UPDATE conversations SET project = ? WHERE id = ?",
+                [(proj, cid) for cid, proj in updates_to_apply.items()],
+            )
+            updated_cids.update(updates_to_apply.keys())
+            updates_to_apply.clear()
 
         # 2. Identify unassigned conversations
         unassigned_cids = {
@@ -280,13 +703,42 @@ def backfill_db_projects(conn: sqlite3.Connection) -> int:
                         for col in col_names:
                             val = r[col]
                             if val:
-                                proj = extract_project_from_text(val)
+                                proj = extract_project_from_text(val, registry=registry)
                                 if proj:
                                     current_projects[cid] = proj
                                     updates_to_apply[cid] = proj
                                     break
 
-            # 3a. Extract from tool_executions (target_path, command_line)
+            # 3a. Highest priority: <user_information> in transcript_blocks and steps
+            _scan_and_extract(
+                "transcript_blocks",
+                """
+                SELECT conversation_id, content
+                FROM transcript_blocks
+                WHERE conversation_id IN (
+                    SELECT id FROM conversations
+                    WHERE project IS NULL OR project = '' OR lower(project) IN ('(unassigned)', 'unassigned')
+                )
+                AND content LIKE '%<user_information>%'
+                """,
+                ("content",),
+            )
+            _scan_and_extract(
+                "steps",
+                """
+                SELECT conversation_id, detail
+                FROM steps
+                WHERE conversation_id IN (
+                    SELECT id FROM conversations
+                    WHERE project IS NULL OR project = '' OR lower(project) IN ('(unassigned)', 'unassigned')
+                )
+                AND detail IS NOT NULL
+                AND detail LIKE '%<user_information>%'
+                """,
+                ("detail",),
+            )
+
+            # 3b. Extract from tool_executions (target_path, command_line)
             _scan_and_extract(
                 "tool_executions",
                 """
@@ -301,7 +753,7 @@ def backfill_db_projects(conn: sqlite3.Connection) -> int:
                 ("target_path", "command_line"),
             )
 
-            # 3b. Extract from transcript_blocks (content)
+            # 3c. Extract from remaining transcript_blocks (content)
             _scan_and_extract(
                 "transcript_blocks",
                 """
@@ -315,13 +767,12 @@ def backfill_db_projects(conn: sqlite3.Connection) -> int:
                     content LIKE '%Workspace%'
                     OR content LIKE '%workspace%'
                     OR content LIKE '%worktree%'
-                    OR content LIKE '%<user_information>%'
                 )
                 """,
                 ("content",),
             )
 
-            # 3c. Extract from steps (detail)
+            # 3d. Extract from remaining steps (detail)
             _scan_and_extract(
                 "steps",
                 """
@@ -341,7 +792,7 @@ def backfill_db_projects(conn: sqlite3.Connection) -> int:
                 ("detail",),
             )
 
-            # 3d. Extract from conversations (title)
+            # 3e. Extract from conversations (title)
             _scan_and_extract(
                 "conversations",
                 """
@@ -359,7 +810,7 @@ def backfill_db_projects(conn: sqlite3.Connection) -> int:
                 id_col="id",
             )
 
-        # 4. Bidirectional swarm propagation
+        # 4. Bidirectional swarm propagation using resolved canonical projects
         dsu = _DisjointSet()
         for row in conv_rows:
             cid = row["id"]
@@ -376,8 +827,7 @@ def backfill_db_projects(conn: sqlite3.Connection) -> int:
             root_key = dsu.find(row["id"])
             components[root_key].append(row)
 
-        for root_key, members in components.items():
-            # Check if any member has a known project
+        for _, members in components.items():
             swarm_project = None
             # First preference: Root conversation's project
             for m in members:
@@ -394,7 +844,6 @@ def backfill_db_projects(conn: sqlite3.Connection) -> int:
                         swarm_project = current_projects[m_cid]
                         break
 
-            # If swarm project was found, propagate to unassigned members
             if swarm_project:
                 for m in members:
                     m_cid = m["id"]
@@ -402,13 +851,15 @@ def backfill_db_projects(conn: sqlite3.Connection) -> int:
                         current_projects[m_cid] = swarm_project
                         updates_to_apply[m_cid] = swarm_project
 
-        # 5. Apply batch updates
+        # 5. Apply remaining batch updates and commit
         if updates_to_apply:
             params = [(proj, cid) for cid, proj in updates_to_apply.items()]
             cur.executemany("UPDATE conversations SET project = ? WHERE id = ?", params)
-            conn.commit()
-            total_updates = len(params)
+            updated_cids.update(updates_to_apply.keys())
 
-        return total_updates
+        if updated_cids:
+            conn.commit()
+
+        return len(updated_cids)
     finally:
         conn.row_factory = orig_factory

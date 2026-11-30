@@ -64,7 +64,9 @@ from context_monitor.subagent import (  # noqa: E402
 from context_monitor.project import (  # noqa: E402
     extract_project_from_text,
     extract_project_from_tool_args,
+    load_project_registry,
     normalize_project_name,
+    resolve_project_name,
 )
 from context_monitor.quota import (  # noqa: E402
     calculate_quota_metrics,
@@ -391,7 +393,11 @@ def analyze_transcript(
         cur_model = initial_model
         models_used = [cur_model]
         model_transitions = [cur_model]
+    registry = load_project_registry()
     project = None
+    project_tier1: str | None = None
+    project_tier2: str | None = None
+    project_tier3: str | None = None
     detected_parent_id = None
     detected_subagent_role: str | None = None
     detected_subagent_type: str | None = None
@@ -452,8 +458,30 @@ def analyze_transcript(
                     model_transitions,
                 )
 
-            if not project and content:
-                project = extract_project_from_text(content)
+            if content:
+                if "<user_information>" in content and not project_tier1:
+                    for ui_match in re.finditer(
+                        r"<user_information>.*?(?:</user_information>|$)",
+                        content,
+                        re.DOTALL,
+                    ):
+                        cand = extract_project_from_text(
+                            ui_match.group(0), registry=registry
+                        )
+                        if cand:
+                            project_tier1 = cand
+                            break
+                if step_type == "USER_INPUT" and not project_tier2:
+                    project_tier2 = extract_project_from_text(
+                        content, registry=registry
+                    )
+                elif (
+                    step_type != "USER_INPUT"
+                    and not project_tier3
+                ):
+                    project_tier3 = extract_project_from_text(
+                        content, registry=registry
+                    )
 
             if is_error:
                 failed_tool_calls += 1
@@ -520,8 +548,10 @@ def analyze_transcript(
                         )
                         if not proj_path and tc_args.get("CommandLine"):
                             proj_path = tc_args.get("CommandLine")
-                        if not project:
-                            project = extract_project_from_tool_args(tc_args)
+                        if not project_tier2:
+                            project_tier2 = extract_project_from_tool_args(
+                                tc_args, registry=registry
+                            )
                         clean_path = str(target_p).strip("\"'") if target_p else None
 
                         if tc_name == "invoke_subagent":
@@ -1021,6 +1051,8 @@ def analyze_transcript(
                 by_id[mc_id] = mc
                 dispatched_subagents.append(mc)
 
+    project = project_tier1 or project_tier2 or project_tier3
+
     result = {
         "title": title or "Active Session",
         "start_time": start_time,
@@ -1215,6 +1247,12 @@ def sync_to_sqlite(
                     else:
                         diff_res = DiffResult()
 
+                registry = load_project_registry()
+                if analysis.get("project"):
+                    analysis["project"] = resolve_project_name(
+                        analysis["project"], registry=registry
+                    )
+
                 active_model = analysis.get("latest_model", model_name)
                 parent_id = analysis.get("parent_id")
                 subagent_role = analysis.get("subagent_role")
@@ -1291,8 +1329,8 @@ def sync_to_sqlite(
                             root_id = p_row["root_id"] or p_row["id"]
                             depth = (p_row["depth"] or 0) + 1
                             if not analysis.get("project") and p_row["project"]:
-                                analysis["project"] = normalize_project_name(
-                                    p_row["project"]
+                                analysis["project"] = resolve_project_name(
+                                    p_row["project"], registry=registry
                                 )
                             if (
                                 not analysis.get("title")
@@ -1454,17 +1492,21 @@ def sync_to_sqlite(
                         ),
                     )
 
-                if not analysis.get("project") and existing:
+                existing_valid_project = None
+                if existing:
                     try:
                         if existing["project"]:
-                            analysis["project"] = normalize_project_name(
-                                existing["project"]
+                            existing_valid_project = resolve_project_name(
+                                existing["project"], registry=registry
                             )
                     except (IndexError, KeyError):
                         pass
 
+                if not analysis.get("project") and existing_valid_project:
+                    analysis["project"] = existing_valid_project
+
                 if not analysis.get("project") and root_id:
-                    swarm_row = cur.execute(
+                    swarm_rows = cur.execute(
                         """
                         SELECT project FROM conversations
                         WHERE (id = ? OR root_id = ?)
@@ -1472,20 +1514,27 @@ def sync_to_sqlite(
                           AND project != ''
                           AND lower(project) NOT IN ('(unassigned)', 'unassigned')
                         ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, depth ASC
-                        LIMIT 1
                         """,
                         (root_id, root_id, root_id),
-                    ).fetchone()
-                    if swarm_row:
+                    ).fetchall()
+                    for swarm_row in swarm_rows:
                         try:
-                            if swarm_row["project"]:
-                                analysis["project"] = swarm_row["project"]
+                            raw_swarm_proj = swarm_row["project"]
                         except (IndexError, KeyError):
-                            if swarm_row[0]:
-                                analysis["project"] = swarm_row[0]
+                            raw_swarm_proj = swarm_row[0]
+                        resolved_swarm_proj = resolve_project_name(
+                            raw_swarm_proj, registry=registry
+                        )
+                        if resolved_swarm_proj:
+                            analysis["project"] = resolved_swarm_proj
+                            break
 
                 if analysis.get("project"):
-                    analysis["project"] = normalize_project_name(analysis["project"])
+                    analysis["project"] = resolve_project_name(
+                        analysis["project"], registry=registry
+                    )
+
+                clear_stale_project = 1 if (existing is not None and existing_valid_project is None) else 0
 
                 models_used_list = analysis.get("models_used", [])
                 model_transitions = analysis.get("model_transitions", [])
@@ -1530,7 +1579,10 @@ def sync_to_sqlite(
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
-                        project = COALESCE(excluded.project, conversations.project),
+                        project = CASE
+                            WHEN ? THEN excluded.project
+                            ELSE COALESCE(excluded.project, conversations.project)
+                        END,
                         model_name = excluded.model_name,
                         models_used = excluded.models_used,
                         updated_at = excluded.updated_at,
@@ -1591,6 +1643,7 @@ def sync_to_sqlite(
                         invoking_step,
                         comp_count,
                         pruned_toks,
+                        clear_stale_project,
                     ),
                 )
 

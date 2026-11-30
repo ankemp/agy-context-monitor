@@ -8018,3 +8018,127 @@ def test_timeline_by_model_when_project_filtered():
     assert out["staticCurrentProject"] == "static-proj"
 
 
+def test_api_projects_strict_filters_against_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verifies /api/projects filters strictly against AGY_PROJECTS_DIR and canonicalizes ?project= params."""
+    pdir = tmp_path / "projects"
+    pdir.mkdir()
+    (pdir / "ledger.json").write_text(
+        json.dumps(
+            {
+                "id": "11075bb5-8485-489c-b30f-6d403e328506",
+                "name": "ledger",
+                "projectResources": {
+                    "resources": [
+                        {"gitFolder": {"folderUri": "file:///Users/akemp/Workspace/ledger"}}
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pdir / "dps.json").write_text(
+        json.dumps(
+            {
+                "id": "c087618f-1c6c-4b31-b821-1db526480e76",
+                "name": "DPS",
+                "projectResources": {
+                    "resources": [
+                        {"gitFolder": {"folderUri": "file:///Users/akemp/Workspace/cortex-ui"}},
+                        {"gitFolder": {"folderUri": "file:///Users/akemp/Workspace/cortex-api"}},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pdir / "sidecar.json").write_text(
+        json.dumps(
+            {
+                "id": "s1",
+                "name": "context-monitor/panel",
+                "sidecar": {"sidecarId": "context-monitor/panel"},
+                "projectResources": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pdir / "outside-of-project.json").write_text(
+        json.dumps({"id": "outside-of-project", "name": "Outside of Project"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(pdir))
+
+    db_file = tmp_path / "strict_projects_dashboard.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        seeded = [
+            ("c-ledger", "ledger", 5),
+            ("c-ledger-case", "Ledger", 2),
+            ("c-dps", "DPS", 7),
+            ("c-cortex", "cortex-ui", 3),
+            ("c-uuid", "019f56f8-c692-422f-877b-f87941a852f7", 1),
+            ("c-prose", "symbolError", 1),
+            ("c-sidecar", "context-monitor/panel", 1),
+            ("c-outside", "Outside of Project", 1),
+            ("c-unreg", "butler-ledger-migrate", 1),
+        ]
+        conn.executemany(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, root_id, depth
+            ) VALUES (?, ?, ?, 'Gemini 3.8 Flash (High)', '2026-10-14T10:00:00Z', '2026-10-14T10:30:00Z', ?, 1000, ?, 0)
+            """,
+            [(cid, f"Title {cid}", proj, steps, cid) for cid, proj, steps in seeded],
+        )
+        conn.commit()
+
+    server.clear_api_cache()
+    with patch(
+        "context_monitor.dashboard.server.get_db_connection",
+        lambda *args, **kwargs: get_db_connection(db_file),
+    ):
+        httpd = server.DashboardServer(("127.0.0.1", 0), server.DashboardHTTPHandler)
+        port = httpd.server_address[1]
+        server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        server_thread.start()
+        base_url = f"http://127.0.0.1:{port}"
+
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/projects", timeout=5) as resp:
+                assert resp.status == 200
+                projects = json.loads(resp.read().decode("utf-8"))
+                assert projects == ["DPS", "ledger"]
+
+            with urllib.request.urlopen(
+                f"{base_url}/api/summary?project=cortex-ui", timeout=5
+            ) as resp:
+                assert resp.status == 200
+                summary_cortex = json.loads(resp.read().decode("utf-8"))
+                assert summary_cortex["total_convs"] == 1
+                assert summary_cortex["total_steps"] == 7
+
+            with urllib.request.urlopen(
+                f"{base_url}/api/summary?project=Ledger", timeout=5
+            ) as resp:
+                assert resp.status == 200
+                summary_ledger = json.loads(resp.read().decode("utf-8"))
+                assert summary_ledger["total_convs"] == 1
+                assert summary_ledger["total_steps"] == 5
+
+            with urllib.request.urlopen(
+                f"{base_url}/api/summary?project=unknown-proj", timeout=5
+            ) as resp:
+                assert resp.status == 200
+                summary_unknown = json.loads(resp.read().decode("utf-8"))
+                assert summary_unknown["total_convs"] == 0
+        finally:
+            server.clear_api_cache()
+            httpd.shutdown()
+            httpd.server_close()
+            server_thread.join(timeout=2)
+
+
+

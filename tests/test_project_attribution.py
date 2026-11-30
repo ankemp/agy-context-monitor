@@ -4,7 +4,9 @@ from context_monitor.project import (
     backfill_db_projects,
     extract_project_from_text,
     extract_project_from_tool_args,
+    load_project_registry,
     normalize_project_name,
+    resolve_project_name,
 )
 
 
@@ -419,15 +421,71 @@ def test_init_db_sets_user_version_3_when_conversations_exist(tmp_path):
     )
     conn.commit()
 
-    # Re-running init_db triggers _init_db_conn migration to v3
+    # Re-running init_db triggers _init_db_conn migration to v4
     init_db(conn)
     ver = conn.execute("PRAGMA user_version;").fetchone()[0]
     proj = conn.execute("SELECT project FROM conversations WHERE id = 'c1'").fetchone()[
         "project"
     ]
     conn.close()
-    assert ver == 3
+    assert ver == 4
     assert proj == "ledger"
+
+
+def test_init_db_v4_migration_cleans_unconfigured_projects(tmp_path, monkeypatch):
+    import json
+
+    pdir = tmp_path / "projects"
+    pdir.mkdir()
+    (pdir / "ledger.json").write_text(
+        json.dumps(
+            {
+                "id": "11075bb5-8485-489c-b30f-6d403e328506",
+                "name": "ledger",
+                "projectResources": {
+                    "resources": [
+                        {
+                            "gitFolder": {
+                                "folderUri": "file:///Users/akemp/Workspace/ledger"
+                            }
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    db_file = tmp_path / "v3_cleanup.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    conn.executemany(
+        "INSERT INTO conversations (id, title, project, root_id, depth) VALUES (?, ?, ?, ?, 0)",
+        [
+            ("c-uuid", "UUID", "019f56f8-c692-422f-877b-f87941a852f7", "c-uuid"),
+            ("c-symbol", "Symbol", "symbolError", "c-symbol"),
+            ("c-unreg", "Unreg", "butler-ledger-migrate", "c-unreg"),
+            ("c-case", "Case", "Ledger", "c-case"),
+        ],
+    )
+    conn.execute("PRAGMA user_version = 3;")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(pdir))
+    init_db(db_file)
+
+    conn = get_db_connection(db_file)
+    ver = conn.execute("PRAGMA user_version;").fetchone()[0]
+    rows = dict(conn.execute("SELECT id, project FROM conversations").fetchall())
+    conn.close()
+    assert ver == 4
+    assert rows == {
+        "c-uuid": None,
+        "c-symbol": None,
+        "c-unreg": None,
+        "c-case": "ledger",
+    }
 
 
 def test_swarm_root_priority_over_child_project(tmp_path):
@@ -510,3 +568,104 @@ Active Workspaces:
 - /Users/akemp/Workspace/my-project/src/components
 </user_information>"""
     assert extract_project_from_text(user_info) == "my-project"
+
+
+def test_regex_rejects_uuids_prose_dotfiles_and_strips_query_params():
+    assert normalize_project_name("019f56f8-c692-422f-877b-f87941a852f7") is None
+    assert normalize_project_name(".gemini") is None
+    assert normalize_project_name("workspaces.CreateForkedWorkspaces") is None
+    assert normalize_project_name("agy-todo&theme=dark") is None
+    assert extract_project_from_text(
+        "/Users/akemp/.gemini/antigravity/worktrees/019f56f8-c692-422f-877b-f87941a852f7/swarm-worker/a.py"
+    ) is None
+    assert extract_project_from_text("call workspace/symbolError serving LSP") is None
+    assert extract_project_from_text("AGY subagents inherit workspace/global <skills>") is None
+    assert extract_project_from_text(
+        '{"transcriptPath": "/path/to/workspace/.gemini/antigravity/transcript.jsonl"}'
+    ) is None
+    assert extract_project_from_text(
+        "http://127.0.0.1:4816/?workspace=file:///Users/akemp/Workspace/agy-todo&theme=dark."
+    ) == "agy-todo"
+    assert extract_project_from_text(
+        "file:///Users/akemp/Workspace/healer-rog\n<truncated 12461 bytes>"
+    ) is None
+
+
+def test_project_registry_strict_resolution_and_backfill(tmp_path, monkeypatch):
+    import json
+
+    pdir = tmp_path / "projects"
+    pdir.mkdir()
+    (pdir / "ledger.json").write_text(json.dumps({
+        "id": "11075bb5-8485-489c-b30f-6d403e328506",
+        "name": "ledger",
+        "projectResources": {"resources": [{"gitFolder": {"folderUri": "file:///Users/akemp/Workspace/ledger"}}]},
+        "environments": {"environments": [{"id": "e1", "name": "wt1", "resources": {"resources": [{"folderUri": "file:///Users/akemp/.gemini/antigravity/worktrees/ledger/wt1"}]}}]},
+    }))
+    (pdir / "dps.json").write_text(json.dumps({
+        "id": "c087618f-1c6c-4b31-b821-1db526480e76",
+        "name": "DPS",
+        "projectResources": {"resources": [
+            {"gitFolder": {"folderUri": "file:///Users/akemp/Workspace/cortex-ui"}},
+            {"gitFolder": {"folderUri": "file:///Users/akemp/Workspace/cortex-api"}},
+        ]},
+    }))
+    (pdir / "poc.json").write_text(json.dumps({
+        "id": "86e87a90-8796-44f8-8552-470fac4b59ab",
+        "name": "poc-hosting",
+        "projectResources": {"resources": [
+            {"gitFolder": {"folderUri": "file:///Users/akemp/Workspace/poc-hosting"}},
+            {"gitFolder": {"folderUri": "file:///Users/akemp/Workspace/ansible/poc-dev"}},
+        ]},
+    }))
+    (pdir / "healer.json").write_text(json.dumps({
+        "id": "348f31c6-5c12-4ca4-9b2f-0bdba1754b2e",
+        "name": "healer-roguelite",
+        "projectResources": {"resources": [{"gitFolder": {"folderUri": "file:///Users/akemp/Workspace/healer-roguelite"}}]},
+    }))
+    (pdir / "sidecar.json").write_text(json.dumps({"id": "s1", "name": "context-monitor/panel", "sidecar": {"sidecarId": "context-monitor/panel"}, "projectResources": {}}))
+    (pdir / "outside-of-project.json").write_text(json.dumps({"id": "outside-of-project", "name": "Outside of Project"}))
+    (pdir / "ledger.json.bak.1787411788").write_text('{"id": "bak", "name": "stale-backup"}')
+    (pdir / "broken.json").write_text("{not-json")
+
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(pdir))
+    reg = load_project_registry()
+    assert reg.active is True
+    assert reg.projects == ("DPS", "healer-roguelite", "ledger", "poc-hosting")
+    assert reg.match_path("/Users/akemp/Workspace/ansible/poc-dev/roles/site.yml") == "poc-hosting"
+    assert reg.match_path("/Users/akemp/Workspace/ledger-extra/file.py") is None
+    assert extract_project_from_text("<user_information>\nActive Workspaces:\n- /Users/akemp/Workspace/ansible/poc-dev\n</user_information>") == "poc-hosting"
+    assert extract_project_from_text("/Users/akemp/Workspace/cortex-ui/src/App.tsx") == "DPS"
+    assert extract_project_from_text("/Users/akemp/Workspace/Ledger/app.py") == "ledger"
+    assert extract_project_from_text("/Users/akemp/Workspace/butler-ledger-migrate/main.py") is None
+    assert resolve_project_name("context-monitor/panel", registry=reg) is None
+    assert resolve_project_name("Outside of Project", registry=reg) is None
+
+    # DB backfill clears invalid/unregistered values and recovers truncated healer-rog via <user_information>
+    db_file = tmp_path / "strict_backfill.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    conn.executemany(
+        "INSERT INTO conversations (id, title, project, root_id, depth) VALUES (?, ?, ?, ?, 0)",
+        [
+            ("c-uuid", "UUID", "019f56f8-c692-422f-877b-f87941a852f7", "c-uuid"),
+            ("c-unreg", "Unreg", "butler-ledger-migrate", "c-unreg"),
+            ("c-case", "Case", "Ledger", "c-case"),
+            ("c-cortex", "Cortex", "cortex-ui", "c-cortex"),
+            ("c-trunc", "Trunc", "healer-rog", "c-trunc"),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO transcript_blocks (conversation_id, step_index, block_type, content, block_hash) VALUES ('c-trunc', 1, 'user', '<user_information>\nActive Workspaces:\n- /Users/akemp/Workspace/healer-roguelite\n</user_information>', 'h-trunc')"
+    )
+    conn.commit()
+    backfill_db_projects(conn, projects_dir=pdir)
+    rows = dict(conn.execute("SELECT id, project FROM conversations").fetchall())
+    conn.close()
+    assert rows == {
+        "c-uuid": None,
+        "c-unreg": None,
+        "c-case": "ledger",
+        "c-cortex": "DPS",
+        "c-trunc": "healer-roguelite",
+    }
