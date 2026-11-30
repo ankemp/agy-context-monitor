@@ -1,6 +1,7 @@
 import sqlite3
 from context_monitor.db import get_db_connection, init_db
 from context_monitor.project import (
+    ProjectTracker,
     backfill_db_projects,
     extract_project_from_text,
     extract_project_from_tool_args,
@@ -669,3 +670,87 @@ def test_project_registry_strict_resolution_and_backfill(tmp_path, monkeypatch):
         "c-cortex": "DPS",
         "c-trunc": "healer-roguelite",
     }
+
+
+def test_project_registry_longest_prefix_beats_parent_project(tmp_path):
+    import json
+
+    pdir = tmp_path / "projects"
+    pdir.mkdir()
+    (pdir / "ansible.json").write_text(
+        json.dumps(
+            {
+                "id": "a1",
+                "name": "ansible",
+                "projectResources": {
+                    "resources": [
+                        {
+                            "gitFolder": {
+                                "folderUri": "file:///Users/akemp/Workspace/ansible"
+                            }
+                        }
+                    ]
+                },
+            }
+        )
+    )
+    (pdir / "poc.json").write_text(
+        json.dumps(
+            {
+                "id": "p1",
+                "name": "poc-hosting",
+                "projectResources": {
+                    "resources": [
+                        {
+                            "gitFolder": {
+                                "folderUri": "file:///Users/akemp/Workspace/ansible/poc-dev"
+                            }
+                        }
+                    ]
+                },
+            }
+        )
+    )
+    reg = load_project_registry(pdir)
+    assert reg.match_path("/Users/akemp/Workspace/ansible/poc-dev/roles/site.yml") == "poc-hosting"
+    assert reg.match_in_text("Editing /Users/akemp/Workspace/ansible/poc-dev/roles/site.yml") == "poc-hosting"
+    assert reg.match_path("/Users/akemp/Workspace/ansible/other/play.yml") == "ansible"
+    assert reg.lookup_name("poc-dev") == "poc-hosting"
+
+
+def test_project_tracker_tier_priority_and_step_type_filter():
+    tracker = ProjectTracker()
+    # PLANNER_RESPONSE prose must NOT populate fallback tier
+    tracker.observe_step("PLANNER_RESPONSE", "See /Users/akemp/Workspace/ledger/README.md")
+    assert tracker.resolve() is None
+    # GENERIC populates fallback tier
+    tracker.observe_step("GENERIC", "Checked /Users/akemp/Workspace/agy-todo/app.py")
+    assert tracker.resolve() == "agy-todo"
+    # Tool args / USER_INPUT outranks GENERIC
+    tracker.observe_tool_args({"Path": "/Users/akemp/Workspace/pulse/main.py"})
+    assert tracker.resolve() == "pulse"
+    # <user_information> (including multi-block / unclosed at EOF) outranks tool args and USER_INPUT
+    tracker.observe_step(
+        "USER_INPUT",
+        "<user_information>\nCommand Working Directory: /Users/akemp\n</user_information>\n"
+        "<user_information>\nActive Workspaces:\n- /Users/akemp/Workspace/ledger",
+    )
+    assert tracker.resolve() == "ledger"
+
+
+def test_backfill_db_projects_commit_false_defers_commit(tmp_path):
+    db_file = tmp_path / "defer_commit.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    conn.execute(
+        "INSERT INTO conversations (id, title, project, root_id, depth) VALUES ('c1', 'T', 'ledger.', 'c1', 0)"
+    )
+    conn.commit()
+    updated = backfill_db_projects(conn, commit=False)
+    assert updated == 1
+    conn.rollback()
+    proj = conn.execute("SELECT project FROM conversations WHERE id = 'c1'").fetchone()[
+        "project"
+    ]
+    conn.close()
+    assert proj == "ledger."

@@ -21,6 +21,7 @@ from urllib.parse import unquote
 
 __all__ = [
     "ProjectRegistry",
+    "ProjectTracker",
     "load_project_registry",
     "resolve_project_name",
     "normalize_project_name",
@@ -50,6 +51,8 @@ _WORKTREE_PATH_RE = re.compile(
 _WORKSPACE_PATH_RE = re.compile(
     r"(?:(?:file://)?(?:~|[A-Za-z]:[/\\]Users[/\\][^/\\\"'\s<>`]+|[A-Za-z]:|/Users/[^/\\\"'\s<>`]+|/home/[^/\\\"'\s<>`]+|/[a-zA-Z0-9_.-]+)?[/\\]+)[Ww]orkspaces?[/\\]+([^/\\\"'\s<>`(),;:?&#=]+)"
 )
+
+_WORKSPACE_REL_PATH_RE = re.compile(r"/workspaces?/(.+)$")
 
 _GENERIC_ROOT_PATHS = re.compile(
     r"^(?:/Users/[^/]+|/home/[^/]+|~|[A-Za-z]:[/\\]Users[/\\][^/\\]+|/tmp|/var/tmp|/)$"
@@ -138,12 +141,55 @@ class ProjectRegistry:
             if norm_lower == cfg_path or norm_lower.startswith(cfg_path + "/"):
                 return canonical
 
-        m = re.search(r"/workspaces?/(.+)$", norm_lower)
+        m = _WORKSPACE_REL_PATH_RE.search(norm_lower)
         if m:
             rel = m.group(1).strip("/")
             for cfg_rel, canonical in self._sorted_rel_items:
                 if rel == cfg_rel or rel.startswith(cfg_rel + "/"):
                     return canonical
+
+        return None
+
+    def match_in_text(self, text: str) -> str | None:
+        """Matches the longest configured resource/environment path occurring in `text`."""
+        if not self.active or not text or not self._sorted_path_items:
+            return None
+
+        text_norm_lower = text.replace("\\", "/").lower()
+        for cfg_path, canonical in self._sorted_path_items:
+            start = 0
+            while True:
+                idx = text_norm_lower.find(cfg_path, start)
+                if idx == -1:
+                    break
+                end = idx + len(cfg_path)
+                left_ok = (
+                    idx == 0
+                    or text_norm_lower[idx - 1] in " \t\r\n\"'`([<=:,;"
+                    or (idx >= 7 and text_norm_lower[idx - 7 : idx] == "file://")
+                )
+                right_ok = (
+                    end == len(text_norm_lower)
+                    or text_norm_lower[end] in "/ \t\r\n\"'`)]}>.,;:?&#"
+                )
+                if left_ok and right_ok and not _is_truncated_at(text, end):
+                    return canonical
+                start = idx + 1
+
+        return None
+
+    def lookup_name(self, normalized: str) -> str | None:
+        """Resolves a normalized project, folder, or relative workspace name against the registry."""
+        if not self.active or not normalized:
+            return None
+
+        lower_norm = normalized.lower()
+        if lower_norm in self.name_map:
+            return self.name_map[lower_norm]
+        if lower_norm in self.folder_name_map:
+            return self.folder_name_map[lower_norm]
+        if lower_norm in self.rel_path_map:
+            return self.rel_path_map[lower_norm]
 
         return None
 
@@ -303,7 +349,7 @@ def load_project_registry(projects_dir: Path | str | None = None) -> ProjectRegi
                     else:
                         folder_name_map[folder_name] = canonical
 
-            m_rel = re.search(r"/workspaces?/(.+)$", norm_lower)
+            m_rel = _WORKSPACE_REL_PATH_RE.search(norm_lower)
             if m_rel:
                 rel = m_rel.group(1).strip("/")
                 if rel:
@@ -405,15 +451,7 @@ def resolve_project_name(
     if not reg.active:
         return norm
 
-    lower_norm = norm.lower()
-    if lower_norm in reg.name_map:
-        return reg.name_map[lower_norm]
-    if lower_norm in reg.folder_name_map:
-        return reg.folder_name_map[lower_norm]
-    if lower_norm in reg.rel_path_map:
-        return reg.rel_path_map[lower_norm]
-
-    return None
+    return reg.lookup_name(norm)
 
 
 def _is_truncated_at(text: str, end_idx: int) -> bool:
@@ -510,27 +548,9 @@ def extract_project_from_text(
                     return proj
 
     # 2. Longest-matching configured resource path in registry.path_map
-    if reg.active and reg._sorted_path_items:
-        s_norm_lower = s.replace("\\", "/").lower()
-        for cfg_path, canonical in reg._sorted_path_items:
-            start = 0
-            while True:
-                idx = s_norm_lower.find(cfg_path, start)
-                if idx == -1:
-                    break
-                end = idx + len(cfg_path)
-                left_ok = (
-                    idx == 0
-                    or s_norm_lower[idx - 1] in " \t\r\n\"'`([<=:,;"
-                    or (idx >= 7 and s_norm_lower[idx - 7 : idx] == "file://")
-                )
-                right_ok = (
-                    end == len(s_norm_lower)
-                    or s_norm_lower[end] in "/ \t\r\n\"'`)]}>.,;:?&#"
-                )
-                if left_ok and right_ok and not _is_truncated_at(s, end):
-                    return canonical
-                start = idx + 1
+    matched = reg.match_in_text(s)
+    if matched:
+        return matched
 
     # 3. Antigravity worktrees
     for m in _WORKTREE_PATH_RE.finditer(s):
@@ -603,6 +623,48 @@ def extract_project_from_tool_args(
     return None
 
 
+class ProjectTracker:
+    """Tracks tiered project candidates across conversation steps and tool calls."""
+
+    def __init__(self, registry: ProjectRegistry | None = None) -> None:
+        self.registry = registry if registry is not None else load_project_registry()
+        self._user_info_project: str | None = None
+        self._primary_project: str | None = None
+        self._fallback_project: str | None = None
+
+    def observe_step(self, step_type: str, content: str | None) -> None:
+        """Records project candidates from a transcript step according to tier rules."""
+        if not content:
+            return
+
+        if "<user_information>" in content and not self._user_info_project:
+            for m in _USER_INFO_BLOCK_RE.finditer(content):
+                cand = extract_project_from_text(m.group(0), registry=self.registry)
+                if cand:
+                    self._user_info_project = cand
+                    break
+
+        if step_type == "USER_INPUT" and not self._primary_project:
+            self._primary_project = extract_project_from_text(
+                content, registry=self.registry
+            )
+        elif step_type in ("SYSTEM_MESSAGE", "GENERIC") and not self._fallback_project:
+            self._fallback_project = extract_project_from_text(
+                content, registry=self.registry
+            )
+
+    def observe_tool_args(self, tc_args: Any) -> None:
+        """Records a primary-tier project candidate from tool call arguments."""
+        if not self._primary_project:
+            self._primary_project = extract_project_from_tool_args(
+                tc_args, registry=self.registry
+            )
+
+    def resolve(self) -> str | None:
+        """Returns the highest-priority resolved project candidate observed so far."""
+        return self._user_info_project or self._primary_project or self._fallback_project
+
+
 class _DisjointSet:
     """Disjoint Set Union (DSU) for grouping conversations into swarms."""
 
@@ -635,7 +697,10 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
 
 
 def backfill_db_projects(
-    conn: sqlite3.Connection, *, projects_dir: Path | str | None = None
+    conn: sqlite3.Connection,
+    *,
+    projects_dir: Path | str | None = None,
+    commit: bool = True,
 ) -> int:
     """Repairs, extracts, and bidirectionally propagates project names across conversations in the DB.
 
@@ -857,7 +922,7 @@ def backfill_db_projects(
             cur.executemany("UPDATE conversations SET project = ? WHERE id = ?", params)
             updated_cids.update(updates_to_apply.keys())
 
-        if updated_cids:
+        if updated_cids and commit:
             conn.commit()
 
         return len(updated_cids)
