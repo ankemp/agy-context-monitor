@@ -63,11 +63,9 @@ from context_monitor.subagent import (  # noqa: E402
     upsert_dispatched_subagent_stubs,
 )
 from context_monitor.project import (  # noqa: E402
+    ProjectTracker,
     backfill_db_projects,
-    extract_project_from_text,
-    extract_project_from_tool_args,
     load_project_registry,
-    normalize_project_name,
     resolve_project_name,
 )
 from context_monitor.quota import sync_and_get_quota_state  # noqa: E402
@@ -340,10 +338,7 @@ def parse_conversation(
     lines_edited = 0
     failed_tool_calls = 0
     registry = load_project_registry()
-    project = None
-    project_tier1: str | None = None
-    project_tier2: str | None = None
-    project_tier3: str | None = None
+    project_tracker = ProjectTracker(registry)
     cur_model = DEFAULT_MODEL
     models_used = []
     model_transitions = []
@@ -408,29 +403,7 @@ def parse_conversation(
                 )
 
             if content:
-                if "<user_information>" in content and not project_tier1:
-                    for ui_match in re.finditer(
-                        r"<user_information>.*?(?:</user_information>|$)",
-                        content,
-                        re.DOTALL,
-                    ):
-                        cand = extract_project_from_text(
-                            ui_match.group(0), registry=registry
-                        )
-                        if cand:
-                            project_tier1 = cand
-                            break
-                if step_type == "USER_INPUT" and not project_tier2:
-                    project_tier2 = extract_project_from_text(
-                        content, registry=registry
-                    )
-                elif (
-                    step_type != "USER_INPUT"
-                    and not project_tier3
-                ):
-                    project_tier3 = extract_project_from_text(
-                        content, registry=registry
-                    )
+                project_tracker.observe_step(step_type, content)
 
             if is_error:
                 failed_tool_calls += 1
@@ -495,15 +468,7 @@ def parse_conversation(
                             or ""
                         )
 
-                        proj_path = (
-                            target_p or tc_args.get("Cwd") or tc_args.get("cwd") or ""
-                        )
-                        if not proj_path and tc_args.get("CommandLine"):
-                            proj_path = tc_args.get("CommandLine")
-                        if not project_tier2:
-                            project_tier2 = extract_project_from_tool_args(
-                                tc_args, registry=registry
-                            )
+                        project_tracker.observe_tool_args(tc_args)
 
                         cmd_line = tc_args.get("CommandLine", "")
                         clean_path = str(target_p).strip("\"'") if target_p else None
@@ -934,7 +899,7 @@ def parse_conversation(
         active_pairing_seconds=active_pairing_seconds,
     )
 
-    project = project_tier1 or project_tier2 or project_tier3
+    project = project_tracker.resolve()
 
     return {
         "conversation": {

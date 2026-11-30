@@ -2486,5 +2486,55 @@ def test_sync_to_sqlite_and_run_backfill_clear_unconfigured_existing_project(
     assert b_rows[cid_alias] == "DPS"
 
 
+def test_analyze_transcript_and_parse_conversation_ignore_planner_prose_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verifies PLANNER_RESPONSE prose paths without tool_calls do not populate Tier 3 project attribution."""
+    from scripts.backfill_analytics import parse_conversation
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+    (projects_dir / "ledger.json").write_text(
+        json.dumps(
+            {
+                "id": "11075bb5-8485-489c-b30f-6d403e328506",
+                "name": "ledger",
+                "projectResources": {
+                    "resources": [
+                        {
+                            "gitFolder": {
+                                "folderUri": "file:///Users/akemp/Workspace/ledger"
+                            }
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(projects_dir))
+
+    t_dir = tmp_path / "brain" / "44444444-4444-4444-4444-444444444444"
+    logs_dir = t_dir / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    t_file = logs_dir / "transcript.jsonl"
+    t_file.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-30T10:00:00Z",
+                "content": "I checked /Users/akemp/Workspace/ledger/README.md",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert analyze_transcript(t_file)["project"] is None
+    assert parse_conversation(t_dir)["conversation"]["project"] is None
+
+
+
 
 

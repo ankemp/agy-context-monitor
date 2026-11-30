@@ -62,10 +62,8 @@ from context_monitor.subagent import (  # noqa: E402
     upsert_dispatched_subagent_stubs,
 )
 from context_monitor.project import (  # noqa: E402
-    extract_project_from_text,
-    extract_project_from_tool_args,
+    ProjectTracker,
     load_project_registry,
-    normalize_project_name,
     resolve_project_name,
 )
 from context_monitor.quota import (  # noqa: E402
@@ -394,10 +392,7 @@ def analyze_transcript(
         models_used = [cur_model]
         model_transitions = [cur_model]
     registry = load_project_registry()
-    project = None
-    project_tier1: str | None = None
-    project_tier2: str | None = None
-    project_tier3: str | None = None
+    project_tracker = ProjectTracker(registry)
     detected_parent_id = None
     detected_subagent_role: str | None = None
     detected_subagent_type: str | None = None
@@ -459,29 +454,7 @@ def analyze_transcript(
                 )
 
             if content:
-                if "<user_information>" in content and not project_tier1:
-                    for ui_match in re.finditer(
-                        r"<user_information>.*?(?:</user_information>|$)",
-                        content,
-                        re.DOTALL,
-                    ):
-                        cand = extract_project_from_text(
-                            ui_match.group(0), registry=registry
-                        )
-                        if cand:
-                            project_tier1 = cand
-                            break
-                if step_type == "USER_INPUT" and not project_tier2:
-                    project_tier2 = extract_project_from_text(
-                        content, registry=registry
-                    )
-                elif (
-                    step_type != "USER_INPUT"
-                    and not project_tier3
-                ):
-                    project_tier3 = extract_project_from_text(
-                        content, registry=registry
-                    )
+                project_tracker.observe_step(step_type, content)
 
             if is_error:
                 failed_tool_calls += 1
@@ -543,15 +516,7 @@ def analyze_transcript(
                             or tc_args.get("DirectoryPath")
                             or ""
                         )
-                        proj_path = (
-                            target_p or tc_args.get("Cwd") or tc_args.get("cwd") or ""
-                        )
-                        if not proj_path and tc_args.get("CommandLine"):
-                            proj_path = tc_args.get("CommandLine")
-                        if not project_tier2:
-                            project_tier2 = extract_project_from_tool_args(
-                                tc_args, registry=registry
-                            )
+                        project_tracker.observe_tool_args(tc_args)
                         clean_path = str(target_p).strip("\"'") if target_p else None
 
                         if tc_name == "invoke_subagent":
@@ -1051,7 +1016,7 @@ def analyze_transcript(
                 by_id[mc_id] = mc
                 dispatched_subagents.append(mc)
 
-    project = project_tier1 or project_tier2 or project_tier3
+    project = project_tracker.resolve()
 
     result = {
         "title": title or "Active Session",
