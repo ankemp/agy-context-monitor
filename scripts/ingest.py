@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 from typing import Any
 
@@ -28,6 +29,7 @@ if str(_root / "src") not in sys.path:
 from context_monitor.db import (  # noqa: E402
     DEFAULT_DB_PATH,
     get_db_connection,
+    init_db,
     refresh_conversation_rollups,
 )
 from context_monitor.diff import DiffResult, diff_block_lists  # noqa: E402
@@ -1063,6 +1065,833 @@ def analyze_transcript(
     return result
 
 
+_STEP_INSERT_COLS = (
+    "conversation_id, step_index, created_at, source, step_type, category, activity, "
+    "tool_or_source, characters, est_tokens, thinking_tokens, phase, model_name, detail, "
+    "billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost"
+)
+
+
+def _apply_recomputed_costs(analysis: dict, recomputed: dict) -> None:
+    """Copy recomputed billing and active-context metrics onto an analysis dict."""
+    analysis["billed_cost"] = recomputed["billed_cost"]
+    analysis["billed_input_tokens"] = recomputed["billed_input_tokens"]
+    analysis["billed_output_tokens"] = recomputed["billed_output_tokens"]
+    analysis["cache_read_tokens"] = recomputed["cache_read_tokens"]
+    analysis["cache_savings_cost"] = recomputed["cache_savings_cost"]
+    analysis["active_context_tokens"] = recomputed["active_context_tokens"]
+
+
+def _build_step_row_tuple(cid: str, s: dict, active_model: str) -> tuple:
+    """Build the 19-column parameter tuple for inserting a step row."""
+    return (
+        cid,
+        s["step_index"],
+        s["created_at"],
+        s["source"],
+        s["step_type"],
+        s["category"],
+        s["activity"],
+        s["tool_or_source"],
+        s["characters"],
+        s["est_tokens"],
+        s.get("thinking_tokens", 0),
+        s.get("phase", "reasoning"),
+        s.get("model_name", active_model),
+        s["detail"],
+        s.get("billed_cost", 0.0),
+        s.get("billed_input_tokens", 0),
+        s.get("billed_output_tokens", 0),
+        int(s.get("cache_read_tokens", 0) or 0),
+        float(s.get("cache_savings_cost", 0.0) or 0.0),
+    )
+
+
+def _is_schema_mismatch_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True when OperationalError indicates an unmigrated or empty schema."""
+    msg = str(exc).lower()
+    return (
+        "no such column" in msg
+        or "has no column named" in msg
+        or "no such table" in msg
+    )
+
+
+def _sync_to_sqlite_body(
+    conn: sqlite3.Connection,
+    cid: str,
+    model_name: str,
+    analysis: dict,
+    *,
+    attach_profile: bool = True,
+    conversations_dir: Path | None = None,
+):
+    """Execute the transactional SQLite sync and post-commit quota/fleet enrichment."""
+    diff_res = None
+    with conn:
+        cur = conn.cursor()
+
+        # Check existing state in steps and transcript_blocks
+        row_steps = cur.execute(
+            "SELECT COALESCE(MAX(step_index), 0), COUNT(*) FROM steps WHERE conversation_id = ?",
+            (cid,),
+        ).fetchone()
+        prev_max_step = row_steps[0] if row_steps else 0
+        prev_step_count = row_steps[1] if row_steps else 0
+
+        row_blocks = cur.execute(
+            "SELECT COUNT(*) FROM transcript_blocks WHERE conversation_id = ?",
+            (cid,),
+        ).fetchone()
+        prev_block_count = row_blocks[0] if row_blocks else 0
+
+        curr_blocks = analysis.get("parsed_blocks", [])
+        curr_steps = analysis.get("steps", [])
+
+        # Check if append-only candidate
+        curr_steps_le = [
+            s for s in curr_steps if s["step_index"] <= prev_max_step
+        ]
+        curr_blocks_le = [
+            b for b in curr_blocks if b.step_index <= prev_max_step
+        ]
+
+        is_append_only = False
+        if prev_step_count > 0 and prev_max_step > 0:
+            if (
+                len(curr_steps_le) == prev_step_count
+                and len(curr_blocks_le) == prev_block_count
+            ):
+                last_block_row = cur.execute(
+                    "SELECT block_hash FROM transcript_blocks WHERE conversation_id = ? ORDER BY step_index DESC, id DESC LIMIT 1",
+                    (cid,),
+                ).fetchone()
+                first_block_row = cur.execute(
+                    "SELECT block_hash FROM transcript_blocks WHERE conversation_id = ? ORDER BY step_index ASC, id ASC LIMIT 1",
+                    (cid,),
+                ).fetchone()
+
+                last_step_row = cur.execute(
+                    "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? AND step_index = ?",
+                    (cid, prev_max_step),
+                ).fetchone()
+                first_step_row = cur.execute(
+                    "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? ORDER BY step_index ASC LIMIT 1",
+                    (cid,),
+                ).fetchone()
+
+                blocks_match = True
+                if prev_block_count > 0:
+                    if (
+                        not last_block_row
+                        or not curr_blocks_le
+                        or curr_blocks_le[-1].hash != last_block_row[0]
+                        or not first_block_row
+                        or curr_blocks_le[0].hash != first_block_row[0]
+                    ):
+                        blocks_match = False
+                else:
+                    if curr_blocks_le:
+                        blocks_match = False
+
+                fallback_step_model = (
+                    analysis.get("latest_model", model_name) or ""
+                )
+                steps_match = True
+                if (
+                    not last_step_row
+                    or curr_steps_le[-1]["step_index"] != last_step_row[0]
+                    or curr_steps_le[-1]["est_tokens"] != last_step_row[1]
+                    or (
+                        curr_steps_le[-1].get(
+                            "model_name", fallback_step_model
+                        )
+                        or ""
+                    )
+                    != (last_step_row[2] or "")
+                    or int(curr_steps_le[-1].get("cache_read_tokens") or 0)
+                    != int(last_step_row[3] or 0)
+                    or not first_step_row
+                    or curr_steps_le[0]["step_index"] != first_step_row[0]
+                    or curr_steps_le[0]["est_tokens"] != first_step_row[1]
+                    or (
+                        curr_steps_le[0].get(
+                            "model_name", fallback_step_model
+                        )
+                        or ""
+                    )
+                    != (first_step_row[2] or "")
+                    or int(curr_steps_le[0].get("cache_read_tokens") or 0)
+                    != int(first_step_row[3] or 0)
+                ):
+                    steps_match = False
+                elif len(curr_steps_le) > 2:
+                    existing_step_models = cur.execute(
+                        "SELECT step_index, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? ORDER BY step_index ASC",
+                        (cid,),
+                    ).fetchall()
+                    if len(existing_step_models) != len(curr_steps_le) or any(
+                        s["step_index"] != r[0]
+                        or (
+                            s.get("model_name", fallback_step_model) or ""
+                        )
+                        != (r[1] or "")
+                        or int(s.get("cache_read_tokens") or 0) != int(r[2] or 0)
+                        for s, r in zip(curr_steps_le, existing_step_models)
+                    ):
+                        steps_match = False
+
+                if blocks_match and steps_match:
+                    is_append_only = True
+
+        if is_append_only:
+            new_blocks = [
+                b for b in curr_blocks if b.step_index > prev_max_step
+            ]
+            if new_blocks:
+                diff_res = diff_block_lists([], new_blocks)
+            else:
+                diff_res = DiffResult()
+        else:
+            prev_blocks = cur.execute(
+                """
+                SELECT step_index, block_type, content, block_hash, call_id
+                FROM transcript_blocks
+                WHERE conversation_id = ?
+                ORDER BY step_index ASC, id ASC
+                """,
+                (cid,),
+            ).fetchall()
+            if curr_blocks and prev_blocks:
+                diff_res = diff_block_lists(prev_blocks, curr_blocks)
+            elif curr_blocks:
+                diff_res = diff_block_lists([], curr_blocks)
+            else:
+                diff_res = DiffResult()
+
+        registry = load_project_registry()
+        if analysis.get("project"):
+            analysis["project"] = resolve_project_name(
+                analysis["project"], registry=registry
+            )
+
+        active_model = analysis.get("latest_model", model_name)
+        parent_id = analysis.get("parent_id")
+        subagent_role = analysis.get("subagent_role")
+        subagent_type = analysis.get("subagent_type")
+        invoking_step = analysis.get("invoking_step_index")
+        root_id = cid
+        depth = 0
+
+        # Check if an existing row already has lineage from a parent's dispatch
+        existing = cur.execute(
+            "SELECT parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index, project, title, compaction_count, pruned_tokens, model_name, models_used, total_steps FROM conversations WHERE id = ?",
+            (cid,),
+        ).fetchone()
+
+        comp_count = 0
+        pruned_toks = 0
+        if existing:
+            try:
+                comp_count = existing["compaction_count"] or 0
+            except (IndexError, KeyError):
+                comp_count = 0
+            try:
+                pruned_toks = existing["pruned_tokens"] or 0
+            except (IndexError, KeyError):
+                pruned_toks = 0
+            if not parent_id and existing["parent_id"]:
+                parent_id = existing["parent_id"]
+            if not subagent_role and existing["subagent_role"]:
+                subagent_role = existing["subagent_role"]
+            if not subagent_type and existing["subagent_type"]:
+                subagent_type = existing["subagent_type"]
+            if (
+                invoking_step is None
+                and existing["invoking_step_index"] is not None
+            ):
+                invoking_step = existing["invoking_step_index"]
+
+        if diff_res and diff_res.compaction_detected:
+            comp_count += 1
+            pruned_toks += diff_res.removed_tokens
+
+        if parent_id and not is_valid_subagent_id(parent_id):
+            parent_id = None
+            root_id = cid
+            depth = 0
+            if not is_valid_subagent_id(str(analysis.get("parent_id") or "")):
+                analysis["parent_id"] = None
+
+        if parent_id and not analysis.get("parent_id"):
+            analysis["parent_id"] = parent_id
+        if subagent_role and not analysis.get("subagent_role"):
+            analysis["subagent_role"] = subagent_role
+
+        p_row = None
+        if parent_id:
+            if parent_id == cid:
+                parent_id = None
+                root_id = cid
+                depth = 0
+            else:
+                p_row = cur.execute(
+                    "SELECT id, root_id, parent_id, project, depth, title, model_name FROM conversations WHERE id = ?",
+                    (parent_id,),
+                ).fetchone()
+                if p_row and (
+                    p_row["root_id"] == cid
+                    or p_row["id"] == cid
+                    or p_row["parent_id"] == cid
+                ):
+                    parent_id = None
+                    root_id = cid
+                    depth = 0
+                elif p_row:
+                    root_id = p_row["root_id"] or p_row["id"]
+                    depth = (p_row["depth"] or 0) + 1
+                    if not analysis.get("project") and p_row["project"]:
+                        analysis["project"] = resolve_project_name(
+                            p_row["project"], registry=registry
+                        )
+                    if (
+                        not analysis.get("title")
+                        or analysis["title"] in ("Active Session", "")
+                        or (
+                            analysis["title"].startswith("[Autonomous Worker]")
+                            and subagent_role
+                            and subagent_role != "Autonomous Worker"
+                        )
+                    ) and p_row["title"]:
+                        role_label = subagent_role or "Worker"
+                        clean_p_title = p_row["title"]
+                        m_sub = re.match(r"^\[.+?\]\s*(.+)", clean_p_title)
+                        if m_sub:
+                            clean_p_title = m_sub.group(1)
+                        analysis["title"] = (
+                            f"[{role_label}] {clean_p_title[:90]}"
+                        )
+                else:
+                    root_id = parent_id
+                    depth = 1
+                    cur.execute(
+                        """
+                        INSERT OR IGNORE INTO conversations (
+                            id, title, model_name, models_used, depth, total_steps, active_pairing_seconds
+                        )
+                        VALUES (?, ?, ?, ?, 0, 0, 0.0)
+                        """,
+                        (
+                            parent_id,
+                            f"Conversation {parent_id[:8]}",
+                            model_name,
+                            model_name,
+                        ),
+                    )
+
+        preserved_conv_model_name = None
+        if not analysis.get("has_explicit_model"):
+            native_step_models = extract_native_step_models(
+                cid, conversations_dir=conversations_dir
+            )
+            if native_step_models:
+                first_native, active_model, models_used_list, model_transitions = (
+                    apply_native_step_models_fallback(
+                        native_step_models, analysis.get("steps", [])
+                    )
+                )
+                analysis["latest_model"] = active_model
+                analysis["models_used"] = models_used_list
+                analysis["model_transitions"] = model_transitions
+                analysis["latest_max_tokens"] = get_model_context_limit(active_model)
+
+                recomputed = recompute_step_costs(
+                    analysis.get("steps", []), active_model
+                )
+                _apply_recomputed_costs(analysis, recomputed)
+                is_append_only = False
+            else:
+                existing_model = None
+                existing_models_used = None
+                if existing:
+                    try:
+                        existing_model = existing["model_name"]
+                        existing_models_used = existing["models_used"]
+                    except (IndexError, KeyError):
+                        pass
+
+                p_model = None
+                if p_row:
+                    try:
+                        p_model = p_row["model_name"]
+                    except (IndexError, KeyError):
+                        pass
+
+                has_existing_chain = bool(
+                    existing_model
+                    and ("→" in existing_model or "->" in existing_model)
+                )
+                inherited_m = None
+                if existing_model:
+                    inherited_m = resolve_subagent_model(
+                        "inherit", existing_model
+                    )
+                elif p_model:
+                    inherited_m = resolve_subagent_model("inherit", p_model)
+
+                if has_existing_chain:
+                    preserved_conv_model_name = existing_model
+                    chain_parts = [
+                        p.strip()
+                        for p in existing_model.replace("->", "→").split("→")
+                        if p.strip()
+                    ]
+                    if existing_models_used:
+                        used_parts = [
+                            m.strip()
+                            for m in existing_models_used.split(",")
+                            if m.strip()
+                        ]
+                    else:
+                        used_parts = list(
+                            dict.fromkeys(
+                                p for p in chain_parts if p != "..."
+                            )
+                        )
+                    if used_parts:
+                        analysis["models_used"] = used_parts
+                    if chain_parts:
+                        analysis["model_transitions"] = chain_parts
+
+                if inherited_m and inherited_m != active_model:
+                    active_model = inherited_m
+                    analysis["latest_model"] = active_model
+                    if not has_existing_chain:
+                        analysis["models_used"] = [active_model]
+                        analysis["model_transitions"] = [active_model]
+                    analysis["latest_max_tokens"] = get_model_context_limit(active_model)
+
+                    for s in analysis.get("steps", []):
+                        s["model_name"] = active_model
+
+                    recomputed = recompute_step_costs(
+                        analysis.get("steps", []), active_model
+                    )
+                    _apply_recomputed_costs(analysis, recomputed)
+                    is_append_only = False
+
+        if parent_id is not None or subagent_role is not None or depth > 0:
+            analysis["active_pairing_seconds"] = 0.0
+            analysis["velocity"] = compute_active_velocity(
+                est_tokens=analysis.get(
+                    "active_context_tokens", analysis.get("total_tokens", 0)
+                ),
+                billed_tokens=(
+                    analysis.get("billed_input_tokens", 0)
+                    + analysis.get("billed_output_tokens", 0)
+                ),
+                active_agent_seconds=analysis.get("active_agent_seconds", 0.0),
+                active_pairing_seconds=0.0,
+            )
+        elif "velocity" not in analysis or not analysis["velocity"]:
+            analysis["velocity"] = compute_active_velocity(
+                est_tokens=analysis.get(
+                    "active_context_tokens", analysis.get("total_tokens", 0)
+                ),
+                billed_tokens=(
+                    analysis.get("billed_input_tokens", 0)
+                    + analysis.get("billed_output_tokens", 0)
+                ),
+                active_agent_seconds=analysis.get("active_agent_seconds", 0.0),
+                active_pairing_seconds=analysis.get(
+                    "active_pairing_seconds", 0.0
+                ),
+            )
+
+        existing_valid_project = None
+        if existing:
+            try:
+                if existing["project"]:
+                    existing_valid_project = resolve_project_name(
+                        existing["project"], registry=registry
+                    )
+            except (IndexError, KeyError):
+                pass
+
+        if not analysis.get("project") and existing_valid_project:
+            analysis["project"] = existing_valid_project
+
+        if not analysis.get("project") and root_id:
+            swarm_rows = cur.execute(
+                """
+                SELECT project FROM conversations
+                WHERE (id = ? OR root_id = ?)
+                  AND project IS NOT NULL
+                  AND project != ''
+                  AND lower(project) NOT IN ('(unassigned)', 'unassigned')
+                ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, depth ASC
+                """,
+                (root_id, root_id, root_id),
+            ).fetchall()
+            for swarm_row in swarm_rows:
+                try:
+                    raw_swarm_proj = swarm_row["project"]
+                except (IndexError, KeyError):
+                    raw_swarm_proj = swarm_row[0]
+                resolved_swarm_proj = resolve_project_name(
+                    raw_swarm_proj, registry=registry
+                )
+                if resolved_swarm_proj:
+                    analysis["project"] = resolved_swarm_proj
+                    break
+
+        if analysis.get("project"):
+            analysis["project"] = resolve_project_name(
+                analysis["project"], registry=registry
+            )
+
+        clear_stale_project = 1 if (existing is not None and existing_valid_project is None) else 0
+
+        models_used_list = analysis.get("models_used", [])
+        model_transitions = analysis.get("model_transitions", [])
+        if not models_used_list and active_model:
+            models_used_list = [active_model]
+        if not model_transitions:
+            model_transitions = models_used_list
+
+        if preserved_conv_model_name:
+            conv_model_name = preserved_conv_model_name
+            models_used_str = (
+                ", ".join(models_used_list)
+                if models_used_list
+                else active_model
+            )
+        elif len(model_transitions) > 1:
+            if len(model_transitions) <= 3:
+                conv_model_name = " → ".join(model_transitions)
+            else:
+                conv_model_name = (
+                    f"{model_transitions[0]} → ... → {model_transitions[-1]}"
+                )
+            models_used_str = ", ".join(models_used_list)
+        elif models_used_list:
+            conv_model_name = models_used_list[0]
+            models_used_str = models_used_list[0]
+        else:
+            conv_model_name = active_model
+            models_used_str = active_model
+
+        # Upsert conversation record with hierarchy and compaction columns
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, models_used, created_at, updated_at, total_steps, total_characters, total_tokens,
+                duration_seconds, active_agent_seconds, active_pairing_seconds, thinking_tokens,
+                user_prompts, tool_calls_count, redundant_file_reads, lines_written, lines_edited, failed_tool_calls,
+                billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost,
+                parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                compaction_count, pruned_tokens
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                project = CASE
+                    WHEN ? THEN excluded.project
+                    ELSE COALESCE(excluded.project, conversations.project)
+                END,
+                model_name = excluded.model_name,
+                models_used = excluded.models_used,
+                updated_at = excluded.updated_at,
+                total_steps = excluded.total_steps,
+                total_characters = excluded.total_characters,
+                total_tokens = excluded.total_tokens,
+                duration_seconds = excluded.duration_seconds,
+                active_agent_seconds = excluded.active_agent_seconds,
+                active_pairing_seconds = excluded.active_pairing_seconds,
+                thinking_tokens = excluded.thinking_tokens,
+                user_prompts = excluded.user_prompts,
+                tool_calls_count = excluded.tool_calls_count,
+                redundant_file_reads = excluded.redundant_file_reads,
+                lines_written = excluded.lines_written,
+                lines_edited = excluded.lines_edited,
+                failed_tool_calls = excluded.failed_tool_calls,
+                billed_cost = excluded.billed_cost,
+                billed_input_tokens = excluded.billed_input_tokens,
+                billed_output_tokens = excluded.billed_output_tokens,
+                cache_read_tokens = excluded.cache_read_tokens,
+                cache_savings_cost = excluded.cache_savings_cost,
+                parent_id = excluded.parent_id,
+                root_id = excluded.root_id,
+                depth = excluded.depth,
+                subagent_role = COALESCE(excluded.subagent_role, conversations.subagent_role),
+                subagent_type = COALESCE(excluded.subagent_type, conversations.subagent_type),
+                invoking_step_index = COALESCE(excluded.invoking_step_index, conversations.invoking_step_index),
+                compaction_count = excluded.compaction_count,
+                pruned_tokens = excluded.pruned_tokens
+        """,
+            (
+                cid,
+                analysis["title"],
+                analysis.get("project"),
+                conv_model_name,
+                models_used_str,
+                analysis["start_time"] or datetime.now().isoformat(),
+                analysis["end_time"] or datetime.now().isoformat(),
+                len(analysis["steps"]),
+                analysis["total_chars"],
+                analysis["total_tokens"],
+                analysis["duration_seconds"],
+                analysis.get("active_agent_seconds", 0.0),
+                analysis.get("active_pairing_seconds", 0.0),
+                analysis.get("thinking_tokens", 0),
+                analysis.get("user_prompts", 0),
+                analysis.get("tool_calls_count", 0),
+                analysis.get("redundant_file_reads", 0),
+                analysis.get("lines_written", 0),
+                analysis.get("lines_edited", 0),
+                analysis.get("failed_tool_calls", 0),
+                analysis.get("billed_cost", 0.0),
+                analysis.get("billed_input_tokens", 0),
+                analysis.get("billed_output_tokens", 0),
+                int(analysis.get("cache_read_tokens", 0) or 0),
+                float(analysis.get("cache_savings_cost", 0.0) or 0.0),
+                parent_id,
+                root_id,
+                depth,
+                subagent_role,
+                subagent_type,
+                invoking_step,
+                comp_count,
+                pruned_toks,
+                clear_stale_project,
+            ),
+        )
+
+        # Upsert dispatched subagents so child rows have lineage right away
+        upsert_dispatched_subagent_stubs(
+            conn,
+            parent_id=cid,
+            root_id=root_id,
+            parent_depth=depth,
+            parent_title=analysis["title"],
+            parent_project=analysis.get("project"),
+            parent_model=active_model,
+            dispatched_subagents=analysis.get("dispatched_subagents", []),
+            conversations_dir=conversations_dir,
+        )
+
+        # Propagate project to unassigned swarm members
+        if analysis.get("project"):
+            conn.execute(
+                "UPDATE conversations SET project = ? WHERE (id = ? OR root_id = ?) AND (project IS NULL OR project = '' OR lower(project) IN ('(unassigned)', 'unassigned'))",
+                (analysis["project"], root_id, root_id),
+            )
+
+        if is_append_only:
+            steps_to_insert = [
+                s for s in curr_steps if s["step_index"] > prev_max_step
+            ]
+            if steps_to_insert:
+                step_params = [
+                    _build_step_row_tuple(cid, s, active_model)
+                    for s in steps_to_insert
+                ]
+                conn.executemany(
+                    f"""
+                    INSERT INTO steps ({_STEP_INSERT_COLS})
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                    step_params,
+                )
+
+            tools_to_insert = [
+                te
+                for te in analysis.get("tool_executions", [])
+                if te["step_index"] > prev_max_step
+            ]
+            if tools_to_insert:
+                tool_params = [
+                    (
+                        cid,
+                        te["step_index"],
+                        te["tool_name"],
+                        te.get("mcp_server"),
+                        te.get("mcp_tool"),
+                        te.get("target_path"),
+                        te.get("command_line"),
+                        te.get("exit_code"),
+                        te.get("is_error", 0),
+                    )
+                    for te in tools_to_insert
+                ]
+                conn.executemany(
+                    """
+                    INSERT INTO tool_executions (
+                        conversation_id, step_index, tool_name, mcp_server, mcp_tool,
+                        target_path, command_line, exit_code, is_error
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                    tool_params,
+                )
+
+            blocks_to_insert = [
+                b for b in curr_blocks if b.step_index > prev_max_step
+            ]
+            if blocks_to_insert:
+                block_params = []
+                for b in blocks_to_insert:
+                    content_str = b.text
+                    if b.arguments is not None:
+                        import json
+
+                        content_str += "\n" + json.dumps(b.arguments)
+
+                    block_params.append(
+                        (
+                            cid,
+                            b.step_index,
+                            b.kind.value,
+                            content_str,
+                            b.hash,
+                            b.call_id,
+                        )
+                    )
+
+                conn.executemany(
+                    """
+                    INSERT INTO transcript_blocks (
+                        conversation_id, step_index, block_type, content, block_hash, call_id
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                    block_params,
+                )
+        else:
+            conn.execute(
+                "DELETE FROM steps WHERE conversation_id = ?",
+                (cid,),
+            )
+            step_params = [
+                _build_step_row_tuple(cid, s, active_model)
+                for s in curr_steps
+            ]
+            conn.executemany(
+                f"""
+                INSERT INTO steps ({_STEP_INSERT_COLS})
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(conversation_id, step_index) DO UPDATE SET
+                    characters = excluded.characters,
+                    est_tokens = excluded.est_tokens,
+                    thinking_tokens = excluded.thinking_tokens,
+                    phase = excluded.phase,
+                    model_name = excluded.model_name,
+                    detail = excluded.detail,
+                    billed_cost = excluded.billed_cost,
+                    billed_input_tokens = excluded.billed_input_tokens,
+                    billed_output_tokens = excluded.billed_output_tokens,
+                    cache_read_tokens = excluded.cache_read_tokens,
+                    cache_savings_cost = excluded.cache_savings_cost
+            """,
+                step_params,
+            )
+
+            conn.execute(
+                "DELETE FROM tool_executions WHERE conversation_id = ?", (cid,)
+            )
+            if analysis.get("tool_executions"):
+                tool_params = [
+                    (
+                        cid,
+                        te["step_index"],
+                        te["tool_name"],
+                        te.get("mcp_server"),
+                        te.get("mcp_tool"),
+                        te.get("target_path"),
+                        te.get("command_line"),
+                        te.get("exit_code"),
+                        te.get("is_error", 0),
+                    )
+                    for te in analysis["tool_executions"]
+                ]
+                conn.executemany(
+                    """
+                    INSERT INTO tool_executions (
+                        conversation_id, step_index, tool_name, mcp_server, mcp_tool,
+                        target_path, command_line, exit_code, is_error
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                    tool_params,
+                )
+
+            conn.execute(
+                "DELETE FROM transcript_blocks WHERE conversation_id = ?",
+                (cid,),
+            )
+            if curr_blocks:
+                block_params = []
+                for b in curr_blocks:
+                    content_str = b.text
+                    if b.arguments is not None:
+                        import json
+
+                        content_str += "\n" + json.dumps(b.arguments)
+
+                    block_params.append(
+                        (
+                            cid,
+                            b.step_index,
+                            b.kind.value,
+                            content_str,
+                            b.hash,
+                            b.call_id,
+                        )
+                    )
+
+                conn.executemany(
+                    """
+                    INSERT INTO transcript_blocks (
+                        conversation_id, step_index, block_type, content, block_hash, call_id
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                    block_params,
+                )
+
+        # Refresh rollups for this conversation
+        refresh_conversation_rollups(conn, cid)
+        conn.commit()
+
+    # Query fleet rollups across root + subagents
+    try:
+        fleet_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(billed_cost), 0.0) FROM conversations WHERE root_id = ? OR id = ? OR parent_id = ?",
+            (root_id, root_id, root_id),
+        ).fetchone()
+        if fleet_row:
+            analysis["fleet_agent_count"] = max(fleet_row[0] or 1, 1)
+            analysis["fleet_cost"] = (
+                float(fleet_row[1])
+                if fleet_row[1] is not None
+                else float(analysis.get("billed_cost", 0.0))
+            )
+    except Exception:
+        pass
+
+    # Refresh and cache quota state and activity profile
+    try:
+        analysis["quota_state"] = sync_and_get_quota_state(
+            conn, ttl_seconds=300
+        )
+        if attach_profile:
+            analysis["activity_profile"] = get_hourly_activity_profile(conn)
+    except Exception:
+        pass
+
+    return diff_res
+
+
 def sync_to_sqlite(
     cid: str,
     model_name: str,
@@ -1078,827 +1907,33 @@ def sync_to_sqlite(
         target_db = Path(db_path) if db_path else DEFAULT_DB_PATH
         if not target_db:
             return None
+        db_existed = target_db.exists()
         conn = get_db_connection(target_db, timeout=5.0)
         try:
-            with conn:
-                cur = conn.cursor()
-
-                # Check existing state in steps and transcript_blocks
-                row_steps = cur.execute(
-                    "SELECT COALESCE(MAX(step_index), 0), COUNT(*) FROM steps WHERE conversation_id = ?",
-                    (cid,),
-                ).fetchone()
-                prev_max_step = row_steps[0] if row_steps else 0
-                prev_step_count = row_steps[1] if row_steps else 0
-
-                row_blocks = cur.execute(
-                    "SELECT COUNT(*) FROM transcript_blocks WHERE conversation_id = ?",
-                    (cid,),
-                ).fetchone()
-                prev_block_count = row_blocks[0] if row_blocks else 0
-
-                curr_blocks = analysis.get("parsed_blocks", [])
-                curr_steps = analysis.get("steps", [])
-
-                # Check if append-only candidate
-                curr_steps_le = [
-                    s for s in curr_steps if s["step_index"] <= prev_max_step
-                ]
-                curr_blocks_le = [
-                    b for b in curr_blocks if b.step_index <= prev_max_step
-                ]
-
-                is_append_only = False
-                if prev_step_count > 0 and prev_max_step > 0:
-                    if (
-                        len(curr_steps_le) == prev_step_count
-                        and len(curr_blocks_le) == prev_block_count
-                    ):
-                        last_block_row = cur.execute(
-                            "SELECT block_hash FROM transcript_blocks WHERE conversation_id = ? ORDER BY step_index DESC, id DESC LIMIT 1",
-                            (cid,),
-                        ).fetchone()
-                        first_block_row = cur.execute(
-                            "SELECT block_hash FROM transcript_blocks WHERE conversation_id = ? ORDER BY step_index ASC, id ASC LIMIT 1",
-                            (cid,),
-                        ).fetchone()
-
-                        last_step_row = cur.execute(
-                            "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? AND step_index = ?",
-                            (cid, prev_max_step),
-                        ).fetchone()
-                        first_step_row = cur.execute(
-                            "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? ORDER BY step_index ASC LIMIT 1",
-                            (cid,),
-                        ).fetchone()
-
-                        blocks_match = True
-                        if prev_block_count > 0:
-                            if (
-                                not last_block_row
-                                or not curr_blocks_le
-                                or curr_blocks_le[-1].hash != last_block_row[0]
-                                or not first_block_row
-                                or curr_blocks_le[0].hash != first_block_row[0]
-                            ):
-                                blocks_match = False
-                        else:
-                            if curr_blocks_le:
-                                blocks_match = False
-
-                        fallback_step_model = (
-                            analysis.get("latest_model", model_name) or ""
-                        )
-                        steps_match = True
-                        if (
-                            not last_step_row
-                            or curr_steps_le[-1]["step_index"] != last_step_row[0]
-                            or curr_steps_le[-1]["est_tokens"] != last_step_row[1]
-                            or (
-                                curr_steps_le[-1].get(
-                                    "model_name", fallback_step_model
-                                )
-                                or ""
-                            )
-                            != (last_step_row[2] or "")
-                            or int(curr_steps_le[-1].get("cache_read_tokens") or 0)
-                            != int(last_step_row[3] or 0)
-                            or not first_step_row
-                            or curr_steps_le[0]["step_index"] != first_step_row[0]
-                            or curr_steps_le[0]["est_tokens"] != first_step_row[1]
-                            or (
-                                curr_steps_le[0].get(
-                                    "model_name", fallback_step_model
-                                )
-                                or ""
-                            )
-                            != (first_step_row[2] or "")
-                            or int(curr_steps_le[0].get("cache_read_tokens") or 0)
-                            != int(first_step_row[3] or 0)
-                        ):
-                            steps_match = False
-                        elif len(curr_steps_le) > 2:
-                            existing_step_models = cur.execute(
-                                "SELECT step_index, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? ORDER BY step_index ASC",
-                                (cid,),
-                            ).fetchall()
-                            if len(existing_step_models) != len(curr_steps_le) or any(
-                                s["step_index"] != r[0]
-                                or (
-                                    s.get("model_name", fallback_step_model) or ""
-                                )
-                                != (r[1] or "")
-                                or int(s.get("cache_read_tokens") or 0) != int(r[2] or 0)
-                                for s, r in zip(curr_steps_le, existing_step_models)
-                            ):
-                                steps_match = False
-
-                        if blocks_match and steps_match:
-                            is_append_only = True
-
-                if is_append_only:
-                    new_blocks = [
-                        b for b in curr_blocks if b.step_index > prev_max_step
-                    ]
-                    if new_blocks:
-                        diff_res = diff_block_lists([], new_blocks)
-                    else:
-                        diff_res = DiffResult()
-                else:
-                    prev_blocks = cur.execute(
-                        """
-                        SELECT step_index, block_type, content, block_hash, call_id
-                        FROM transcript_blocks
-                        WHERE conversation_id = ?
-                        ORDER BY step_index ASC, id ASC
-                        """,
-                        (cid,),
-                    ).fetchall()
-                    if curr_blocks and prev_blocks:
-                        diff_res = diff_block_lists(prev_blocks, curr_blocks)
-                    elif curr_blocks:
-                        diff_res = diff_block_lists([], curr_blocks)
-                    else:
-                        diff_res = DiffResult()
-
-                registry = load_project_registry()
-                if analysis.get("project"):
-                    analysis["project"] = resolve_project_name(
-                        analysis["project"], registry=registry
-                    )
-
-                active_model = analysis.get("latest_model", model_name)
-                parent_id = analysis.get("parent_id")
-                subagent_role = analysis.get("subagent_role")
-                subagent_type = analysis.get("subagent_type")
-                invoking_step = analysis.get("invoking_step_index")
-                root_id = cid
-                depth = 0
-
-                # Check if an existing row already has lineage from a parent's dispatch
-                existing = cur.execute(
-                    "SELECT parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index, project, title, compaction_count, pruned_tokens, model_name, models_used, total_steps FROM conversations WHERE id = ?",
-                    (cid,),
-                ).fetchone()
-
-                comp_count = 0
-                pruned_toks = 0
-                if existing:
-                    try:
-                        comp_count = existing["compaction_count"] or 0
-                    except (IndexError, KeyError):
-                        comp_count = 0
-                    try:
-                        pruned_toks = existing["pruned_tokens"] or 0
-                    except (IndexError, KeyError):
-                        pruned_toks = 0
-                    if not parent_id and existing["parent_id"]:
-                        parent_id = existing["parent_id"]
-                    if not subagent_role and existing["subagent_role"]:
-                        subagent_role = existing["subagent_role"]
-                    if not subagent_type and existing["subagent_type"]:
-                        subagent_type = existing["subagent_type"]
-                    if (
-                        invoking_step is None
-                        and existing["invoking_step_index"] is not None
-                    ):
-                        invoking_step = existing["invoking_step_index"]
-
-                if diff_res and diff_res.compaction_detected:
-                    comp_count += 1
-                    pruned_toks += diff_res.removed_tokens
-
-                if parent_id and not is_valid_subagent_id(parent_id):
-                    parent_id = None
-                    root_id = cid
-                    depth = 0
-                    if not is_valid_subagent_id(str(analysis.get("parent_id") or "")):
-                        analysis["parent_id"] = None
-
-                if parent_id and not analysis.get("parent_id"):
-                    analysis["parent_id"] = parent_id
-                if subagent_role and not analysis.get("subagent_role"):
-                    analysis["subagent_role"] = subagent_role
-
-                p_row = None
-                if parent_id:
-                    if parent_id == cid:
-                        parent_id = None
-                        root_id = cid
-                        depth = 0
-                    else:
-                        p_row = cur.execute(
-                            "SELECT id, root_id, parent_id, project, depth, title, model_name FROM conversations WHERE id = ?",
-                            (parent_id,),
-                        ).fetchone()
-                        if p_row and (
-                            p_row["root_id"] == cid
-                            or p_row["id"] == cid
-                            or p_row["parent_id"] == cid
-                        ):
-                            parent_id = None
-                            root_id = cid
-                            depth = 0
-                        elif p_row:
-                            root_id = p_row["root_id"] or p_row["id"]
-                            depth = (p_row["depth"] or 0) + 1
-                            if not analysis.get("project") and p_row["project"]:
-                                analysis["project"] = resolve_project_name(
-                                    p_row["project"], registry=registry
-                                )
-                            if (
-                                not analysis.get("title")
-                                or analysis["title"] in ("Active Session", "")
-                                or (
-                                    analysis["title"].startswith("[Autonomous Worker]")
-                                    and subagent_role
-                                    and subagent_role != "Autonomous Worker"
-                                )
-                            ) and p_row["title"]:
-                                role_label = subagent_role or "Worker"
-                                clean_p_title = p_row["title"]
-                                m_sub = re.match(r"^\[.+?\]\s*(.+)", clean_p_title)
-                                if m_sub:
-                                    clean_p_title = m_sub.group(1)
-                                analysis["title"] = (
-                                    f"[{role_label}] {clean_p_title[:90]}"
-                                )
-                        else:
-                            root_id = parent_id
-                            depth = 1
-                            cur.execute(
-                                """
-                                INSERT OR IGNORE INTO conversations (
-                                    id, title, model_name, models_used, depth, total_steps, active_pairing_seconds
-                                )
-                                VALUES (?, ?, ?, ?, 0, 0, 0.0)
-                                """,
-                                (
-                                    parent_id,
-                                    f"Conversation {parent_id[:8]}",
-                                    model_name,
-                                    model_name,
-                                ),
-                            )
-
-                preserved_conv_model_name = None
-                if not analysis.get("has_explicit_model"):
-                    native_step_models = extract_native_step_models(
-                        cid, conversations_dir=conversations_dir
-                    )
-                    if native_step_models:
-                        first_native, active_model, models_used_list, model_transitions = (
-                            apply_native_step_models_fallback(
-                                native_step_models, analysis.get("steps", [])
-                            )
-                        )
-                        analysis["latest_model"] = active_model
-                        analysis["models_used"] = models_used_list
-                        analysis["model_transitions"] = model_transitions
-                        analysis["latest_max_tokens"] = get_model_context_limit(active_model)
-
-                        recomputed = recompute_step_costs(
-                            analysis.get("steps", []), active_model
-                        )
-                        analysis["billed_cost"] = recomputed["billed_cost"]
-                        analysis["billed_input_tokens"] = recomputed["billed_input_tokens"]
-                        analysis["billed_output_tokens"] = recomputed["billed_output_tokens"]
-                        analysis["cache_read_tokens"] = recomputed["cache_read_tokens"]
-                        analysis["cache_savings_cost"] = recomputed["cache_savings_cost"]
-                        analysis["active_context_tokens"] = recomputed["active_context_tokens"]
-                        is_append_only = False
-                    else:
-                        existing_model = None
-                        existing_models_used = None
-                        if existing:
-                            try:
-                                existing_model = existing["model_name"]
-                                existing_models_used = existing["models_used"]
-                            except (IndexError, KeyError):
-                                pass
-
-                        p_model = None
-                        if p_row:
-                            try:
-                                p_model = p_row["model_name"]
-                            except (IndexError, KeyError):
-                                pass
-
-                        has_existing_chain = bool(
-                            existing_model
-                            and ("→" in existing_model or "->" in existing_model)
-                        )
-                        inherited_m = None
-                        if existing_model:
-                            inherited_m = resolve_subagent_model(
-                                "inherit", existing_model
-                            )
-                        elif p_model:
-                            inherited_m = resolve_subagent_model("inherit", p_model)
-
-                        if has_existing_chain:
-                            preserved_conv_model_name = existing_model
-                            chain_parts = [
-                                p.strip()
-                                for p in existing_model.replace("->", "→").split("→")
-                                if p.strip()
-                            ]
-                            if existing_models_used:
-                                used_parts = [
-                                    m.strip()
-                                    for m in existing_models_used.split(",")
-                                    if m.strip()
-                                ]
-                            else:
-                                used_parts = list(
-                                    dict.fromkeys(
-                                        p for p in chain_parts if p != "..."
-                                    )
-                                )
-                            if used_parts:
-                                analysis["models_used"] = used_parts
-                            if chain_parts:
-                                analysis["model_transitions"] = chain_parts
-
-                        if inherited_m and inherited_m != active_model:
-                            active_model = inherited_m
-                            analysis["latest_model"] = active_model
-                            if not has_existing_chain:
-                                analysis["models_used"] = [active_model]
-                                analysis["model_transitions"] = [active_model]
-                            analysis["latest_max_tokens"] = get_model_context_limit(active_model)
-
-                            for s in analysis.get("steps", []):
-                                s["model_name"] = active_model
-
-                            recomputed = recompute_step_costs(
-                                analysis.get("steps", []), active_model
-                            )
-                            analysis["billed_cost"] = recomputed["billed_cost"]
-                            analysis["billed_input_tokens"] = recomputed["billed_input_tokens"]
-                            analysis["billed_output_tokens"] = recomputed["billed_output_tokens"]
-                            analysis["cache_read_tokens"] = recomputed["cache_read_tokens"]
-                            analysis["cache_savings_cost"] = recomputed["cache_savings_cost"]
-                            analysis["active_context_tokens"] = recomputed["active_context_tokens"]
-                            is_append_only = False
-
-                if parent_id is not None or subagent_role is not None or depth > 0:
-                    analysis["active_pairing_seconds"] = 0.0
-                    analysis["velocity"] = compute_active_velocity(
-                        est_tokens=analysis.get(
-                            "active_context_tokens", analysis.get("total_tokens", 0)
-                        ),
-                        billed_tokens=(
-                            analysis.get("billed_input_tokens", 0)
-                            + analysis.get("billed_output_tokens", 0)
-                        ),
-                        active_agent_seconds=analysis.get("active_agent_seconds", 0.0),
-                        active_pairing_seconds=0.0,
-                    )
-                elif "velocity" not in analysis or not analysis["velocity"]:
-                    analysis["velocity"] = compute_active_velocity(
-                        est_tokens=analysis.get(
-                            "active_context_tokens", analysis.get("total_tokens", 0)
-                        ),
-                        billed_tokens=(
-                            analysis.get("billed_input_tokens", 0)
-                            + analysis.get("billed_output_tokens", 0)
-                        ),
-                        active_agent_seconds=analysis.get("active_agent_seconds", 0.0),
-                        active_pairing_seconds=analysis.get(
-                            "active_pairing_seconds", 0.0
-                        ),
-                    )
-
-                existing_valid_project = None
-                if existing:
-                    try:
-                        if existing["project"]:
-                            existing_valid_project = resolve_project_name(
-                                existing["project"], registry=registry
-                            )
-                    except (IndexError, KeyError):
-                        pass
-
-                if not analysis.get("project") and existing_valid_project:
-                    analysis["project"] = existing_valid_project
-
-                if not analysis.get("project") and root_id:
-                    swarm_rows = cur.execute(
-                        """
-                        SELECT project FROM conversations
-                        WHERE (id = ? OR root_id = ?)
-                          AND project IS NOT NULL
-                          AND project != ''
-                          AND lower(project) NOT IN ('(unassigned)', 'unassigned')
-                        ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, depth ASC
-                        """,
-                        (root_id, root_id, root_id),
-                    ).fetchall()
-                    for swarm_row in swarm_rows:
-                        try:
-                            raw_swarm_proj = swarm_row["project"]
-                        except (IndexError, KeyError):
-                            raw_swarm_proj = swarm_row[0]
-                        resolved_swarm_proj = resolve_project_name(
-                            raw_swarm_proj, registry=registry
-                        )
-                        if resolved_swarm_proj:
-                            analysis["project"] = resolved_swarm_proj
-                            break
-
-                if analysis.get("project"):
-                    analysis["project"] = resolve_project_name(
-                        analysis["project"], registry=registry
-                    )
-
-                clear_stale_project = 1 if (existing is not None and existing_valid_project is None) else 0
-
-                models_used_list = analysis.get("models_used", [])
-                model_transitions = analysis.get("model_transitions", [])
-                if not models_used_list and active_model:
-                    models_used_list = [active_model]
-                if not model_transitions:
-                    model_transitions = models_used_list
-
-                if preserved_conv_model_name:
-                    conv_model_name = preserved_conv_model_name
-                    models_used_str = (
-                        ", ".join(models_used_list)
-                        if models_used_list
-                        else active_model
-                    )
-                elif len(model_transitions) > 1:
-                    if len(model_transitions) <= 3:
-                        conv_model_name = " → ".join(model_transitions)
-                    else:
-                        conv_model_name = (
-                            f"{model_transitions[0]} → ... → {model_transitions[-1]}"
-                        )
-                    models_used_str = ", ".join(models_used_list)
-                elif models_used_list:
-                    conv_model_name = models_used_list[0]
-                    models_used_str = models_used_list[0]
-                else:
-                    conv_model_name = active_model
-                    models_used_str = active_model
-
-                # Upsert conversation record with hierarchy and compaction columns
-                conn.execute(
-                    """
-                    INSERT INTO conversations (
-                        id, title, project, model_name, models_used, created_at, updated_at, total_steps, total_characters, total_tokens,
-                        duration_seconds, active_agent_seconds, active_pairing_seconds, thinking_tokens,
-                        user_prompts, tool_calls_count, redundant_file_reads, lines_written, lines_edited, failed_tool_calls,
-                        billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost,
-                        parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
-                        compaction_count, pruned_tokens
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        title = excluded.title,
-                        project = CASE
-                            WHEN ? THEN excluded.project
-                            ELSE COALESCE(excluded.project, conversations.project)
-                        END,
-                        model_name = excluded.model_name,
-                        models_used = excluded.models_used,
-                        updated_at = excluded.updated_at,
-                        total_steps = excluded.total_steps,
-                        total_characters = excluded.total_characters,
-                        total_tokens = excluded.total_tokens,
-                        duration_seconds = excluded.duration_seconds,
-                        active_agent_seconds = excluded.active_agent_seconds,
-                        active_pairing_seconds = excluded.active_pairing_seconds,
-                        thinking_tokens = excluded.thinking_tokens,
-                        user_prompts = excluded.user_prompts,
-                        tool_calls_count = excluded.tool_calls_count,
-                        redundant_file_reads = excluded.redundant_file_reads,
-                        lines_written = excluded.lines_written,
-                        lines_edited = excluded.lines_edited,
-                        failed_tool_calls = excluded.failed_tool_calls,
-                        billed_cost = excluded.billed_cost,
-                        billed_input_tokens = excluded.billed_input_tokens,
-                        billed_output_tokens = excluded.billed_output_tokens,
-                        cache_read_tokens = excluded.cache_read_tokens,
-                        cache_savings_cost = excluded.cache_savings_cost,
-                        parent_id = excluded.parent_id,
-                        root_id = excluded.root_id,
-                        depth = excluded.depth,
-                        subagent_role = COALESCE(excluded.subagent_role, conversations.subagent_role),
-                        subagent_type = COALESCE(excluded.subagent_type, conversations.subagent_type),
-                        invoking_step_index = COALESCE(excluded.invoking_step_index, conversations.invoking_step_index),
-                        compaction_count = excluded.compaction_count,
-                        pruned_tokens = excluded.pruned_tokens
-                """,
-                    (
-                        cid,
-                        analysis["title"],
-                        analysis.get("project"),
-                        conv_model_name,
-                        models_used_str,
-                        analysis["start_time"] or datetime.now().isoformat(),
-                        analysis["end_time"] or datetime.now().isoformat(),
-                        len(analysis["steps"]),
-                        analysis["total_chars"],
-                        analysis["total_tokens"],
-                        analysis["duration_seconds"],
-                        analysis.get("active_agent_seconds", 0.0),
-                        analysis.get("active_pairing_seconds", 0.0),
-                        analysis.get("thinking_tokens", 0),
-                        analysis.get("user_prompts", 0),
-                        analysis.get("tool_calls_count", 0),
-                        analysis.get("redundant_file_reads", 0),
-                        analysis.get("lines_written", 0),
-                        analysis.get("lines_edited", 0),
-                        analysis.get("failed_tool_calls", 0),
-                        analysis.get("billed_cost", 0.0),
-                        analysis.get("billed_input_tokens", 0),
-                        analysis.get("billed_output_tokens", 0),
-                        int(analysis.get("cache_read_tokens", 0) or 0),
-                        float(analysis.get("cache_savings_cost", 0.0) or 0.0),
-                        parent_id,
-                        root_id,
-                        depth,
-                        subagent_role,
-                        subagent_type,
-                        invoking_step,
-                        comp_count,
-                        pruned_toks,
-                        clear_stale_project,
-                    ),
-                )
-
-                # Upsert dispatched subagents so child rows have lineage right away
-                upsert_dispatched_subagent_stubs(
+            if not db_existed:
+                init_db(conn)
+            try:
+                diff_res = _sync_to_sqlite_body(
                     conn,
-                    parent_id=cid,
-                    root_id=root_id,
-                    parent_depth=depth,
-                    parent_title=analysis["title"],
-                    parent_project=analysis.get("project"),
-                    parent_model=active_model,
-                    dispatched_subagents=analysis.get("dispatched_subagents", []),
+                    cid,
+                    model_name,
+                    analysis,
+                    attach_profile=attach_profile,
                     conversations_dir=conversations_dir,
                 )
-
-                # Propagate project to unassigned swarm members
-                if analysis.get("project"):
-                    conn.execute(
-                        "UPDATE conversations SET project = ? WHERE (id = ? OR root_id = ?) AND (project IS NULL OR project = '' OR lower(project) IN ('(unassigned)', 'unassigned'))",
-                        (analysis["project"], root_id, root_id),
-                    )
-
-                if is_append_only:
-                    steps_to_insert = [
-                        s for s in curr_steps if s["step_index"] > prev_max_step
-                    ]
-                    if steps_to_insert:
-                        step_params = [
-                            (
-                                cid,
-                                s["step_index"],
-                                s["created_at"],
-                                s["source"],
-                                s["step_type"],
-                                s["category"],
-                                s["activity"],
-                                s["tool_or_source"],
-                                s["characters"],
-                                s["est_tokens"],
-                                s.get("thinking_tokens", 0),
-                                s.get("phase", "reasoning"),
-                                s.get("model_name", active_model),
-                                s["detail"],
-                                s.get("billed_cost", 0.0),
-                                s.get("billed_input_tokens", 0),
-                                s.get("billed_output_tokens", 0),
-                                int(s.get("cache_read_tokens", 0) or 0),
-                                float(s.get("cache_savings_cost", 0.0) or 0.0),
-                            )
-                            for s in steps_to_insert
-                        ]
-                        conn.executemany(
-                            """
-                            INSERT INTO steps (
-                                conversation_id, step_index, created_at, source, step_type, category, activity,
-                                tool_or_source, characters, est_tokens, thinking_tokens, phase, model_name, detail,
-                                billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                            step_params,
-                        )
-
-                    tools_to_insert = [
-                        te
-                        for te in analysis.get("tool_executions", [])
-                        if te["step_index"] > prev_max_step
-                    ]
-                    if tools_to_insert:
-                        tool_params = [
-                            (
-                                cid,
-                                te["step_index"],
-                                te["tool_name"],
-                                te.get("mcp_server"),
-                                te.get("mcp_tool"),
-                                te.get("target_path"),
-                                te.get("command_line"),
-                                te.get("exit_code"),
-                                te.get("is_error", 0),
-                            )
-                            for te in tools_to_insert
-                        ]
-                        conn.executemany(
-                            """
-                            INSERT INTO tool_executions (
-                                conversation_id, step_index, tool_name, mcp_server, mcp_tool,
-                                target_path, command_line, exit_code, is_error
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                            tool_params,
-                        )
-
-                    blocks_to_insert = [
-                        b for b in curr_blocks if b.step_index > prev_max_step
-                    ]
-                    if blocks_to_insert:
-                        block_params = []
-                        for b in blocks_to_insert:
-                            content_str = b.text
-                            if b.arguments is not None:
-                                import json
-
-                                content_str += "\n" + json.dumps(b.arguments)
-
-                            block_params.append(
-                                (
-                                    cid,
-                                    b.step_index,
-                                    b.kind.value,
-                                    content_str,
-                                    b.hash,
-                                    b.call_id,
-                                )
-                            )
-
-                        conn.executemany(
-                            """
-                            INSERT INTO transcript_blocks (
-                                conversation_id, step_index, block_type, content, block_hash, call_id
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                            block_params,
-                        )
-                else:
-                    conn.execute(
-                        "DELETE FROM steps WHERE conversation_id = ?",
-                        (cid,),
-                    )
-                    step_params = [
-                        (
-                            cid,
-                            s["step_index"],
-                            s["created_at"],
-                            s["source"],
-                            s["step_type"],
-                            s["category"],
-                            s["activity"],
-                            s["tool_or_source"],
-                            s["characters"],
-                            s["est_tokens"],
-                            s.get("thinking_tokens", 0),
-                            s.get("phase", "reasoning"),
-                            s.get("model_name", active_model),
-                            s["detail"],
-                            s.get("billed_cost", 0.0),
-                            s.get("billed_input_tokens", 0),
-                            s.get("billed_output_tokens", 0),
-                            int(s.get("cache_read_tokens", 0) or 0),
-                            float(s.get("cache_savings_cost", 0.0) or 0.0),
-                        )
-                        for s in curr_steps
-                    ]
-                    conn.executemany(
-                        """
-                        INSERT INTO steps (
-                            conversation_id, step_index, created_at, source, step_type, category, activity,
-                            tool_or_source, characters, est_tokens, thinking_tokens, phase, model_name, detail,
-                            billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(conversation_id, step_index) DO UPDATE SET
-                            characters = excluded.characters,
-                            est_tokens = excluded.est_tokens,
-                            thinking_tokens = excluded.thinking_tokens,
-                            phase = excluded.phase,
-                            model_name = excluded.model_name,
-                            detail = excluded.detail,
-                            billed_cost = excluded.billed_cost,
-                            billed_input_tokens = excluded.billed_input_tokens,
-                            billed_output_tokens = excluded.billed_output_tokens,
-                            cache_read_tokens = excluded.cache_read_tokens,
-                            cache_savings_cost = excluded.cache_savings_cost
-                    """,
-                        step_params,
-                    )
-
-                    conn.execute(
-                        "DELETE FROM tool_executions WHERE conversation_id = ?", (cid,)
-                    )
-                    if analysis.get("tool_executions"):
-                        tool_params = [
-                            (
-                                cid,
-                                te["step_index"],
-                                te["tool_name"],
-                                te.get("mcp_server"),
-                                te.get("mcp_tool"),
-                                te.get("target_path"),
-                                te.get("command_line"),
-                                te.get("exit_code"),
-                                te.get("is_error", 0),
-                            )
-                            for te in analysis["tool_executions"]
-                        ]
-                        conn.executemany(
-                            """
-                            INSERT INTO tool_executions (
-                                conversation_id, step_index, tool_name, mcp_server, mcp_tool,
-                                target_path, command_line, exit_code, is_error
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                            tool_params,
-                        )
-
-                    conn.execute(
-                        "DELETE FROM transcript_blocks WHERE conversation_id = ?",
-                        (cid,),
-                    )
-                    if curr_blocks:
-                        block_params = []
-                        for b in curr_blocks:
-                            content_str = b.text
-                            if b.arguments is not None:
-                                import json
-
-                                content_str += "\n" + json.dumps(b.arguments)
-
-                            block_params.append(
-                                (
-                                    cid,
-                                    b.step_index,
-                                    b.kind.value,
-                                    content_str,
-                                    b.hash,
-                                    b.call_id,
-                                )
-                            )
-
-                        conn.executemany(
-                            """
-                            INSERT INTO transcript_blocks (
-                                conversation_id, step_index, block_type, content, block_hash, call_id
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                            block_params,
-                        )
-
-                # Refresh rollups for this conversation
-                refresh_conversation_rollups(conn, cid)
-                conn.commit()
-
-            # Query fleet rollups across root + subagents
-            try:
-                fleet_row = conn.execute(
-                    "SELECT COUNT(*), COALESCE(SUM(billed_cost), 0.0) FROM conversations WHERE root_id = ? OR id = ? OR parent_id = ?",
-                    (root_id, root_id, root_id),
-                ).fetchone()
-                if fleet_row:
-                    analysis["fleet_agent_count"] = max(fleet_row[0] or 1, 1)
-                    analysis["fleet_cost"] = (
-                        float(fleet_row[1])
-                        if fleet_row[1] is not None
-                        else float(analysis.get("billed_cost", 0.0))
-                    )
-            except Exception:
-                pass
-
-            # Refresh and cache quota state and activity profile
-            try:
-                analysis["quota_state"] = sync_and_get_quota_state(
-                    conn, ttl_seconds=300
+            except sqlite3.OperationalError as exc:
+                if not _is_schema_mismatch_error(exc):
+                    raise
+                conn.rollback()
+                init_db(conn)
+                diff_res = _sync_to_sqlite_body(
+                    conn,
+                    cid,
+                    model_name,
+                    analysis,
+                    attach_profile=attach_profile,
+                    conversations_dir=conversations_dir,
                 )
-                if attach_profile:
-                    analysis["activity_profile"] = get_hourly_activity_profile(conn)
-            except Exception:
-                pass
-
         finally:
             conn.close()
         return diff_res

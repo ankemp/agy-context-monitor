@@ -13,6 +13,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
+import sqlite3
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -2782,6 +2783,434 @@ def test_sync_to_sqlite_two_step_stale_cache_and_model_fallback_cache_metrics(
     ]
     assert conv_row["cache_read_tokens"] == 90_000
     assert conv_row["cache_savings_cost"] == pytest.approx(0.342, rel=1e-6)
+
+
+def test_sync_to_sqlite_auto_migrates_pre_migration_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verifies sync_to_sqlite auto-migrates a pre-migration SQLite DB on OperationalError and retries once."""
+    monkeypatch.setattr(
+        "context_monitor.quota.discover_language_server_credentials",
+        lambda: (None, None),
+    )
+
+    pre_mig_db = tmp_path / "pre_mig.db"
+    raw_conn = sqlite3.connect(str(pre_mig_db))
+    try:
+        raw_conn.executescript(
+            """
+            CREATE TABLE conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                project TEXT,
+                model_name TEXT,
+                models_used TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                total_steps INTEGER DEFAULT 0,
+                total_characters INTEGER DEFAULT 0,
+                total_tokens INTEGER DEFAULT 0,
+                duration_seconds REAL DEFAULT 0.0,
+                active_agent_seconds REAL DEFAULT 0.0,
+                active_pairing_seconds REAL DEFAULT 0.0,
+                thinking_tokens INTEGER DEFAULT 0,
+                user_prompts INTEGER DEFAULT 0,
+                tool_calls_count INTEGER DEFAULT 0,
+                redundant_file_reads INTEGER DEFAULT 0,
+                lines_written INTEGER DEFAULT 0,
+                lines_edited INTEGER DEFAULT 0,
+                failed_tool_calls INTEGER DEFAULT 0,
+                billed_cost REAL DEFAULT 0.0,
+                billed_input_tokens INTEGER DEFAULT 0,
+                billed_output_tokens INTEGER DEFAULT 0,
+                parent_id TEXT,
+                root_id TEXT,
+                depth INTEGER DEFAULT 0,
+                subagent_role TEXT,
+                subagent_type TEXT,
+                invoking_step_index INTEGER,
+                compaction_count INTEGER DEFAULT 0,
+                pruned_tokens INTEGER DEFAULT 0
+            );
+            CREATE TABLE steps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                created_at TEXT,
+                source TEXT,
+                step_type TEXT,
+                category TEXT,
+                activity TEXT,
+                tool_or_source TEXT,
+                characters INTEGER DEFAULT 0,
+                est_tokens INTEGER DEFAULT 0,
+                thinking_tokens INTEGER DEFAULT 0,
+                phase TEXT,
+                model_name TEXT,
+                detail TEXT,
+                billed_cost REAL DEFAULT 0.0,
+                billed_input_tokens INTEGER DEFAULT 0,
+                billed_output_tokens INTEGER DEFAULT 0,
+                UNIQUE(conversation_id, step_index)
+            );
+            CREATE TABLE tool_executions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                tool_name TEXT NOT NULL,
+                mcp_server TEXT,
+                mcp_tool TEXT,
+                target_path TEXT,
+                command_line TEXT,
+                exit_code INTEGER,
+                is_error INTEGER DEFAULT 0
+            );
+            CREATE TABLE transcript_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                block_type TEXT NOT NULL,
+                content TEXT NOT NULL,
+                block_hash TEXT NOT NULL,
+                call_id TEXT
+            );
+            CREATE TABLE hourly_step_rollups (
+                hour_key TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                step_count INTEGER DEFAULT 0,
+                est_tokens INTEGER DEFAULT 0,
+                billed_tokens INTEGER DEFAULT 0,
+                billed_cost REAL DEFAULT 0.0,
+                PRIMARY KEY (hour_key, conversation_id)
+            );
+            CREATE TABLE quota_state (
+                bucket_id TEXT PRIMARY KEY,
+                group_name TEXT NOT NULL,
+                window TEXT NOT NULL,
+                remaining_fraction REAL NOT NULL,
+                reset_time TEXT NOT NULL,
+                calibrated_capacity REAL NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+            """
+        )
+        raw_conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, model_name, models_used, created_at, updated_at,
+                total_steps, total_characters, total_tokens, root_id, depth
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "c1",
+                "Legacy Session",
+                "Gemini 4 Carbon",
+                "Gemini 4 Carbon",
+                "2026-12-01T10:00:00Z",
+                "2026-12-01T10:00:00Z",
+                1,
+                400,
+                100,
+                "c1",
+                0,
+            ),
+        )
+        raw_conn.execute(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, created_at, source, step_type,
+                category, activity, tool_or_source, characters, est_tokens,
+                thinking_tokens, phase, model_name, detail,
+                billed_cost, billed_input_tokens, billed_output_tokens
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "c1",
+                1,
+                "2026-12-01T10:00:00Z",
+                "MODEL",
+                "PLANNER_RESPONSE",
+                "Response",
+                "PLANNER_RESPONSE",
+                "Model",
+                400,
+                100,
+                0,
+                "reasoning",
+                "Gemini 4 Carbon",
+                "Legacy step",
+                0.01,
+                1_000,
+                100,
+            ),
+        )
+        raw_conn.execute(
+            """
+            INSERT INTO hourly_step_rollups (
+                hour_key, conversation_id, step_count, est_tokens, billed_tokens, billed_cost
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            ("2026-12-01T10", "c1", 1, 100, 1_100, 0.01),
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    analysis_with_cache = {
+        "title": "Cache Session",
+        "start_time": "2026-12-02T10:00:00Z",
+        "end_time": "2026-12-02T10:00:05Z",
+        "duration_seconds": 5.0,
+        "active_agent_seconds": 5.0,
+        "active_pairing_seconds": 0.0,
+        "thinking_tokens": 0,
+        "user_prompts": 0,
+        "tool_calls_count": 0,
+        "redundant_file_reads": 0,
+        "lines_written": 0,
+        "lines_edited": 0,
+        "failed_tool_calls": 0,
+        "billed_cost": 0.12,
+        "billed_input_tokens": 50_000,
+        "billed_output_tokens": 1_000,
+        "cache_read_tokens": 40_000,
+        "cache_savings_cost": 0.152,
+        "latest_model": "Gemini 4 Carbon",
+        "models_used": ["Gemini 4 Carbon"],
+        "model_transitions": ["Gemini 4 Carbon"],
+        "has_explicit_model": True,
+        "total_chars": 4_000,
+        "total_tokens": 1_000,
+        "active_context_tokens": 1_000,
+        "steps": [
+            {
+                "step_index": 1,
+                "created_at": "2026-12-02T10:00:00Z",
+                "source": "MODEL",
+                "step_type": "PLANNER_RESPONSE",
+                "category": "Response",
+                "activity": "PLANNER_RESPONSE",
+                "tool_or_source": "Model",
+                "characters": 4_000,
+                "est_tokens": 1_000,
+                "thinking_tokens": 0,
+                "phase": "reasoning",
+                "model_name": "Gemini 4 Carbon",
+                "detail": "Cached turn",
+                "billed_cost": 0.12,
+                "billed_input_tokens": 50_000,
+                "billed_output_tokens": 1_000,
+                "cache_read_tokens": 40_000,
+                "cache_savings_cost": 0.152,
+            }
+        ],
+        "tool_executions": [],
+        "parsed_blocks": [],
+    }
+
+    sync_to_sqlite(
+        "c2",
+        "Gemini 4 Carbon",
+        analysis_with_cache,
+        attach_profile=False,
+        db_path=pre_mig_db,
+    )
+
+    with get_db_connection(pre_mig_db) as conn:
+        conv_c2 = conn.execute(
+            "SELECT cache_read_tokens, cache_savings_cost FROM conversations WHERE id = ?",
+            ("c2",),
+        ).fetchone()
+        step_c2 = conn.execute(
+            "SELECT cache_read_tokens, cache_savings_cost FROM steps WHERE conversation_id = ?",
+            ("c2",),
+        ).fetchone()
+        rollup_c2 = conn.execute(
+            "SELECT billed_input_tokens, cache_read_tokens, cache_savings_cost FROM hourly_step_rollups WHERE conversation_id = ?",
+            ("c2",),
+        ).fetchone()
+
+    assert conv_c2 is not None
+    assert conv_c2["cache_read_tokens"] == 40_000
+    assert conv_c2["cache_savings_cost"] == pytest.approx(0.152, rel=1e-6)
+    assert step_c2 is not None
+    assert step_c2["cache_read_tokens"] == 40_000
+    assert rollup_c2 is not None
+    assert rollup_c2["billed_input_tokens"] == 50_000
+    assert rollup_c2["cache_read_tokens"] == 40_000
+
+    # Syncing pre-existing conversation c1 also succeeds cleanly after auto-migration
+    c1_analysis = {
+        "title": "Legacy Session Updated",
+        "start_time": "2026-12-01T10:00:00Z",
+        "end_time": "2026-12-01T10:00:00Z",
+        "duration_seconds": 1.0,
+        "billed_cost": 0.01,
+        "billed_input_tokens": 1_000,
+        "billed_output_tokens": 100,
+        "cache_read_tokens": 0,
+        "cache_savings_cost": 0.0,
+        "latest_model": "Gemini 4 Carbon",
+        "models_used": ["Gemini 4 Carbon"],
+        "model_transitions": ["Gemini 4 Carbon"],
+        "has_explicit_model": True,
+        "total_chars": 400,
+        "total_tokens": 100,
+        "active_context_tokens": 100,
+        "steps": [
+            {
+                "step_index": 1,
+                "created_at": "2026-12-01T10:00:00Z",
+                "source": "MODEL",
+                "step_type": "PLANNER_RESPONSE",
+                "category": "Response",
+                "activity": "PLANNER_RESPONSE",
+                "tool_or_source": "Model",
+                "characters": 400,
+                "est_tokens": 100,
+                "thinking_tokens": 0,
+                "phase": "reasoning",
+                "model_name": "Gemini 4 Carbon",
+                "detail": "Legacy step",
+                "billed_cost": 0.01,
+                "billed_input_tokens": 1_000,
+                "billed_output_tokens": 100,
+                "cache_read_tokens": 0,
+                "cache_savings_cost": 0.0,
+            }
+        ],
+        "tool_executions": [],
+        "parsed_blocks": [],
+    }
+    sync_to_sqlite(
+        "c1",
+        "Gemini 4 Carbon",
+        c1_analysis,
+        attach_profile=False,
+        db_path=pre_mig_db,
+    )
+    with get_db_connection(pre_mig_db) as conn:
+        conv_c1 = conn.execute(
+            "SELECT title, total_steps FROM conversations WHERE id = ?",
+            ("c1",),
+        ).fetchone()
+    assert conv_c1 is not None
+    assert conv_c1["title"] == "Legacy Session Updated"
+    assert conv_c1["total_steps"] == 1
+
+
+def test_sync_to_sqlite_initializes_new_db_and_skips_init_on_migrated_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verifies brand-new DBs auto-init, already-migrated DBs skip init_db, and helpers preserve fields."""
+    from scripts import ingest as ingest_mod
+
+    monkeypatch.setattr(
+        "context_monitor.quota.discover_language_server_credentials",
+        lambda: (None, None),
+    )
+
+    brand_new_db = tmp_path / "brand_new.db"
+    assert not brand_new_db.exists()
+
+    init_calls = 0
+    orig_init_db = ingest_mod.init_db
+
+    def counting_init_db(conn):
+        nonlocal init_calls
+        init_calls += 1
+        return orig_init_db(conn)
+
+    monkeypatch.setattr(ingest_mod, "init_db", counting_init_db)
+
+    base_analysis = {
+        "title": "New DB Session",
+        "start_time": "2026-12-02T11:00:00Z",
+        "end_time": "2026-12-02T11:00:05Z",
+        "duration_seconds": 5.0,
+        "billed_cost": 0.05,
+        "billed_input_tokens": 10_000,
+        "billed_output_tokens": 500,
+        "cache_read_tokens": 2_000,
+        "cache_savings_cost": 0.01,
+        "latest_model": "Gemini 4 Carbon",
+        "models_used": ["Gemini 4 Carbon"],
+        "model_transitions": ["Gemini 4 Carbon"],
+        "has_explicit_model": True,
+        "total_chars": 1_000,
+        "total_tokens": 250,
+        "active_context_tokens": 250,
+        "steps": [
+            {
+                "step_index": 1,
+                "created_at": "2026-12-02T11:00:00Z",
+                "source": "MODEL",
+                "step_type": "PLANNER_RESPONSE",
+                "category": "Response",
+                "activity": "PLANNER_RESPONSE",
+                "tool_or_source": "Model",
+                "characters": 1_000,
+                "est_tokens": 250,
+                "detail": "Turn 1",
+                "model_name": "Claude Opus 4.6",
+                "billed_cost": 0.05,
+                "billed_input_tokens": 10_000,
+                "billed_output_tokens": 500,
+                "cache_read_tokens": 2_000,
+                "cache_savings_cost": 0.01,
+            }
+        ],
+        "tool_executions": [],
+        "parsed_blocks": [],
+    }
+
+    # 1. Brand-new DB triggers init_db once
+    sync_to_sqlite("c-new", "Gemini 4 Carbon", base_analysis, attach_profile=False, db_path=brand_new_db)
+    assert init_calls == 1
+
+    # 2. Subsequent sync on already-migrated DB adds zero init_db overhead
+    sync_to_sqlite("c-new-2", "Gemini 4 Carbon", base_analysis, attach_profile=False, db_path=brand_new_db)
+    assert init_calls == 1
+
+    # 3. Helper contracts
+    row_with_step_model = ingest_mod._build_step_row_tuple(
+        "c-new", base_analysis["steps"][0], "Gemini 4 Carbon"
+    )
+    assert len(row_with_step_model) == 19
+    assert row_with_step_model[12] == "Claude Opus 4.6"
+
+    step_no_model = dict(base_analysis["steps"][0])
+    step_no_model.pop("model_name")
+    row_with_fallback = ingest_mod._build_step_row_tuple(
+        "c-new", step_no_model, "Gemini 4 Carbon"
+    )
+    assert row_with_fallback[12] == "Gemini 4 Carbon"
+
+    target = {}
+    ingest_mod._apply_recomputed_costs(
+        target,
+        {
+            "billed_cost": 1.25,
+            "billed_input_tokens": 20_000,
+            "billed_output_tokens": 1_000,
+            "cache_read_tokens": 8_000,
+            "cache_savings_cost": 0.03,
+            "active_context_tokens": 5_000,
+        },
+    )
+    assert target == {
+        "billed_cost": 1.25,
+        "billed_input_tokens": 20_000,
+        "billed_output_tokens": 1_000,
+        "cache_read_tokens": 8_000,
+        "cache_savings_cost": 0.03,
+        "active_context_tokens": 5_000,
+    }
+
+
 
 
 
