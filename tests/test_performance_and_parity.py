@@ -1939,6 +1939,36 @@ def test_timeline_cache_metrics_cycle_subhour_boundary_and_rollup_fallback_parit
         conn.close()
 
 
+def test_rollup_stats_named_tuple_and_differ():
+    from context_monitor.db import RollupStats, _rollup_stats_differ, _stats_differ
+
+    s_default = RollupStats(1, 500, 0.10)
+    assert s_default.step_count == 1
+    assert s_default.est_tokens == 500
+    assert s_default.billed_cost == 0.10
+    assert s_default.billed_input_tokens == 0
+    assert s_default.cache_read_tokens == 0
+    assert s_default.cache_savings_cost == 0.0
+
+    s1 = RollupStats(2, 1000, 0.25, 800, 400, 0.05)
+    s2 = RollupStats(2, 1000, 0.25005, 800, 400, 0.05005)
+    assert not _rollup_stats_differ(s1, s2)
+
+    assert _rollup_stats_differ(s1, RollupStats(3, 1000, 0.25, 800, 400, 0.05))
+    assert _rollup_stats_differ(s1, RollupStats(2, 1001, 0.25, 800, 400, 0.05))
+    assert _rollup_stats_differ(s1, RollupStats(2, 1000, 0.251, 800, 400, 0.05))
+    assert _rollup_stats_differ(s1, RollupStats(2, 1000, 0.25, 801, 400, 0.05))
+    assert _rollup_stats_differ(s1, RollupStats(2, 1000, 0.25, 800, 401, 0.05))
+    assert _rollup_stats_differ(s1, RollupStats(2, 1000, 0.25, 800, 400, 0.051))
+
+    # Backwards-compatible 6-arg and 12-arg _stats_differ callers
+    assert not _stats_differ(1, 500, 0.10, 1, 500, 0.10)
+    assert _stats_differ(1, 500, 0.10, 2, 500, 0.10)
+    assert _stats_differ(1, 500, 0.10, 1, 500, 0.10, 100, 50, 0.01, 100, 60, 0.01)
+    assert _stats_differ(1, 500, 0.10, 1, 500, 0.10, 100, 50, 0.01, 100, 50, 0.02)
+
+
+
 
 
 

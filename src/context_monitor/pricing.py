@@ -6,6 +6,7 @@ Single source of truth for LLM pricing and context window capacities.
 
 from datetime import datetime
 import re
+from typing import NamedTuple
 
 __all__ = [
     "CACHED_INPUT_PRICING",
@@ -19,6 +20,7 @@ __all__ = [
     "PRICING",
     "RAW_MODEL_DISPLAY_MAP",
     "SUBAGENT_MODEL_TIER_MAP",
+    "StepCostBreakdown",
     "calculate_step_cost",
     "calculate_step_cost_breakdown",
     "extract_model_switch",
@@ -238,6 +240,16 @@ def is_legacy_model(model_name: str) -> bool:
     return False
 
 
+class StepCostBreakdown(NamedTuple):
+    """Token and cost breakdown for a single turn."""
+
+    billed_cost: float
+    billed_input_tokens: int
+    billed_output_tokens: int
+    cache_read_tokens: int
+    cache_savings_cost: float
+
+
 def calculate_step_cost_breakdown(
     running_ctx: int,
     ephemeral_tokens: int,
@@ -246,9 +258,9 @@ def calculate_step_cost_breakdown(
     *,
     cached_tokens: int = 0,
     created_at: str | None = None,
-) -> tuple[float, int, int, int, float]:
+) -> StepCostBreakdown:
     """
-    Computes (step_cost, billed_input_tokens, billed_output_tokens, safe_cached_tokens, cache_savings_cost)
+    Computes (billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost)
     for a single turn. The total input prompt size is running_ctx + ephemeral_tokens; any cached prefix
     tokens (up to running_ctx) are billed at the model's cached-input rate when available.
     """
@@ -272,7 +284,7 @@ def calculate_step_cost_breakdown(
         + (safe_out / 1_000_000 * out_rate)
     )
     cache_savings_cost = (safe_cached / 1_000_000) * max(0.0, in_rate - eff_cache_rate)
-    return step_cost, actual_in, safe_out, safe_cached, cache_savings_cost
+    return StepCostBreakdown(step_cost, actual_in, safe_out, safe_cached, cache_savings_cost)
 
 
 def calculate_step_cost(

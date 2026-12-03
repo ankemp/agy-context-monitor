@@ -544,6 +544,82 @@ def test_cache_columns_created_and_migrated_on_legacy_db(tmp_path):
         conn.close()
 
 
+def test_large_db_rollup_self_heals_after_transient_forced_rebuild_failure(tmp_path, monkeypatch):
+    import context_monitor.db as db
+    from context_monitor.db import invalidate_rollups_sync_cache
+
+    db_file = tmp_path / "large_transient.db"
+    conn = sqlite3.connect(db_file)
+    conn.executescript("""
+        CREATE TABLE conversations (
+            id TEXT PRIMARY KEY,
+            model_name TEXT,
+            billed_cost REAL DEFAULT 0.0,
+            billed_input_tokens INTEGER DEFAULT 0,
+            billed_output_tokens INTEGER DEFAULT 0
+        );
+        CREATE TABLE steps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT,
+            step_index INTEGER,
+            created_at TEXT,
+            est_tokens INTEGER DEFAULT 0,
+            billed_cost REAL DEFAULT 0.0,
+            billed_input_tokens INTEGER DEFAULT 0,
+            billed_output_tokens INTEGER DEFAULT 0
+        );
+        CREATE TABLE hourly_step_rollups (
+            hour_key TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            step_count INTEGER DEFAULT 0,
+            est_tokens INTEGER DEFAULT 0,
+            billed_tokens INTEGER DEFAULT 0,
+            billed_cost REAL DEFAULT 0.0,
+            PRIMARY KEY (hour_key, conversation_id)
+        );
+        INSERT INTO conversations (id, model_name, billed_cost, billed_input_tokens, billed_output_tokens)
+        VALUES
+            ('old_c', 'Gemini 4 Carbon', 0.20, 100000, 1000),
+            ('new_c', 'Gemini 4 Carbon', 0.10, 50000, 500);
+        INSERT INTO steps (id, conversation_id, step_index, created_at, est_tokens, billed_cost, billed_input_tokens, billed_output_tokens)
+        VALUES
+            (1, 'old_c', 1, '2026-12-02T10:15:00Z', 1000, 0.20, 100000, 1000),
+            (6000, 'new_c', 1, '2026-12-02T11:15:00Z', 500, 0.10, 50000, 500);
+        INSERT INTO hourly_step_rollups (hour_key, conversation_id, step_count, est_tokens, billed_tokens, billed_cost)
+        VALUES
+            ('2026-12-02T10', 'old_c', 1, 1000, 101000, 0.20),
+            ('2026-12-02T11', 'new_c', 1, 500, 50500, 0.10);
+    """)
+    conn.commit()
+    conn.close()
+
+    orig_ensure = db.ensure_rollups_synced
+
+    def fail_locked(c, force=False):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "ensure_rollups_synced", fail_locked)
+    init_db(db_file)
+
+    monkeypatch.setattr(db, "ensure_rollups_synced", orig_ensure)
+    invalidate_rollups_sync_cache()
+    init_db(db_file)
+
+    conn = get_db_connection(db_file)
+    try:
+        old_row = conn.execute(
+            "SELECT billed_input_tokens FROM hourly_step_rollups WHERE conversation_id = 'old_c'"
+        ).fetchone()
+        new_row = conn.execute(
+            "SELECT billed_input_tokens FROM hourly_step_rollups WHERE conversation_id = 'new_c'"
+        ).fetchone()
+        assert old_row["billed_input_tokens"] == 100_000
+        assert new_row["billed_input_tokens"] == 50_000
+    finally:
+        conn.close()
+
+
+
 
 
 

@@ -1305,3 +1305,23 @@ def test_recompute_step_costs_emits_cache_fields_and_is_idempotent():
     assert native_claude[0]["cache_read_tokens"] == 40_000
     assert native_claude[0]["cache_savings_cost"] == 0.0
 
+
+def test_calculate_step_cost_breakdown_returns_named_tuple():
+    from context_monitor import StepCostBreakdown, calculate_step_cost_breakdown
+
+    res = calculate_step_cost_breakdown(
+        150_000, 0, 1_000, "Gemini 4 Carbon", cached_tokens=100_000, created_at="2026-12-02T10:00:00Z"
+    )
+    assert isinstance(res, StepCostBreakdown)
+    assert res.billed_input_tokens == 150_000
+    assert res.billed_output_tokens == 1_000
+    assert res.cache_read_tokens == 100_000
+    assert res.cache_savings_cost == pytest.approx(0.38, rel=1e-6)
+    # Tuple unpacking compatibility
+    cost, in_tok, out_tok, cached_tok, savings = res
+    assert (cost, in_tok, out_tok, cached_tok, savings) == (
+        res.billed_cost, res.billed_input_tokens, res.billed_output_tokens,
+        res.cache_read_tokens, res.cache_savings_cost,
+    )
+
+

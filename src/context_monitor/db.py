@@ -16,13 +16,14 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 __all__ = [
     "DEFAULT_DB_PATH",
     "TABLES_SQL",
     "INDEXES_SQL",
     "VALID_QUOTA_RESET_EVENT_TYPES",
+    "RollupStats",
     "get_db_connection",
     "checkpoint_wal_if_needed",
     "init_db",
@@ -1125,6 +1126,29 @@ def _record_rollup_synced(conn: sqlite3.Connection) -> None:
         _LAST_SYNCED_STATE[cache_key] = state
 
 
+class RollupStats(NamedTuple):
+    """Aggregate step or hourly rollup metrics used for sync verification."""
+
+    step_count: int
+    est_tokens: int
+    billed_cost: float
+    billed_input_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_savings_cost: float = 0.0
+
+
+def _rollup_stats_differ(step_stats: RollupStats, rollup_stats: RollupStats) -> bool:
+    """Returns True if aggregate step stats differ from hourly rollup stats."""
+    return (
+        step_stats.step_count != rollup_stats.step_count
+        or step_stats.est_tokens != rollup_stats.est_tokens
+        or abs(step_stats.billed_cost - rollup_stats.billed_cost) > 1e-4
+        or step_stats.billed_input_tokens != rollup_stats.billed_input_tokens
+        or step_stats.cache_read_tokens != rollup_stats.cache_read_tokens
+        or abs(step_stats.cache_savings_cost - rollup_stats.cache_savings_cost) > 1e-4
+    )
+
+
 def _stats_differ(
     step_cnt: int,
     step_tokens: int,
@@ -1139,20 +1163,30 @@ def _stats_differ(
     rollup_cache_read: int = 0,
     rollup_cache_savings: float = 0.0,
 ) -> bool:
-    """Returns True if aggregate step stats differ from hourly rollup stats."""
-    return (
-        step_cnt != rollup_cnt
-        or step_tokens != rollup_tokens
-        or abs(step_cost - rollup_cost) > 1e-4
-        or step_billed_in != rollup_billed_in
-        or step_cache_read != rollup_cache_read
-        or abs(step_cache_savings - rollup_cache_savings) > 1e-4
+    """Backwards-compatible wrapper around _rollup_stats_differ."""
+    return _rollup_stats_differ(
+        RollupStats(
+            step_cnt,
+            step_tokens,
+            step_cost,
+            step_billed_in,
+            step_cache_read,
+            step_cache_savings,
+        ),
+        RollupStats(
+            rollup_cnt,
+            rollup_tokens,
+            rollup_cost,
+            rollup_billed_in,
+            rollup_cache_read,
+            rollup_cache_savings,
+        ),
     )
 
 
 def _query_rollup_sync_stats(
     cur: sqlite3.Cursor, conversation_id: str | None = None
-) -> tuple[tuple[int, int, float, int, int, float], tuple[int, int, float, int, int, float]]:
+) -> tuple[RollupStats, RollupStats]:
     """Queries aggregate step and rollup stats globally or for one conversation."""
     step_where = "created_at IS NOT NULL AND created_at != ''"
     rollup_where = ""
@@ -1193,7 +1227,27 @@ def _query_rollup_sync_stats(
 
     s_vals = tuple(step_stats) if step_stats else (0, 0, 0.0, 0, 0, 0.0)
     r_vals = tuple(rollup_stats) if rollup_stats else (0, 0, 0.0, 0, 0, 0.0)
-    return s_vals, r_vals  # type: ignore[return-value]
+    return RollupStats(*s_vals), RollupStats(*r_vals)
+
+
+def _needs_step_rollup_backfill(cur: sqlite3.Cursor) -> bool:
+    """Returns True if any historical rollup row lacks backfilled billed_input_tokens."""
+    return (
+        cur.execute(
+            """
+            SELECT 1 FROM hourly_step_rollups r
+            WHERE r.billed_tokens > 0
+              AND COALESCE(r.billed_input_tokens, 0) = 0
+              AND EXISTS (
+                  SELECT 1 FROM steps s
+                  WHERE s.conversation_id = r.conversation_id
+                    AND COALESCE(s.billed_input_tokens, 0) > 0
+              )
+            LIMIT 1
+            """
+        ).fetchone()
+        is not None
+    )
 
 
 def _ensure_model_rollups_populated(
@@ -1261,30 +1315,21 @@ def ensure_rollups_synced(conn: sqlite3.Connection, force: bool = False) -> None
         # Backfill hourly_model_rollups before any single-conversation refresh can seed a partial table.
         _ensure_model_rollups_populated(conn, cur, in_tx)
 
+        # Self-heal legacy hourly_step_rollups rows if an earlier forced rebuild failed transiently.
+        if _needs_step_rollup_backfill(cur):
+            _rebuild_hourly_rollups(conn)
+            if not in_tx:
+                _record_rollup_synced(conn)
+            return
+
         max_id_row = cur.execute("SELECT MAX(id) FROM steps").fetchone()
         max_id = (max_id_row[0] or 0) if max_id_row else 0
 
         if max_id <= MAX_ID_FULL_SYNC_THRESHOLD:
             # Small databases / unit tests: run full steps vs hourly_step_rollups comparison
-            (
-                (step_cnt, step_tokens, step_cost, step_billed_in, step_cache_read, step_cache_savings),
-                (rollup_cnt, rollup_tokens, rollup_cost, rollup_billed_in, rollup_cache_read, rollup_cache_savings),
-            ) = _query_rollup_sync_stats(cur)
+            step_stats, rollup_stats = _query_rollup_sync_stats(cur)
 
-            if _stats_differ(
-                step_cnt,
-                step_tokens,
-                step_cost,
-                rollup_cnt,
-                rollup_tokens,
-                rollup_cost,
-                step_billed_in,
-                step_cache_read,
-                step_cache_savings,
-                rollup_billed_in,
-                rollup_cache_read,
-                rollup_cache_savings,
-            ):
+            if _rollup_stats_differ(step_stats, rollup_stats):
                 _rebuild_hourly_rollups(conn)
 
             if not in_tx:
@@ -1296,25 +1341,9 @@ def ensure_rollups_synced(conn: sqlite3.Connection, force: bool = False) -> None
             ).fetchone()
             if row:
                 latest_cid = row[0]
-                (
-                    (c_step_cnt, c_step_tokens, c_step_cost, c_step_billed_in, c_step_cache_read, c_step_cache_savings),
-                    (c_rollup_cnt, c_rollup_tokens, c_rollup_cost, c_rollup_billed_in, c_rollup_cache_read, c_rollup_cache_savings),
-                ) = _query_rollup_sync_stats(cur, latest_cid)
+                step_stats, rollup_stats = _query_rollup_sync_stats(cur, latest_cid)
 
-                if _stats_differ(
-                    c_step_cnt,
-                    c_step_tokens,
-                    c_step_cost,
-                    c_rollup_cnt,
-                    c_rollup_tokens,
-                    c_rollup_cost,
-                    c_step_billed_in,
-                    c_step_cache_read,
-                    c_step_cache_savings,
-                    c_rollup_billed_in,
-                    c_rollup_cache_read,
-                    c_rollup_cache_savings,
-                ):
+                if _rollup_stats_differ(step_stats, rollup_stats):
                     refresh_conversation_rollups(conn, latest_cid)
 
             if not in_tx:
