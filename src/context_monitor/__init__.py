@@ -54,7 +54,7 @@ from context_monitor.timings import (
     compute_session_timings,
     estimate_prompt_pairing_seconds,
 )
-from context_monitor.pricing import recompute_step_costs
+from context_monitor.pricing import calculate_step_cost_breakdown, recompute_step_costs
 from context_monitor.subagent import (
     DEFAULT_CONVERSATIONS_DIR,
     apply_native_step_models_fallback,
@@ -117,6 +117,7 @@ __all__ = [
     "compute_session_timings",
     "calculate_force_multiplier",
     "DEFAULT_CONVERSATIONS_DIR",
+    "calculate_step_cost_breakdown",
     "recompute_step_costs",
     "apply_native_step_models_fallback",
     "apply_step_model_switch",

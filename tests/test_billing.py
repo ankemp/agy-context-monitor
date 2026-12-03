@@ -1186,3 +1186,111 @@ def test_ingest_and_backfill_parity_with_native_gemini4_tokens(tmp_path):
     assert bf["conversation"]["billed_input_tokens"] == ing["billed_input_tokens"]
     assert bf["conversation"]["billed_output_tokens"] == ing["billed_output_tokens"]
     assert bf["conversation"]["active_context_tokens"] == ing["active_context_tokens"]
+
+
+def test_calculate_step_cost_breakdown_intro_post_intro_and_uncached_models():
+    from context_monitor import calculate_step_cost_breakdown as top_level_breakdown
+    from context_monitor.pricing import calculate_step_cost, calculate_step_cost_breakdown
+
+    assert top_level_breakdown is calculate_step_cost_breakdown
+
+    # Intro Gemini 4 Carbon: $2.00/M in, $0.10/M cached -> $1.90/M savings on 100k cached
+    cost, in_tok, out_tok, cached_tok, savings = calculate_step_cost_breakdown(
+        150_000, 0, 1_000, "Gemini 4 Carbon", cached_tokens=100_000, created_at="2026-11-15T10:00:00Z"
+    )
+    assert (cost, in_tok, out_tok) == calculate_step_cost(
+        150_000, 0, 1_000, "Gemini 4 Carbon", cached_tokens=100_000, created_at="2026-11-15T10:00:00Z"
+    )
+    assert cached_tok == 100_000
+    assert savings == pytest.approx(0.19, rel=1e-6)
+
+    # Post-intro Gemini 4 Carbon (>= 2026-12-01): $4.00/M in, $0.20/M cached -> $3.80/M savings
+    _, _, _, cached_post, savings_post = calculate_step_cost_breakdown(
+        150_000, 0, 1_000, "Gemini 4 Carbon", cached_tokens=100_000, created_at="2026-12-02T10:00:00Z"
+    )
+    assert cached_post == 100_000
+    assert savings_post == pytest.approx(0.38, rel=1e-6)
+
+    # Non-cached pricing model (Claude): clamps cached_tok to running_ctx, savings is 0.0
+    _, _, _, cached_claude, savings_claude = calculate_step_cost_breakdown(
+        50_000, 0, 1_000, "Claude Sonnet 4.6", cached_tokens=80_000, created_at="2026-12-02T10:00:00Z"
+    )
+    assert cached_claude == 50_000
+    assert savings_claude == 0.0
+
+
+def test_recompute_step_costs_emits_cache_fields_and_is_idempotent():
+    from context_monitor.pricing import recompute_step_costs
+
+    steps = [
+        {"step_type": "USER_INPUT", "est_tokens": 500, "created_at": "2026-12-02T10:00:00Z"},
+        {
+            "step_type": "PLANNER_RESPONSE",
+            "est_tokens": 200,
+            "input_tokens": 20_000,
+            "cache_read_tokens": 80_000,
+            "output_tokens": 1_000,
+            "created_at": "2026-12-02T10:00:05Z",
+        },
+        # Fallback implicit KV cache step (no native input_tokens/output_tokens) within 300s TTL
+        {
+            "step_type": "PLANNER_RESPONSE",
+            "est_tokens": 500,
+            "created_at": "2026-12-02T10:01:00Z",
+        },
+        # Checkpoint resets fallback cache
+        {"step_type": "CHECKPOINT", "est_tokens": 10_000, "created_at": "2026-12-02T10:01:30Z"},
+        {
+            "step_type": "PLANNER_RESPONSE",
+            "est_tokens": 500,
+            "created_at": "2026-12-02T10:02:00Z",
+        },
+    ]
+
+    first = recompute_step_costs(steps, "Gemini 4 Carbon")
+    second = recompute_step_costs(steps, "Gemini 4 Carbon")
+
+    assert first == second
+    # Step 0 (USER_INPUT): 0 / 0.0
+    assert steps[0]["cache_read_tokens"] == 0
+    assert steps[0]["cache_savings_cost"] == 0.0
+    # Step 1 (native): 80k cached, $3.80/M post-intro savings -> $0.304
+    assert steps[1]["cache_read_tokens"] == 80_000
+    assert steps[1]["cache_savings_cost"] == pytest.approx(0.304, rel=1e-6)
+    # Step 2 (fallback warm): prev_cached_ctx = 101_000, savings = 101_000 * 3.80 / 1e6 = 0.3838
+    assert steps[2]["cache_read_tokens"] == 101_000
+    assert steps[2]["cache_savings_cost"] == pytest.approx(0.3838, rel=1e-6)
+    # Step 4 (post-checkpoint fallback): cold -> 0
+    assert steps[4]["cache_read_tokens"] == 0
+    assert steps[4]["cache_savings_cost"] == 0.0
+    assert first["cache_read_tokens"] == 181_000
+    assert first["cache_savings_cost"] == pytest.approx(0.6878, rel=1e-6)
+
+    # Non-cached pricing model (Claude) fallback steps emit 0 cached tokens & $0 savings
+    fallback_claude = [
+        {"step_type": "USER_INPUT", "est_tokens": 5_000, "created_at": "2026-12-02T10:00:00Z"},
+        {"step_type": "PLANNER_RESPONSE", "est_tokens": 500, "created_at": "2026-12-02T10:00:10Z"},
+        {"step_type": "PLANNER_RESPONSE", "est_tokens": 500, "created_at": "2026-12-02T10:00:20Z"},
+    ]
+    res_claude = recompute_step_costs(fallback_claude, "Claude Sonnet 4.6")
+    assert res_claude["cache_read_tokens"] == 0
+    assert res_claude["cache_savings_cost"] == 0.0
+    assert all(s["cache_read_tokens"] == 0 and s["cache_savings_cost"] == 0.0 for s in fallback_claude)
+
+    # Non-cached pricing model (Claude) with native telemetry still preserves clamped cache_read_tokens and $0 savings
+    native_claude = [
+        {
+            "step_type": "PLANNER_RESPONSE",
+            "est_tokens": 500,
+            "input_tokens": 10_000,
+            "cache_read_tokens": 40_000,
+            "output_tokens": 500,
+            "created_at": "2026-12-02T10:00:10Z",
+        },
+    ]
+    res_native_claude = recompute_step_costs(native_claude, "Claude Sonnet 4.6")
+    assert res_native_claude["cache_read_tokens"] == 40_000
+    assert res_native_claude["cache_savings_cost"] == 0.0
+    assert native_claude[0]["cache_read_tokens"] == 40_000
+    assert native_claude[0]["cache_savings_cost"] == 0.0
+

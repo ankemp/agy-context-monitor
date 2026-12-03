@@ -2038,12 +2038,18 @@ class TestSubagentHierarchy(unittest.TestCase):
         self.assertGreater(res["billed_cost"], 0.0)
         self.assertGreater(res["billed_input_tokens"], 0)
         self.assertGreater(res["billed_output_tokens"], 0)
+        self.assertIn("cache_read_tokens", res)
+        self.assertIn("cache_savings_cost", res)
+        self.assertEqual(res["cache_read_tokens"], 0)
+        self.assertEqual(res["cache_savings_cost"], 0.0)
 
-        # Ensure each step has billed fields populated
+        # Ensure each step has billed and cache fields populated
         for s in steps:
             self.assertIn("billed_cost", s)
             self.assertIn("billed_input_tokens", s)
             self.assertIn("billed_output_tokens", s)
+            self.assertIn("cache_read_tokens", s)
+            self.assertIn("cache_savings_cost", s)
 
     def test_subagent_helpers_model_application_and_stubs(self):
         """Test apply_step_model_switch, apply_native_step_models_fallback, and upsert_dispatched_subagent_stubs."""

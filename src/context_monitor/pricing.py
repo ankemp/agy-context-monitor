@@ -20,6 +20,7 @@ __all__ = [
     "RAW_MODEL_DISPLAY_MAP",
     "SUBAGENT_MODEL_TIER_MAP",
     "calculate_step_cost",
+    "calculate_step_cost_breakdown",
     "extract_model_switch",
     "extract_native_step_models",
     "extract_native_step_tokens",
@@ -237,7 +238,7 @@ def is_legacy_model(model_name: str) -> bool:
     return False
 
 
-def calculate_step_cost(
+def calculate_step_cost_breakdown(
     running_ctx: int,
     ephemeral_tokens: int,
     output_tokens: int,
@@ -245,10 +246,10 @@ def calculate_step_cost(
     *,
     cached_tokens: int = 0,
     created_at: str | None = None,
-) -> tuple[float, int, int]:
+) -> tuple[float, int, int, int, float]:
     """
-    Computes (step_cost, billed_input_tokens, billed_output_tokens) for a single turn.
-    The total input prompt size is running_ctx + ephemeral_tokens; any cached prefix
+    Computes (step_cost, billed_input_tokens, billed_output_tokens, safe_cached_tokens, cache_savings_cost)
+    for a single turn. The total input prompt size is running_ctx + ephemeral_tokens; any cached prefix
     tokens (up to running_ctx) are billed at the model's cached-input rate when available.
     """
     pkey = get_pricing_key(model_name)
@@ -269,6 +270,32 @@ def calculate_step_cost(
         (uncached_in / 1_000_000 * in_rate)
         + (safe_cached / 1_000_000 * eff_cache_rate)
         + (safe_out / 1_000_000 * out_rate)
+    )
+    cache_savings_cost = (safe_cached / 1_000_000) * max(0.0, in_rate - eff_cache_rate)
+    return step_cost, actual_in, safe_out, safe_cached, cache_savings_cost
+
+
+def calculate_step_cost(
+    running_ctx: int,
+    ephemeral_tokens: int,
+    output_tokens: int,
+    model_name: str,
+    *,
+    cached_tokens: int = 0,
+    created_at: str | None = None,
+) -> tuple[float, int, int]:
+    """
+    Computes (step_cost, billed_input_tokens, billed_output_tokens) for a single turn.
+    The total input prompt size is running_ctx + ephemeral_tokens; any cached prefix
+    tokens (up to running_ctx) are billed at the model's cached-input rate when available.
+    """
+    step_cost, actual_in, safe_out, _, _ = calculate_step_cost_breakdown(
+        running_ctx,
+        ephemeral_tokens,
+        output_tokens,
+        model_name,
+        cached_tokens=cached_tokens,
+        created_at=created_at,
     )
     return step_cost, actual_in, safe_out
 
@@ -412,15 +439,19 @@ def recompute_step_costs(
     steps: list[dict], active_model: str
 ) -> dict[str, float | int]:
     """
-    Recalculates billed cost, input/output tokens, active context tokens, and compaction counts
-    across steps for a given model. Uses native transcript token counts (input_tokens,
-    cache_read_tokens, output_tokens) when present, falling back to cumulative context
-    estimation with implicit KV prefix caching for models with cached-input pricing.
-    Mutates each step dict with billed_cost, billed_input_tokens, and billed_output_tokens.
+    Recalculates billed cost, input/output tokens, cache read tokens, cache savings,
+    active context tokens, and compaction counts across steps for a given model.
+    Uses native transcript token counts (input_tokens, cache_read_tokens, output_tokens)
+    when present, falling back to cumulative context estimation with implicit KV prefix
+    caching for models with cached-input pricing.
+    Mutates each step dict with billed_cost, billed_input_tokens, billed_output_tokens,
+    cache_read_tokens, and cache_savings_cost.
     """
     total_billed_cost = 0.0
     total_billed_input_tokens = 0
     total_billed_output_tokens = 0
+    total_cache_read_tokens = 0
+    total_cache_savings_cost = 0.0
     running_ctx = 0
     current_ephemeral = 0
     compaction_count = 0
@@ -438,6 +469,8 @@ def recompute_step_costs(
         step_cost = 0.0
         step_in_tokens = 0
         step_out_tokens = 0
+        step_cached_tokens = 0
+        step_cache_savings = 0.0
 
         if s_type == "CHECKPOINT":
             compaction_count += 1
@@ -459,7 +492,13 @@ def recompute_step_costs(
                 cached_in = max(0, int(s.get("cache_read_tokens") or 0))
                 out_tok = max(0, int(raw_out))
                 total_in = uncached_in + cached_in
-                step_cost, step_in_tokens, step_out_tokens = calculate_step_cost(
+                (
+                    step_cost,
+                    step_in_tokens,
+                    step_out_tokens,
+                    step_cached_tokens,
+                    step_cache_savings,
+                ) = calculate_step_cost_breakdown(
                     total_in,
                     0,
                     out_tok,
@@ -480,7 +519,13 @@ def recompute_step_costs(
                     if (cur_dt - prev_planner_dt).total_seconds() > CACHE_TTL_SECONDS:
                         cache_warm = False
                 cached_tok = prev_cached_ctx if cache_warm else 0
-                step_cost, step_in_tokens, step_out_tokens = calculate_step_cost(
+                (
+                    step_cost,
+                    step_in_tokens,
+                    step_out_tokens,
+                    step_cached_tokens,
+                    step_cache_savings,
+                ) = calculate_step_cost_breakdown(
                     running_ctx,
                     current_ephemeral,
                     tokens,
@@ -493,6 +538,8 @@ def recompute_step_costs(
             total_billed_cost += step_cost
             total_billed_input_tokens += step_in_tokens
             total_billed_output_tokens += step_out_tokens
+            total_cache_read_tokens += step_cached_tokens
+            total_cache_savings_cost += step_cache_savings
             prev_cached_ctx = running_ctx
             prev_pkey = cur_pkey
             prev_planner_dt = cur_dt
@@ -503,11 +550,15 @@ def recompute_step_costs(
         s["billed_cost"] = step_cost
         s["billed_input_tokens"] = step_in_tokens
         s["billed_output_tokens"] = step_out_tokens
+        s["cache_read_tokens"] = step_cached_tokens
+        s["cache_savings_cost"] = step_cache_savings
 
     return {
         "billed_cost": total_billed_cost,
         "billed_input_tokens": total_billed_input_tokens,
         "billed_output_tokens": total_billed_output_tokens,
+        "cache_read_tokens": total_cache_read_tokens,
+        "cache_savings_cost": total_cache_savings_cost,
         "active_context_tokens": running_ctx,
         "compaction_count": compaction_count,
         "pruned_tokens": pruned_tokens,
