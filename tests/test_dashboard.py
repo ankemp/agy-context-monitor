@@ -539,6 +539,30 @@ def test_dashboard_frontend_invariants():
     assert "Agent Execution Time:" in js_content
     assert "Inter-Turn Human Pairing Time:" in js_content
 
+    # Prompt cache rate & savings UI invariants (Task 5)
+    for dom_id in (
+        "cardApiValue",
+        "kpiCacheSavings",
+        "cardDiagCacheRate",
+        "diagCacheRate",
+        "diagCacheBar",
+        "diagCacheTokens",
+        "diagCacheSavings",
+        "btnTmCache",
+        "modalCacheRateCard",
+        "modalCacheRate",
+    ):
+        assert dom_id in html_content, f"Missing {dom_id} in index.html"
+        assert dom_id in js_content, f"Missing {dom_id} in script.js"
+
+    # Accurate re-read tooltips (must not claim context cache efficiency/health)
+    assert "Measures context cache efficiency" not in html_content
+    assert "Context cache health" not in html_content
+    assert "Context cache health" not in js_content
+    assert "Measures file inspection efficiency" in html_content
+    assert "File re-read health" in html_content
+    assert "File re-read health" in js_content
+
 
 def test_standalone_html_export_quota(test_db: Path, tmp_path: Path):
     """Verifies standalone HTML export embeds quota in STATIC_DATA and includes quota UI."""
@@ -8364,6 +8388,289 @@ def test_api_routes_expose_cache_metrics_and_zero_input_safety(tmp_path, monkeyp
         assert non_planner["cache_savings_cost"] == 0.0
     finally:
         conn.close()
+
+
+def test_dashboard_cache_rate_frontend_rendering():
+    """Verifies KPI cache sub-label, Hygiene diagnostics card, Cache Split timeline mode,
+    tooltip footers, and Session Deep-Dive modal cache scorecard/column in Node.js."""
+    script_path = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "context_monitor"
+        / "dashboard"
+        / "static"
+        / "script.js"
+    )
+    code = script_path.read_text(encoding="utf-8")
+
+    node_script = f"""
+    const code = {json.dumps(code)};
+
+    function createMockElement(id = '') {{
+      const classes = new Set();
+      return {{
+        id,
+        textContent: '',
+        innerHTML: '',
+        title: '',
+        value: '',
+        style: {{}},
+        children: [],
+        className: '',
+        classList: {{
+          add: (...c) => c.forEach(x => classes.add(x)),
+          remove: (...c) => c.forEach(x => classes.delete(x)),
+          contains: (c) => classes.has(c),
+          toggle: (c, f) => {{
+            if (f === true) classes.add(c);
+            else if (f === false) classes.delete(c);
+            else if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          }}
+        }},
+        getContext: () => ({{}}),
+        appendChild: function(child) {{ this.children.push(child); }}
+      }};
+    }}
+
+    const ids = [
+      'kpiTokens', 'kpiChars', 'kpiConvs', 'kpiDateRange', 'kpiSteps', 'kpiAvgSteps',
+      'kpiTools', 'kpiDuration', 'kpiPairingSub', 'cardActiveTime', 'kpiCost',
+      'kpiBilledTokens', 'kpiCacheSavings', 'cardApiValue',
+      'diagReReadRate', 'diagReReadBar', 'diagReReadCount', 'diagReReadWaste', 'cardDiagReRead',
+      'diagResilienceRate', 'diagResilienceBar', 'diagErrorCount', 'cardDiagResilience',
+      'diagCacheRate', 'diagCacheBar', 'diagCacheTokens', 'diagCacheSavings', 'cardDiagCacheRate',
+      'timelineChart', 'btnTmStacked', 'btnTmAggregate', 'btnTmCache',
+      'btnCycle', 'btn7d', 'btn14d', 'btn30d', 'btnAll',
+      'modalTitle', 'modalSub', 'modalModel', 'modalAutonomy', 'modalAutonomyCard',
+      'modalThinking', 'modalThinkingCard', 'modalReReads', 'modalReReadsCard',
+      'modalCodeLines', 'modalCodeLinesCard', 'modalCacheRate', 'modalCacheRateCard',
+      'modalCompactionScore', 'modalCompactionCard', 'modalCompactionBanner',
+      'modalTopConsumers', 'modalStepList'
+    ];
+    const elements = {{}};
+    for (const id of ids) elements[id] = createMockElement(id);
+
+    const mockDocument = {{
+      getElementById: (id) => elements[id] || null,
+      createElement: () => createMockElement(),
+      querySelectorAll: () => [],
+      addEventListener: () => {{}}
+    }};
+
+    const mockChart = {{
+      defaults: {{ font: {{}}, elements: {{}}, plugins: {{}} }},
+      register: () => {{}}
+    }};
+
+    const sessionPayload = {{
+      conversation: {{
+        id: 'c1',
+        title: 'Cache Session',
+        created_at: '2026-12-01 10:00:00',
+        model_name: 'Gemini 4 Carbon',
+        billed_input_tokens: 100000,
+        cache_read_tokens: 80000,
+        cache_hit_rate: 80.0,
+        cache_savings_cost: 0.304,
+        redundant_file_reads: 2,
+        tool_calls_count: 10,
+        user_prompts: 2
+      }},
+      steps: [
+        {{
+          step_index: 1,
+          activity: 'Prompting',
+          tool_or_source: 'User',
+          est_tokens: 500,
+          billed_cost: 0.0,
+          billed_input_tokens: 0,
+          cache_read_tokens: 0,
+          cache_hit_rate: 0.0,
+          cache_savings_cost: 0.0,
+          model_name: null,
+          detail: 'Start'
+        }},
+        {{
+          step_index: 2,
+          activity: 'Reasoning',
+          tool_or_source: 'Planner',
+          est_tokens: 102000,
+          billed_cost: 0.10,
+          billed_input_tokens: 100000,
+          cache_read_tokens: 80000,
+          cache_hit_rate: 80.0,
+          cache_savings_cost: 0.304,
+          model_name: 'Gemini 4 Carbon',
+          detail: 'Reply'
+        }}
+      ],
+      top_consumers: []
+    }};
+
+    const mockFetch = async (url) => {{
+      if (String(url).includes('/api/session/')) {{
+        return {{ json: async () => sessionPayload }};
+      }}
+      return {{ json: async () => [] }};
+    }};
+    global.fetch = mockFetch;
+
+    const mockWindow = {{
+      location: {{ search: '' }},
+      addEventListener: () => {{}},
+      history: {{ pushState: () => {{}} }},
+      fetch: mockFetch
+    }};
+
+    const fn = new Function('window', 'document', 'Chart', 'lucide', 'fetch', `
+      let capturedConfig = null;
+      ${{code.replace(
+        'function upsertChart(existingChart, canvas, config) {{',
+        'function upsertChart(existingChart, canvas, config) {{ if (canvas && canvas.id === "timelineChart") capturedConfig = config; return {{ update: () => {{}} }};'
+      )}}
+      return {{
+        renderKPIs,
+        renderTimelineChart,
+        setTimelineViewMode: window.setTimelineViewMode,
+        setAllTimelineData: (d) => {{ allTimelineData = d; }},
+        setCycleTimelineData: (d) => {{ cycleTimelineData = d; }},
+        inspectSession,
+        getConfig: () => capturedConfig
+      }};
+    `);
+
+    const api = fn(mockWindow, mockDocument, mockChart, {{ createIcons: () => {{}} }}, mockFetch);
+
+    (async () => {{
+      const assert = (cond, msg) => {{ if (!cond) throw new Error(msg); }};
+
+      // 1. renderKPIs with cached input
+      api.renderKPIs({{
+        total_billed_cost: 12.5,
+        total_billed_input_tokens: 1000000,
+        total_billed_output_tokens: 50000,
+        total_cache_read_tokens: 750000,
+        cache_hit_rate: 75.0,
+        total_cache_savings_cost: 2.8,
+        re_read_rate: 12.5,
+        total_re_reads: 4,
+        re_read_waste_tokens: 3000
+      }});
+      assert(elements.diagCacheRate.textContent === '75.0%', `diagCacheRate: ${{elements.diagCacheRate.textContent}}`);
+      assert(elements.diagCacheBar.style.width === '75%', `diagCacheBar width: ${{elements.diagCacheBar.style.width}}`);
+      assert(elements.diagCacheTokens.textContent === '750.0k / 1.00M in', `diagCacheTokens: ${{elements.diagCacheTokens.textContent}}`);
+      assert(elements.diagCacheSavings.textContent === '$2.80 saved', `diagCacheSavings: ${{elements.diagCacheSavings.textContent}}`);
+      assert(elements.kpiCacheSavings.textContent === '75.0% cached · $2.80 saved', `kpiCacheSavings: ${{elements.kpiCacheSavings.textContent}}`);
+      assert(elements.cardApiValue.title.includes('$2.80'), `cardApiValue.title missing savings: ${{elements.cardApiValue.title}}`);
+      assert(!elements.cardDiagReRead.title.includes('Context cache health'), `cardDiagReRead.title still has Context cache health`);
+      assert(elements.cardDiagReRead.title.includes('File re-read health:'), `cardDiagReRead.title missing File re-read health:`);
+
+      // 2. renderKPIs with zero billed input
+      api.renderKPIs({{
+        total_billed_cost: 0,
+        total_billed_input_tokens: 0,
+        total_billed_output_tokens: 0,
+        total_cache_read_tokens: 0,
+        cache_hit_rate: 0,
+        total_cache_savings_cost: 0
+      }});
+      assert(elements.kpiCacheSavings.textContent === 'No cached input yet', `zero input kpiCacheSavings: ${{elements.kpiCacheSavings.textContent}}`);
+
+      // 3. Cache Split timeline mode + tooltip formatting + footer across modes
+      const timelineDays = [
+        {{
+          day: '2026-12-01',
+          sessions: 2,
+          steps: 10,
+          tokens: 105000,
+          cost: 0.50,
+          billed_input_tokens: 100000,
+          cache_read_tokens: 80000,
+          uncached_input_tokens: 20000,
+          cache_hit_rate: 80.0,
+          cache_savings_cost: 0.304,
+          projects: {{ projA: 105000 }}
+        }},
+        {{
+          day: '2026-12-02',
+          sessions: 0,
+          steps: 0,
+          tokens: 0,
+          cost: 0.0,
+          billed_input_tokens: 0,
+          cache_read_tokens: 0,
+          uncached_input_tokens: 0,
+          cache_hit_rate: 0.0,
+          cache_savings_cost: 0.0,
+          projects: {{}}
+        }}
+      ];
+      api.setCycleTimelineData(timelineDays);
+      api.setTimelineViewMode('cache');
+      const cfgCache = api.getConfig();
+      assert(cfgCache.options.animation === false, 'Cache chart animation must be false');
+      assert(cfgCache.options.scales.x.stacked === true, 'x.stacked must be true');
+      assert(cfgCache.options.scales.y.stacked === true, 'y.stacked must be true');
+      assert(cfgCache.options.scales.yCache && cfgCache.options.scales.yCache.min === 0 && cfgCache.options.scales.yCache.max === 100, 'yCache axis 0-100 required');
+      assert(!cfgCache.options.scales.y1 && !cfgCache.options.scales.yCost, 'y1/yCost must be omitted in cache mode');
+
+      const dsCached = cfgCache.data.datasets.find(d => d.label === 'Cached Input');
+      const dsUncached = cfgCache.data.datasets.find(d => d.label === 'Uncached Input');
+      const dsRate = cfgCache.data.datasets.find(d => d.label === 'Cache Hit Rate (%)');
+      assert(dsCached && dsCached.borderColor === '#10b981' && JSON.stringify(dsCached.data) === JSON.stringify([80000, 0]), `Cached Input dataset invalid: ${{JSON.stringify(dsCached)}}`);
+      assert(dsUncached && dsUncached.borderColor === '#6366f1' && JSON.stringify(dsUncached.data) === JSON.stringify([20000, 0]), `Uncached Input dataset invalid: ${{JSON.stringify(dsUncached)}}`);
+      assert(dsRate && dsRate.borderColor === '#22d3ee' && dsRate.yAxisID === 'yCache' && dsRate.data[0] === 80.0 && dsRate.data[1] === null, `Cache Hit Rate dataset invalid: ${{JSON.stringify(dsRate)}}`);
+
+      const cacheLabelCb = cfgCache.options.plugins.tooltip.callbacks.label;
+      const rateTooltip = cacheLabelCb({{ dataset: dsRate, parsed: {{ y: 80.0 }}, raw: 80.0, dataIndex: 0 }});
+      assert(rateTooltip === 'Cache Hit Rate (%): 80.0%', `rateTooltip: ${{rateTooltip}}`);
+      const cachedTooltip = cacheLabelCb({{ dataset: dsCached, parsed: {{ y: 80000 }}, raw: 80000, dataIndex: 0 }});
+      assert(cachedTooltip.includes('80.0k'), `cachedTooltip: ${{cachedTooltip}}`);
+
+      const cacheFooterCb = cfgCache.options.plugins.tooltip.callbacks.footer;
+      const cacheFooter = cacheFooterCb([{{ dataIndex: 0 }}]);
+      assert(cacheFooter.includes('Cache Hit: 80.0% ($0.30 saved)'), `cacheFooter: ${{cacheFooter}}`);
+      const zeroFooter = cacheFooterCb([{{ dataIndex: 1 }}]);
+      assert(!zeroFooter.includes('Cache Hit:'), `zeroFooter should not include Cache Hit: ${{zeroFooter}}`);
+
+      // Aggregate mode footer enrichment
+      api.setTimelineViewMode('aggregate');
+      const cfgAgg = api.getConfig();
+      const aggFooter = cfgAgg.options.plugins.tooltip.callbacks.footer([{{ dataIndex: 0 }}]);
+      assert(aggFooter.includes('Cache Hit: 80.0% ($0.30 saved)'), `aggFooter: ${{aggFooter}}`);
+
+      // Stacked mode footer enrichment
+      api.setTimelineViewMode('stacked');
+      const cfgStacked = api.getConfig();
+      const stackedFooter = cfgStacked.options.plugins.tooltip.callbacks.footer([{{ dataIndex: 0 }}]);
+      assert(stackedFooter.includes('Cache Hit: 80.0% ($0.30 saved)'), `stackedFooter: ${{stackedFooter}}`);
+
+      // 4. Session Deep-Dive modal
+      await api.inspectSession('c1');
+      assert(elements.modalCacheRate.textContent === '80.0%', `modalCacheRate: ${{elements.modalCacheRate.textContent}}`);
+      assert(!elements.modalReReadsCard.title.includes('Context cache health'), 'modalReReadsCard still has Context cache health');
+      assert(elements.modalReReadsCard.title.includes('File re-read health:'), 'modalReReadsCard missing File re-read health:');
+      const stepHtmls = elements.modalStepList.children.map(tr => tr.innerHTML);
+      assert(stepHtmls.some(h => h.includes('colspan="7"')), `Expected colspan="7" on banners: ${{JSON.stringify(stepHtmls)}}`);
+      assert(!stepHtmls.some(h => h.includes('colspan="6"')), `Unexpected colspan="6" on banners: ${{JSON.stringify(stepHtmls)}}`);
+      assert(stepHtmls.some(h => h.includes('80.0%')), `Expected 80.0% in Cache column: ${{JSON.stringify(stepHtmls)}}`);
+      assert(stepHtmls.some(h => h.includes('—')), `Expected — in Cache column for zero-input step: ${{JSON.stringify(stepHtmls)}}`);
+
+      console.log(JSON.stringify({{ status: 'ok' }}));
+    }})().catch(err => {{
+      console.error(err);
+      process.exit(1);
+    }});
+    """
+
+    res = subprocess.run(
+        ["node", "-e", node_script], capture_output=True, text=True, cwd=Path.cwd()
+    )
+    assert res.returncode == 0, f"Node script failed: {res.stderr}"
+    out = json.loads(res.stdout.strip().splitlines()[-1])
+    assert out["status"] == "ok"
+
 
 
 

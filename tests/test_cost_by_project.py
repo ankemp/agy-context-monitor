@@ -279,11 +279,19 @@ def test_export_standalone_html_includes_cost_by_project(tmp_path, monkeypatch):
     assert 'id="cardCodeLines"' in content
     assert "Total code authored" in content
     assert 'id="cardDiagReRead"' in content
-    assert "Measures context cache efficiency" in content
+    assert "Measures file inspection efficiency" in content
+    assert 'id="cardDiagCacheRate"' in content
+    assert 'id="btnTmCache"' in content
     assert 'id="cardDiagResilience"' in content
     assert "First-attempt execution success rate" in content
     assert "Context Bloat Culprits" in content
     assert "High-watermark threshold" in content
+
+    out_html_convs = tmp_path / "report_with_convs.html"
+    export_standalone_html(out_html_convs, include_conversations=True)
+    content_convs = out_html_convs.read_text(encoding="utf-8")
+    assert 'id="modalCacheRateCard"' in content_convs
+    assert "File re-read health" in content_convs
 
 
 def test_query_summary_dev_time_saved_breakdown(tmp_path):

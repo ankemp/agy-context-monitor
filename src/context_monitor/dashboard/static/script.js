@@ -223,18 +223,20 @@
     }
 
     let currentProject = getProjectFromUrl();
-    let currentTimelineViewMode = 'stacked'; // 'stacked' | 'aggregate'
+    let currentTimelineViewMode = 'stacked'; // 'stacked' | 'aggregate' | 'cache'
 
     window.setTimelineViewMode = function(mode) {
       currentTimelineViewMode = mode;
       const btnStacked = document.getElementById('btnTmStacked');
       const btnAggregate = document.getElementById('btnTmAggregate');
+      const btnCache = document.getElementById('btnTmCache');
       const btnClasses = {
         active: 'px-2.5 py-1 rounded-md bg-brand-600 text-white font-medium shadow-sm transition text-[11px] whitespace-nowrap outline-none focus:outline-none focus:ring-0',
         inactive: 'px-2.5 py-1 rounded-md text-gray-400 hover:text-white transition text-[11px] whitespace-nowrap outline-none focus:outline-none focus:ring-0'
       };
       if (btnStacked) btnStacked.className = mode === 'stacked' ? btnClasses.active : btnClasses.inactive;
       if (btnAggregate) btnAggregate.className = mode === 'aggregate' ? btnClasses.active : btnClasses.inactive;
+      if (btnCache) btnCache.className = mode === 'cache' ? btnClasses.active : btnClasses.inactive;
       setTimelineRange(currentTimelineDays);
     };
 
@@ -1082,6 +1084,26 @@
       document.getElementById('kpiCost').textContent = '$' + (data.total_billed_cost || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
       document.getElementById('kpiBilledTokens').textContent = `~${formatTokens(data.total_billed_input_tokens)} in / ${formatTokens(data.total_billed_output_tokens)} out`;
 
+      const cacheHitRate = Number(data.cache_hit_rate || 0);
+      const cacheSavings = Number(data.total_cache_savings_cost || 0);
+      const cacheSavingsStr = cacheSavings.toFixed(2);
+      const billedInTokens = Number(data.total_billed_input_tokens || 0);
+      const cachedReadTokens = Number(data.total_cache_read_tokens || 0);
+
+      const elKpiCacheSavings = document.getElementById('kpiCacheSavings');
+      if (elKpiCacheSavings) {
+        elKpiCacheSavings.textContent = billedInTokens > 0
+          ? `${cacheHitRate.toFixed(1)}% cached · $${cacheSavingsStr} saved`
+          : 'No cached input yet';
+      }
+      const cardApiValue = document.getElementById('cardApiValue');
+      if (cardApiValue) {
+        const baseApiTooltip = 'Calculated as the multi-turn cumulative context cost (with implicit KV cache-read discounts on Gemini 4) across Gemini 4 Carbon/Argon ($2-$4/M in, $10-$20/M out), Neon ($3/M in, $15/M out), Hydrogen ($1.50/M in, $7.50/M out), Pro ($1.25-$2.50/M), Flash ($0.075-$0.15/M), and 3P models.';
+        cardApiValue.title = billedInTokens > 0
+          ? `${baseApiTooltip}\nPrompt Cache Savings: ${cacheHitRate.toFixed(1)}% cached (${formatTokens(cachedReadTokens)} / ${formatTokens(billedInTokens)} in) saving $${cacheSavingsStr}.`
+          : baseApiTooltip;
+      }
+
       // 1b. Developer Velocity Strip
       const elAutonomy = document.getElementById('kpiAutonomy');
       if (elAutonomy) elAutonomy.textContent = `${data.autonomy_multiplier || 1}x`;
@@ -1187,7 +1209,7 @@
         const rate = data.re_read_rate || 0;
         const count = (data.total_re_reads || 0).toLocaleString();
         const waste = formatTokens(data.re_read_waste_tokens || 0);
-        cardDiagReRead.title = `Context cache health: ${rate}% re-read rate\n${count} repeated views of previously inspected files in the same session.\nEstimated context waste: ~${waste} tokens (~750 tok/re-read).`;
+        cardDiagReRead.title = `File re-read health: ${rate}% re-read rate\n${count} repeated views of previously inspected files in the same session.\nEstimated context waste: ~${waste} tokens (~750 tok/re-read).`;
       }
 
       const elResilienceRate = document.getElementById('diagResilienceRate');
@@ -1202,6 +1224,19 @@
         const fails = (data.failed_tool_calls || 0).toLocaleString();
         const tools = (data.total_tools || 0).toLocaleString();
         cardDiagResilience.title = `Tool execution resilience: ${rate}% first-attempt success\n${fails} errors recovered across ${tools} total tool calls.\nMeasures autonomous self-correction without human intervention.`;
+      }
+
+      const elDiagCacheRate = document.getElementById('diagCacheRate');
+      if (elDiagCacheRate) elDiagCacheRate.textContent = `${cacheHitRate.toFixed(1)}%`;
+      const elDiagCacheBar = document.getElementById('diagCacheBar');
+      if (elDiagCacheBar) elDiagCacheBar.style.width = `${Math.min(100, Math.max(0, cacheHitRate))}%`;
+      const elDiagCacheTokens = document.getElementById('diagCacheTokens');
+      if (elDiagCacheTokens) elDiagCacheTokens.textContent = `${formatTokens(cachedReadTokens)} / ${formatTokens(billedInTokens)} in`;
+      const elDiagCacheSavings = document.getElementById('diagCacheSavings');
+      if (elDiagCacheSavings) elDiagCacheSavings.textContent = `$${cacheSavingsStr} saved`;
+      const cardDiagCacheRate = document.getElementById('cardDiagCacheRate');
+      if (cardDiagCacheRate) {
+        cardDiagCacheRate.title = `Prompt KV cache hit rate: ${cacheHitRate.toFixed(1)}%\n${formatTokens(cachedReadTokens)} cached out of ${formatTokens(billedInTokens)} billed input tokens.\nEstimated cache savings: $${cacheSavingsStr}.`;
       }
 
       // Bloat Table
@@ -2550,82 +2585,209 @@
       if (!canvas || !canvas.getContext || !Array.isArray(data)) return;
       const labels = data.map(d => d.label || d.day);
       const isProjectFiltered = currentProject !== 'all';
+      const isCacheMode = (currentTimelineViewMode === 'cache');
       const isStacked = (currentTimelineViewMode === 'stacked');
 
       let barDatasets = [];
+      let lineDatasets = [];
 
-      if (!isStacked) {
+      if (isCacheMode) {
         barDatasets = [
           {
-            label: isProjectFiltered ? `API Tokens (${currentProject})` : 'API Tokens Consumed',
-            data: data.map(d => d.tokens),
-            backgroundColor: 'rgba(99, 102, 241, 0.65)',
+            label: 'Cached Input',
+            type: 'bar',
+            stack: 'cache_stack',
+            data: data.map(d => Number(d.cache_read_tokens || 0)),
+            backgroundColor: 'rgba(16, 185, 129, 0.7)',
+            borderColor: '#10b981',
+            borderWidth: 1,
+            borderRadius: 2,
+            yAxisID: 'y',
+            order: 2
+          },
+          {
+            label: 'Uncached Input',
+            type: 'bar',
+            stack: 'cache_stack',
+            data: data.map(d => {
+              if (d.uncached_input_tokens != null) return Number(d.uncached_input_tokens || 0);
+              return Math.max(0, Number(d.billed_input_tokens || 0) - Number(d.cache_read_tokens || 0));
+            }),
+            backgroundColor: 'rgba(99, 102, 241, 0.7)',
             borderColor: '#6366f1',
             borderWidth: 1,
-            borderRadius: 4,
+            borderRadius: 2,
             yAxisID: 'y',
-            order: 3
+            order: 2
           }
         ];
-      } else if (isProjectFiltered) {
-        barDatasets = buildStackedTimelineBarDatasets(data, {
-          fieldName: 'models',
-          costFieldName: 'model_costs',
-          otherLabel: 'Other Models',
-          palette: MODEL_CHART_PALETTE,
-          otherColor: '#64748b',
-          formatLabel: formatModelChartLabel,
-          fallbackLabel: `API Tokens (${currentProject})`
-        });
+        lineDatasets = [
+          {
+            label: 'Cache Hit Rate (%)',
+            type: 'line',
+            data: data.map(d => ((d.billed_input_tokens || 0) > 0 ? Number(d.cache_hit_rate || 0) : null)),
+            borderColor: '#22d3ee',
+            backgroundColor: '#22d3ee',
+            borderWidth: 2,
+            tension: 0.2,
+            pointRadius: 2.5,
+            pointHoverRadius: 4,
+            spanGaps: false,
+            yAxisID: 'yCache',
+            order: 1
+          }
+        ];
       } else {
-        barDatasets = buildStackedTimelineBarDatasets(data, {
-          fieldName: 'projects',
-          otherLabel: 'Other Projects',
-          palette: ['#6366f1', '#38bdf8', '#a855f7', '#10b981', '#f59e0b'],
-          otherColor: '#64748b',
-          specialColorKeys: new Set(['(unassigned)']),
-          fallbackLabel: 'API Tokens Consumed'
-        });
+        if (!isStacked) {
+          barDatasets = [
+            {
+              label: isProjectFiltered ? `API Tokens (${currentProject})` : 'API Tokens Consumed',
+              data: data.map(d => d.tokens),
+              backgroundColor: 'rgba(99, 102, 241, 0.65)',
+              borderColor: '#6366f1',
+              borderWidth: 1,
+              borderRadius: 4,
+              yAxisID: 'y',
+              order: 3
+            }
+          ];
+        } else if (isProjectFiltered) {
+          barDatasets = buildStackedTimelineBarDatasets(data, {
+            fieldName: 'models',
+            costFieldName: 'model_costs',
+            otherLabel: 'Other Models',
+            palette: MODEL_CHART_PALETTE,
+            otherColor: '#64748b',
+            formatLabel: formatModelChartLabel,
+            fallbackLabel: `API Tokens (${currentProject})`
+          });
+        } else {
+          barDatasets = buildStackedTimelineBarDatasets(data, {
+            fieldName: 'projects',
+            otherLabel: 'Other Projects',
+            palette: ['#6366f1', '#38bdf8', '#a855f7', '#10b981', '#f59e0b'],
+            otherColor: '#64748b',
+            specialColorKeys: new Set(['(unassigned)']),
+            fallbackLabel: 'API Tokens Consumed'
+          });
+        }
+
+        const sessions = data.map(d => d.sessions);
+        const costs = data.map(d => d.cost || 0);
+
+        lineDatasets = [
+          {
+            label: 'Est. API Value ($)',
+            data: costs,
+            type: 'line',
+            borderColor: '#f43f5e',
+            backgroundColor: '#f43f5e',
+            borderWidth: 2,
+            tension: 0.3,
+            pointRadius: 2,
+            pointHoverRadius: 4,
+            yAxisID: 'yCost',
+            order: 1
+          },
+          {
+            label: 'Sessions',
+            data: sessions,
+            type: 'line',
+            borderColor: '#e0e7ff',
+            backgroundColor: '#e0e7ff',
+            borderWidth: 2,
+            borderDash: [4, 4],
+            tension: 0.3,
+            pointRadius: 2,
+            pointHoverRadius: 4,
+            yAxisID: 'y1',
+            order: 2
+          }
+        ];
       }
 
       const hasStackedBars = barDatasets.some(ds => ds.stack === 'tokens_stack');
 
-      const sessions = data.map(d => d.sessions);
-      const costs = data.map(d => d.cost || 0);
-
-      const lineDatasets = [
-        {
-          label: 'Est. API Value ($)',
-          data: costs,
-          type: 'line',
-          borderColor: '#f43f5e',
-          backgroundColor: '#f43f5e',
-          borderWidth: 2,
-          tension: 0.3,
-          pointRadius: 2,
-          pointHoverRadius: 4,
-          yAxisID: 'yCost',
-          order: 1
-        },
-        {
-          label: 'Sessions',
-          data: sessions,
-          type: 'line',
-          borderColor: '#e0e7ff',
-          backgroundColor: '#e0e7ff',
-          borderWidth: 2,
-          borderDash: [4, 4],
-          tension: 0.3,
-          pointRadius: 2,
-          pointHoverRadius: 4,
-          yAxisID: 'y1',
-          order: 2
-        }
-      ];
-
       const filteredResets = filterQuotaResetsForMode(allQuotaResets, currentTimelineResetMode);
       const resetsByIndex = groupQuotaResetsByDay(filteredResets, data);
       const hasResetMarkers = Object.keys(resetsByIndex).length > 0;
+
+      const scalesConfig = isCacheMode
+        ? {
+            x: {
+              stacked: true,
+              grid: { color: '#1f2937' },
+              ticks: { color: '#9ca3af', maxTicksLimit: 12, font: { size: 10 } }
+            },
+            y: {
+              type: 'linear',
+              position: 'left',
+              stacked: true,
+              beginAtZero: true,
+              grid: { color: '#1f2937' },
+              ticks: { color: '#9ca3af', callback: v => formatTokens(v), font: { size: 10 } },
+              title: { display: true, text: 'Billed Input Tokens', color: '#6b7280', font: { size: 10 } }
+            },
+            yCache: {
+              type: 'linear',
+              position: 'right',
+              min: 0,
+              max: 100,
+              stacked: false,
+              grid: { drawOnChartArea: false },
+              ticks: { color: '#22d3ee', callback: v => `${v}%`, font: { size: 10 } },
+              title: { display: true, text: 'Cache Hit Rate (%)', color: '#22d3ee', font: { size: 10 } }
+            }
+          }
+        : {
+            x: { 
+              stacked: hasStackedBars,
+              grid: { color: '#1f2937' }, 
+              ticks: { color: '#9ca3af', maxTicksLimit: 12, font: { size: 10 } } 
+            },
+            y: {
+              type: 'linear',
+              position: 'left',
+              stacked: hasStackedBars,
+              beginAtZero: true,
+              grid: { color: '#1f2937' },
+              ticks: { color: '#9ca3af', callback: v => formatTokens(v), font: { size: 10 } },
+              title: { display: true, text: 'API Tokens', color: '#6b7280', font: { size: 10 } }
+            },
+            y1: {
+              type: 'linear',
+              position: 'right',
+              stacked: false,
+              beginAtZero: true,
+              grid: { drawOnChartArea: false },
+              ticks: { color: '#e0e7ff', font: { size: 10 }, precision: 0 },
+              title: { display: true, text: 'Sessions', color: '#e0e7ff', font: { size: 10 } }
+            },
+            yCost: {
+              type: 'linear',
+              position: 'right',
+              stacked: false,
+              beginAtZero: true,
+              grid: { drawOnChartArea: false },
+              ticks: {
+                color: '#f43f5e',
+                callback: v => {
+                  let costStr;
+                  if (v >= 1000) {
+                    costStr = '$' + (v / 1000).toFixed(1) + 'k';
+                  } else if (Math.abs(v - Math.round(v)) < 1e-4) {
+                    costStr = '$' + Math.round(v);
+                  } else {
+                    costStr = '$' + v.toFixed(2);
+                  }
+                  const pct = currentWeeklyQuotaCapacity > 0 ? ((v / currentWeeklyQuotaCapacity) * 100).toFixed(1) : '0.0';
+                  return `${costStr} (${pct}%)`;
+                },
+                font: { size: 10 }
+              },
+              title: { display: true, text: 'Est. API Value ($ / % wk)', color: '#f43f5e', font: { size: 10 } }
+            }
+          };
 
       timelineChart = upsertChart(timelineChart, canvas, {
         type: 'bar',
@@ -2678,6 +2840,23 @@
                   const isFuture = item?.is_future;
                   const suffix = getCycleItemSuffix(item);
 
+                  if (ctx.dataset.label === 'Cache Hit Rate (%)') {
+                    if (isFuture) return `Cache Hit Rate (%): Upcoming${suffix}`;
+                    const rateVal = ctx.parsed?.y ?? ctx.raw;
+                    if (rateVal === null || rateVal === undefined) {
+                      return `${ctx.dataset.label}: —${suffix}`;
+                    }
+                    return `${ctx.dataset.label}: ${Number(rateVal).toFixed(1)}%${suffix}`;
+                  }
+                  if (isCacheMode && ctx.dataset.stack === 'cache_stack') {
+                    if (isFuture) {
+                      return `${ctx.dataset.label}: Upcoming in cycle · 0 tokens${suffix}`;
+                    }
+                    const dayBilledIn = item?.billed_input_tokens || 0;
+                    const val = Number(ctx.parsed?.y ?? ctx.raw ?? 0);
+                    const pct = dayBilledIn > 0 ? ((val / dayBilledIn) * 100).toFixed(1) : '0.0';
+                    return `${ctx.dataset.label}: ${formatTokens(val)} (${pct}% of billed in)${suffix}`;
+                  }
                   if (ctx.dataset.label === 'Est. API Value ($)') {
                     if (isFuture) return `Est. API Value: Upcoming${suffix}`;
                     const val = Number(ctx.raw || 0);
@@ -2715,17 +2894,31 @@
                   return `${ctx.dataset.label || 'API Tokens'}: ${formatTokens(ctx.raw)} (${dayQuotaPct}% of weekly quota)${suffix}`;
                 },
                 footer: (items) => {
-                  if (!hasStackedBars) return '';
                   const idx = items[0]?.dataIndex;
                   const item = data[idx];
+                  if (!item) return '';
                   const suffix = getCycleItemSuffix(item);
-                  if (item?.is_future) {
-                    return `Total API Tokens: Upcoming in cycle · 0 tokens${suffix}`;
+                  if (item.is_future) {
+                    if (isCacheMode) return `Total Billed Input: Upcoming in cycle · 0 tokens${suffix}`;
+                    if (hasStackedBars) return `Total API Tokens: Upcoming in cycle · 0 tokens${suffix}`;
+                    return '';
                   }
-                  const dayTokens = data[idx]?.tokens || 0;
-                  const dayCost = data[idx]?.cost || 0;
-                  const dayQuotaPct = currentWeeklyQuotaCapacity > 0 ? ((dayCost / currentWeeklyQuotaCapacity) * 100).toFixed(2) : '0.00';
-                  return `Total API Tokens: ${formatTokens(dayTokens)} (${dayQuotaPct}% of weekly quota)${suffix}`;
+                  const footerParts = [];
+                  if (isCacheMode) {
+                    const dayBilledIn = item.billed_input_tokens || 0;
+                    footerParts.push(`Total Billed Input: ${formatTokens(dayBilledIn)}${suffix}`);
+                  } else if (hasStackedBars) {
+                    const dayTokens = item.tokens || 0;
+                    const dayCost = item.cost || 0;
+                    const dayQuotaPct = currentWeeklyQuotaCapacity > 0 ? ((dayCost / currentWeeklyQuotaCapacity) * 100).toFixed(2) : '0.00';
+                    footerParts.push(`Total API Tokens: ${formatTokens(dayTokens)} (${dayQuotaPct}% of weekly quota)${suffix}`);
+                  }
+                  if ((item.billed_input_tokens || 0) > 0) {
+                    const hitRate = Number(item.cache_hit_rate || 0).toFixed(1);
+                    const saved = Number(item.cache_savings_cost || 0).toFixed(2);
+                    footerParts.push(`Cache Hit: ${hitRate}% ($${saved} saved)`);
+                  }
+                  return footerParts.join('\n');
                 },
                 afterBody: (items) => {
                   if (!items || items.length === 0) return [];
@@ -2736,55 +2929,7 @@
               }
             }
           },
-          scales: {
-            x: { 
-              stacked: hasStackedBars,
-              grid: { color: '#1f2937' }, 
-              ticks: { color: '#9ca3af', maxTicksLimit: 12, font: { size: 10 } } 
-            },
-            y: {
-              type: 'linear',
-              position: 'left',
-              stacked: hasStackedBars,
-              beginAtZero: true,
-              grid: { color: '#1f2937' },
-              ticks: { color: '#9ca3af', callback: v => formatTokens(v), font: { size: 10 } },
-              title: { display: true, text: 'API Tokens', color: '#6b7280', font: { size: 10 } }
-            },
-            y1: {
-              type: 'linear',
-              position: 'right',
-              stacked: false,
-              beginAtZero: true,
-              grid: { drawOnChartArea: false },
-              ticks: { color: '#e0e7ff', font: { size: 10 }, precision: 0 },
-              title: { display: true, text: 'Sessions', color: '#e0e7ff', font: { size: 10 } }
-            },
-            yCost: {
-              type: 'linear',
-              position: 'right',
-              stacked: false,
-              beginAtZero: true,
-              grid: { drawOnChartArea: false },
-              ticks: {
-                color: '#f43f5e',
-                callback: v => {
-                  let costStr;
-                  if (v >= 1000) {
-                    costStr = '$' + (v / 1000).toFixed(1) + 'k';
-                  } else if (Math.abs(v - Math.round(v)) < 1e-4) {
-                    costStr = '$' + Math.round(v);
-                  } else {
-                    costStr = '$' + v.toFixed(2);
-                  }
-                  const pct = currentWeeklyQuotaCapacity > 0 ? ((v / currentWeeklyQuotaCapacity) * 100).toFixed(1) : '0.0';
-                  return `${costStr} (${pct}%)`;
-                },
-                font: { size: 10 }
-              },
-              title: { display: true, text: 'Est. API Value ($ / % wk)', color: '#f43f5e', font: { size: 10 } }
-            }
-          }
+          scales: scalesConfig
         }
       });
       velocityChart = timelineChart;
@@ -4243,7 +4388,7 @@
         }
         const cardModalReReads = document.getElementById('modalReReadsCard');
         if (cardModalReReads) {
-          cardModalReReads.title = `Context cache health: ${reReads} repeated file views in this session (~${formatTokens(reReads * 750)} estimated wasted context tokens).`;
+          cardModalReReads.title = `File re-read health: ${reReads} repeated file views in this session (~${formatTokens(reReads * 750)} estimated wasted context tokens).`;
         }
 
         const elCodeLines = document.getElementById('modalCodeLines');
@@ -4254,6 +4399,21 @@
           const edited = (conv.lines_edited || 0).toLocaleString();
           const total = ((conv.lines_written || 0) + (conv.lines_edited || 0)).toLocaleString();
           cardModalCodeLines.title = `Code authored in this session: ${total} total lines\n• +${written} new lines written (write_to_file)\n• ~${edited} modified lines replaced (replace_file_content)`;
+        }
+
+        const modalBilledIn = Number(conv.billed_input_tokens || 0);
+        const modalCacheRead = Number(conv.cache_read_tokens || 0);
+        const modalCacheRate = Number(conv.cache_hit_rate || 0);
+        const modalCacheSavings = Number(conv.cache_savings_cost || 0);
+        const elModalCacheRate = document.getElementById('modalCacheRate');
+        if (elModalCacheRate) {
+          elModalCacheRate.textContent = modalBilledIn > 0 ? `${modalCacheRate.toFixed(1)}%` : '—';
+        }
+        const cardModalCacheRate = document.getElementById('modalCacheRateCard');
+        if (cardModalCacheRate) {
+          cardModalCacheRate.title = modalBilledIn > 0
+            ? `Prompt KV cache hit rate: ${modalCacheRate.toFixed(1)}%\n${formatTokens(modalCacheRead)} cached / ${formatTokens(modalBilledIn)} billed input tokens ($${modalCacheSavings.toFixed(3)} saved).`
+            : 'No billed input tokens recorded for prompt caching in this session.';
         }
 
         if (data.quota || conv.quota) {
@@ -4310,7 +4470,7 @@
               const initTr = document.createElement('tr');
               initTr.className = 'bg-dark-800/70 border-y border-dark-700';
               initTr.innerHTML = `
-                <td colspan="6" class="py-1 px-2.5 text-center text-xs font-medium text-gray-300">
+                <td colspan="7" class="py-1 px-2.5 text-center text-xs font-medium text-gray-300">
                   <div class="inline-flex items-center justify-center gap-1.5 flex-wrap">
                     <span>Initial Model:</span>
                     ${formatModelBadgeHtml(stepModel)}
@@ -4322,7 +4482,7 @@
               const switchTr = document.createElement('tr');
               switchTr.className = 'bg-brand-950/60 border-y border-brand-500/30';
               switchTr.innerHTML = `
-                <td colspan="6" class="py-1 px-2.5 text-center text-xs font-semibold text-brand-300">
+                <td colspan="7" class="py-1 px-2.5 text-center text-xs font-semibold text-brand-300">
                   <div class="inline-flex items-center justify-center gap-1.5 flex-wrap">
                     <span>🔄 Model Switched to:</span>
                     ${formatModelBadgeHtml(stepModel)}
@@ -4337,7 +4497,7 @@
               const compTr = document.createElement('tr');
               compTr.className = 'bg-amber-950/60 border-y border-amber-500/50';
               compTr.innerHTML = `
-                <td colspan="6" class="py-1.5 px-2.5 text-center text-xs font-semibold text-amber-300">
+                <td colspan="7" class="py-1.5 px-2.5 text-center text-xs font-semibold text-amber-300">
                   ⚡ Memory Compaction Checkpoint #${s.step_index}: Context window was truncated/compacted at this step
                 </td>
               `;
@@ -4347,6 +4507,13 @@
             const stepCostStr = (s.billed_cost != null && s.billed_cost > 0)
               ? `$${s.billed_cost.toFixed(4)}${s.weekly_quota_pct != null ? ` <span class="text-[10px] text-cyan-300 font-mono">(${s.weekly_quota_pct.toFixed(2)}% wk)</span>` : ''}`
               : '$0.00';
+            const sBilledIn = Number(s.billed_input_tokens || 0);
+            const sCacheRead = Number(s.cache_read_tokens || 0);
+            const sCacheRate = Number(s.cache_hit_rate || 0);
+            const sCacheSavings = Number(s.cache_savings_cost || 0);
+            const stepCacheStr = sBilledIn > 0
+              ? `<span class="text-cyan-300" title="${formatTokens(sCacheRead)} / ${formatTokens(sBilledIn)} in ($${sCacheSavings.toFixed(3)} saved)">${sCacheRate.toFixed(1)}%</span>`
+              : '<span class="text-gray-500">—</span>';
             const tr = document.createElement('tr');
             tr.innerHTML = `
               <td class="py-1.5 px-2.5 text-gray-400 font-mono">#${s.step_index}</td>
@@ -4354,6 +4521,7 @@
               <td class="py-1.5 px-2.5">${formatToolBadge(s.tool_or_source, s.activity)}</td>
               <td class="py-1.5 px-2.5 text-right text-gray-400">${formatTokens(s.est_tokens)}</td>
               <td class="py-1.5 px-2.5 text-right font-mono text-gray-300 whitespace-nowrap">${stepCostStr}</td>
+              <td class="py-1.5 px-2.5 text-right font-mono whitespace-nowrap">${stepCacheStr}</td>
               <td class="py-1.5 px-2.5 text-gray-400 max-w-md truncate" title="${s.detail || ''}">${s.detail || '--'}</td>
             `;
             sBody.appendChild(tr);
