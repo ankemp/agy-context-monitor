@@ -4,6 +4,7 @@ import math
 import os
 import json
 import re
+from collections.abc import Sequence
 from datetime import datetime, timedelta, tzinfo
 from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
@@ -467,8 +468,8 @@ def query_summary_data(conn, tz=None, project=None):
             where_step_and = "AND conversation_id IN (SELECT id FROM conversations WHERE project = ?)"
             params_conv = (project,)
 
-    row = cur.execute(
-        f"""
+    def _summary_sql(cache_select: str) -> str:
+        return f"""
         SELECT 
             COUNT(*) as total_convs,
             COUNT(CASE WHEN parent_id IS NULL THEN 1 END) as root_convs,
@@ -489,17 +490,31 @@ def query_summary_data(conn, tz=None, project=None):
             SUM(billed_cost) as total_billed_cost,
             SUM(billed_input_tokens) as total_billed_input_tokens,
             SUM(billed_output_tokens) as total_billed_output_tokens,
-            SUM(COALESCE(cache_read_tokens, 0)) as total_cache_read_tokens,
-            SUM(COALESCE(cache_savings_cost, 0.0)) as total_cache_savings_cost,
+            {cache_select},
             AVG(total_steps) as avg_steps,
             AVG(total_tokens) as avg_tokens,
             MIN(created_at) as earliest,
             MAX(updated_at) as latest
         FROM conversations
         {where_conv}
-    """,
-        params_conv,
-    ).fetchone()
+    """
+
+    try:
+        row = cur.execute(
+            _summary_sql(
+                "SUM(COALESCE(cache_read_tokens, 0)) as total_cache_read_tokens,\n"
+                "            SUM(COALESCE(cache_savings_cost, 0.0)) as total_cache_savings_cost"
+            ),
+            params_conv,
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = cur.execute(
+            _summary_sql(
+                "0 as total_cache_read_tokens,\n"
+                "            0.0 as total_cache_savings_cost"
+            ),
+            params_conv,
+        ).fetchone()
 
     total_prompts = row["total_prompts"] or 0
     total_tools = row["total_tools"] or 0
@@ -1118,6 +1133,50 @@ def _query_timeline_model_rows(
     return list(model_rows)
 
 
+def _query_steps_timeline_rows(
+    cur: sqlite3.Cursor,
+    where_clause: str,
+    params: Sequence[Any],
+    *,
+    hour_expr: str = "substr(replace(created_at, ' ', 'T'), 1, 13)",
+    table_prefix: str = "",
+) -> list[sqlite3.Row]:
+    """Queries hourly step aggregates from steps, falling back when cache columns are absent."""
+    p = table_prefix
+
+    def _build_sql(cache_select: str) -> str:
+        return f"""
+            SELECT 
+                {hour_expr} as hour_key,
+                {p}conversation_id,
+                COUNT(*) as step_count,
+                SUM(COALESCE({p}billed_input_tokens, 0) + COALESCE({p}billed_output_tokens, 0)) as tokens,
+                SUM({p}billed_cost) as cost,
+                COALESCE(SUM(COALESCE({p}billed_input_tokens, 0)), 0) as billed_input_tokens,
+                {cache_select}
+            FROM steps
+            {where_clause}
+            GROUP BY hour_key, {p}conversation_id
+        """
+
+    try:
+        return cur.execute(
+            _build_sql(
+                f"COALESCE(SUM(COALESCE({p}cache_read_tokens, 0)), 0) as cache_read_tokens,\n"
+                f"                COALESCE(SUM(COALESCE({p}cache_savings_cost, 0.0)), 0.0) as cache_savings_cost"
+            ),
+            tuple(params),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return cur.execute(
+            _build_sql(
+                "0 as cache_read_tokens,\n"
+                "                0.0 as cache_savings_cost"
+            ),
+            tuple(params),
+        ).fetchall()
+
+
 def query_timeline_data(conn, days=None, tz=None, project=None):
     is_cycle_mode = (
         str(days).lower().strip() in ("cycle", "reset", "since_reset")
@@ -1274,43 +1333,17 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
             legacy_where = where_clause.replace(
                 "hour_key", "substr(replace(created_at, ' ', 'T'), 1, 13)"
             )
-            rows = cur.execute(
-                f"""
-                SELECT 
-                    substr(replace(created_at, ' ', 'T'), 1, 13) as hour_key,
-                    conversation_id,
-                    COUNT(*) as step_count,
-                    SUM(COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)) as tokens,
-                    SUM(billed_cost) as cost,
-                    COALESCE(SUM(COALESCE(billed_input_tokens, 0)), 0) as billed_input_tokens,
-                    COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0) as cache_read_tokens,
-                    COALESCE(SUM(COALESCE(cache_savings_cost, 0.0)), 0.0) as cache_savings_cost
-                FROM steps
-                {legacy_where}
-                GROUP BY hour_key, conversation_id
-            """,
-                tuple(params),
-            ).fetchall()
+            rows = _query_steps_timeline_rows(cur, legacy_where, params)
 
         if boundary_spec is not None:
             _, b_clause, b_params = boundary_spec
-            b_rows = cur.execute(
-                f"""
-                SELECT 
-                    substr(replace(steps.created_at, ' ', 'T'), 1, 13) as hour_key,
-                    steps.conversation_id,
-                    COUNT(*) as step_count,
-                    SUM(COALESCE(steps.billed_input_tokens, 0) + COALESCE(steps.billed_output_tokens, 0)) as tokens,
-                    SUM(steps.billed_cost) as cost,
-                    COALESCE(SUM(COALESCE(steps.billed_input_tokens, 0)), 0) as billed_input_tokens,
-                    COALESCE(SUM(COALESCE(steps.cache_read_tokens, 0)), 0) as cache_read_tokens,
-                    COALESCE(SUM(COALESCE(steps.cache_savings_cost, 0.0)), 0.0) as cache_savings_cost
-                FROM steps
-                {b_clause}
-                GROUP BY hour_key, steps.conversation_id
-            """,
-                tuple(b_params),
-            ).fetchall()
+            b_rows = _query_steps_timeline_rows(
+                cur,
+                b_clause,
+                b_params,
+                hour_expr="substr(replace(steps.created_at, ' ', 'T'), 1, 13)",
+                table_prefix="steps.",
+            )
             rows = [r for r in rows if r["hour_key"] != start_hour] + list(b_rows)
 
         if is_project_filtered:
@@ -1357,23 +1390,9 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
             ).fetchall()
         except (sqlite3.OperationalError, Exception):
             legacy_where = where_clause.replace("hour_key", "created_at")
-            rows = cur.execute(
-                f"""
-                SELECT 
-                    substr(created_at, 1, 13) as hour_key,
-                    conversation_id,
-                    COUNT(*) as step_count,
-                    SUM(COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)) as tokens,
-                    SUM(billed_cost) as cost,
-                    COALESCE(SUM(COALESCE(billed_input_tokens, 0)), 0) as billed_input_tokens,
-                    COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0) as cache_read_tokens,
-                    COALESCE(SUM(COALESCE(cache_savings_cost, 0.0)), 0.0) as cache_savings_cost
-                FROM steps
-                {legacy_where}
-                GROUP BY hour_key, conversation_id
-            """,
-                tuple(params),
-            ).fetchall()
+            rows = _query_steps_timeline_rows(
+                cur, legacy_where, params, hour_expr="substr(created_at, 1, 13)"
+            )
 
         if is_project_filtered:
             model_legacy_where = _qualify_steps_where(where_clause, "steps.created_at")
@@ -1981,8 +2000,8 @@ def query_conversations_list(
             SELECT id, title, project, model_name, created_at, updated_at, total_steps, total_tokens,
                    duration_seconds, active_agent_seconds, active_pairing_seconds,
                    billed_cost, billed_input_tokens, billed_output_tokens,
-                   COALESCE(cache_read_tokens, 0) as cache_read_tokens,
-                   COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
+                   0 as cache_read_tokens,
+                   0.0 as cache_savings_cost,
                    parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
                    compaction_count, pruned_tokens
             FROM conversations
@@ -2025,8 +2044,8 @@ def query_conversations_list(
                 SELECT id, title, project, model_name, created_at, updated_at, total_steps, total_tokens,
                        duration_seconds, active_agent_seconds, active_pairing_seconds,
                        billed_cost, billed_input_tokens, billed_output_tokens,
-                       COALESCE(cache_read_tokens, 0) as cache_read_tokens,
-                       COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
+                       0 as cache_read_tokens,
+                       0.0 as cache_savings_cost,
                        parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
                        compaction_count, pruned_tokens
                 FROM conversations
@@ -2271,18 +2290,32 @@ def query_session_details(conn, cid, tz=None):
     if not conv:
         return None
 
-    steps_rows = cur.execute(
-        """
+    def _steps_details_sql(cache_select: str) -> str:
+        return f"""
         SELECT step_index, created_at, source, activity, tool_or_source, category, est_tokens, thinking_tokens, phase, model_name, detail,
                billed_cost, billed_input_tokens, billed_output_tokens,
-               COALESCE(cache_read_tokens, 0) as cache_read_tokens,
-               COALESCE(cache_savings_cost, 0.0) as cache_savings_cost
+               {cache_select}
         FROM steps
         WHERE conversation_id = ?
         ORDER BY step_index ASC
-    """,
-        (cid,),
-    ).fetchall()
+    """
+
+    try:
+        steps_rows = cur.execute(
+            _steps_details_sql(
+                "COALESCE(cache_read_tokens, 0) as cache_read_tokens,\n"
+                "               COALESCE(cache_savings_cost, 0.0) as cache_savings_cost"
+            ),
+            (cid,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        steps_rows = cur.execute(
+            _steps_details_sql(
+                "0 as cache_read_tokens,\n"
+                "               0.0 as cache_savings_cost"
+            ),
+            (cid,),
+        ).fetchall()
 
     # 1. Fetch tool executions for tool name mapping
     tool_rows = cur.execute(
@@ -2895,14 +2928,14 @@ def get_analytics_data(
     dual TPM/TPH token velocity, hourly rollup series, and recent conversations.
     """
     if conn is None:
-        from context_monitor.db import get_db_connection
+        from context_monitor.db import get_db_connection, init_db
 
-        if db_path is not None:
-            with get_db_connection(db_path) as c:
-                return get_analytics_data(c, None, tz=tz, project=project)
-        else:
-            with get_db_connection() as c:
-                return get_analytics_data(c, None, tz=tz, project=project)
+        with get_db_connection(db_path) as c:
+            try:
+                init_db(c)
+            except sqlite3.OperationalError:
+                pass
+            return get_analytics_data(c, None, tz=tz, project=project)
 
     target_tz = get_target_tz(tz)
     summary = query_summary_data(conn, tz=target_tz, project=project)
@@ -2939,14 +2972,14 @@ def get_conversation_details(
         return None
 
     if conn is None:
-        from context_monitor.db import get_db_connection
+        from context_monitor.db import get_db_connection, init_db
 
-        if db_path is not None:
-            with get_db_connection(db_path) as c:
-                return get_conversation_details(c, target_cid, None, tz=tz)
-        else:
-            with get_db_connection() as c:
-                return get_conversation_details(c, target_cid, None, tz=tz)
+        with get_db_connection(db_path) as c:
+            try:
+                init_db(c)
+            except sqlite3.OperationalError:
+                pass
+            return get_conversation_details(c, target_cid, None, tz=tz)
 
     return query_session_details(conn, target_cid, tz=tz)
 

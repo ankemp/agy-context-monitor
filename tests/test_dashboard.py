@@ -8672,6 +8672,277 @@ def test_dashboard_cache_rate_frontend_rendering():
     assert out["status"] == "ok"
 
 
+def _seed_unmigrated_legacy_db(db_file: Path) -> None:
+    """Creates a pre-cache SQLite DB lacking cache_read_tokens, cache_savings_cost, and models_used."""
+    import sqlite3
+
+    now_utc = datetime.now(timezone.utc).replace(minute=30, second=0, microsecond=0)
+    reset_utc = now_utc + timedelta(days=6)
+    start_utc = reset_utc - timedelta(days=7)
+    before_boundary = (start_utc - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+    after_boundary = (start_utc + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    child_ts = (now_utc - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    start_hour = start_utc.strftime("%Y-%m-%dT%H")
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                project TEXT,
+                model_name TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                total_steps INTEGER DEFAULT 0,
+                total_characters INTEGER DEFAULT 0,
+                total_tokens INTEGER DEFAULT 0,
+                duration_seconds REAL DEFAULT 0.0,
+                active_agent_seconds REAL DEFAULT 0.0,
+                active_pairing_seconds REAL DEFAULT 0.0,
+                thinking_tokens INTEGER DEFAULT 0,
+                user_prompts INTEGER DEFAULT 0,
+                tool_calls_count INTEGER DEFAULT 0,
+                redundant_file_reads INTEGER DEFAULT 0,
+                lines_written INTEGER DEFAULT 0,
+                lines_edited INTEGER DEFAULT 0,
+                failed_tool_calls INTEGER DEFAULT 0,
+                billed_cost REAL DEFAULT 0.0,
+                billed_input_tokens INTEGER DEFAULT 0,
+                billed_output_tokens INTEGER DEFAULT 0,
+                parent_id TEXT,
+                root_id TEXT,
+                depth INTEGER DEFAULT 0,
+                subagent_role TEXT,
+                subagent_type TEXT,
+                invoking_step_index INTEGER,
+                compaction_count INTEGER DEFAULT 0,
+                pruned_tokens INTEGER DEFAULT 0
+            );
+            CREATE TABLE steps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                created_at TEXT,
+                source TEXT,
+                step_type TEXT,
+                category TEXT,
+                activity TEXT,
+                tool_or_source TEXT,
+                characters INTEGER DEFAULT 0,
+                est_tokens INTEGER DEFAULT 0,
+                thinking_tokens INTEGER DEFAULT 0,
+                phase TEXT,
+                model_name TEXT,
+                detail TEXT,
+                billed_cost REAL DEFAULT 0.0,
+                billed_input_tokens INTEGER DEFAULT 0,
+                billed_output_tokens INTEGER DEFAULT 0,
+                UNIQUE(conversation_id, step_index)
+            );
+            CREATE TABLE tool_executions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                tool_name TEXT NOT NULL,
+                mcp_server TEXT,
+                mcp_tool TEXT,
+                target_path TEXT,
+                command_line TEXT,
+                exit_code INTEGER,
+                is_error INTEGER DEFAULT 0
+            );
+            CREATE TABLE transcript_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                block_type TEXT NOT NULL,
+                content TEXT NOT NULL,
+                block_hash TEXT NOT NULL,
+                call_id TEXT
+            );
+            CREATE TABLE hourly_step_rollups (
+                hour_key TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                step_count INTEGER DEFAULT 0,
+                est_tokens INTEGER DEFAULT 0,
+                billed_tokens INTEGER DEFAULT 0,
+                billed_cost REAL DEFAULT 0.0,
+                PRIMARY KEY (hour_key, conversation_id)
+            );
+            CREATE TABLE quota_state (
+                bucket_id TEXT PRIMARY KEY,
+                group_name TEXT NOT NULL,
+                window TEXT NOT NULL,
+                remaining_fraction REAL NOT NULL,
+                reset_time TEXT NOT NULL,
+                calibrated_capacity REAL NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO quota_state (bucket_id, group_name, window, remaining_fraction, reset_time, calibrated_capacity, fetched_at)
+            VALUES ('gemini-weekly', 'Gemini Weekly', 'weekly', 0.85, ?, 500.0, ?)
+            """,
+            (reset_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")),
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth
+            ) VALUES ('c1', 'Legacy Root', 'legacy-proj', 'Gemini 4 Carbon', ?, ?, 2, 1500, 0.40, 1200, 300, NULL, 'c1', 0)
+            """,
+            (before_boundary, after_boundary),
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_role, invoking_step_index
+            ) VALUES ('c2', 'Legacy Child', 'legacy-proj', 'Gemini 4 Carbon', ?, ?, 1, 500, 0.10, 400, 100, 'c1', 'c1', 1, 'Worker', 2)
+            """,
+            (child_ts, child_ts),
+        )
+        conn.execute(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, created_at, source, category, activity,
+                est_tokens, phase, model_name, billed_cost, billed_input_tokens, billed_output_tokens
+            ) VALUES
+            ('c1', 1, ?, 'model', 'assistant', 'Planning', 500, 'planning', 'Gemini 4 Carbon', 0.15, 400, 100),
+            ('c1', 2, ?, 'model', 'assistant', 'Coding', 1000, 'execution', 'Gemini 4 Carbon', 0.25, 800, 200),
+            ('c2', 1, ?, 'model', 'assistant', 'Testing', 500, 'verification', 'Gemini 4 Carbon', 0.10, 400, 100)
+            """,
+            (before_boundary, after_boundary, child_ts),
+        )
+        conn.execute(
+            """
+            INSERT INTO hourly_step_rollups (hour_key, conversation_id, step_count, est_tokens, billed_tokens, billed_cost)
+            VALUES (?, 'c1', 2, 1500, 1500, 0.40)
+            """,
+            (start_hour,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_api_routes_tolerate_unmigrated_legacy_db(tmp_path: Path, monkeypatch):
+    """Unmigrated pre-cache DBs must work across all api_routes queries and auto-migrate in entrypoints."""
+    monkeypatch.setattr(
+        "context_monitor.quota.discover_language_server_credentials",
+        lambda *args, **kwargs: (None, None),
+    )
+
+    legacy_db = tmp_path / "legacy_api.db"
+    _seed_unmigrated_legacy_db(legacy_db)
+
+    with get_db_connection(legacy_db) as conn:
+        summary = api_routes.query_summary_data(conn)
+        assert summary["total_convs"] == 2
+        assert summary["total_billed_input_tokens"] == 1600
+        assert summary["total_cache_read_tokens"] == 0
+        assert summary["cache_hit_rate"] == 0.0
+        assert summary["total_cache_savings_cost"] == 0.0
+
+        tl_7 = api_routes.query_timeline_data(conn, days=7, tz="UTC")
+        assert len(tl_7) == 7
+        assert sum(d["tokens"] for d in tl_7) == 2000
+        assert all(d["cache_read_tokens"] == 0 for d in tl_7)
+        assert all(d["cache_hit_rate"] == 0.0 for d in tl_7)
+        assert all(d["cache_savings_cost"] == 0.0 for d in tl_7)
+
+        tl_cycle = api_routes.query_timeline_data(conn, days="cycle", tz="UTC")
+        assert tl_cycle[0]["steps"] == 1
+        assert tl_cycle[0]["tokens"] == 1000
+        assert all(d["cache_read_tokens"] == 0 for d in tl_cycle)
+        assert all(d["cache_hit_rate"] == 0.0 for d in tl_cycle)
+        assert all(d["cache_savings_cost"] == 0.0 for d in tl_cycle)
+
+        convs_hier = api_routes.query_conversations_list(conn, tz="UTC", view_mode="hierarchy")
+        assert len(convs_hier) == 1
+        root_conv = convs_hier[0]
+        assert root_conv["id"] == "c1"
+        assert root_conv["cache_read_tokens"] == 0
+        assert root_conv["cache_hit_rate"] == 0.0
+        assert root_conv["cache_savings_cost"] == 0.0
+        assert root_conv["fleet_cache_read_tokens"] == 0
+        assert root_conv["fleet_cache_hit_rate"] == 0.0
+        assert root_conv["fleet_cache_savings_cost"] == 0.0
+        assert len(root_conv["subagents"]) == 1
+        assert root_conv["subagents"][0]["cache_read_tokens"] == 0
+        assert root_conv["subagents"][0]["cache_hit_rate"] == 0.0
+        assert root_conv["subagents"][0]["cache_savings_cost"] == 0.0
+
+        convs_flat = api_routes.query_conversations_list(conn, tz="UTC", view_mode="flat")
+        assert len(convs_flat) == 2
+        assert all(c["cache_read_tokens"] == 0 for c in convs_flat)
+        assert all(c["cache_hit_rate"] == 0.0 for c in convs_flat)
+        assert all(c["cache_savings_cost"] == 0.0 for c in convs_flat)
+
+        details = api_routes.query_session_details(conn, "c1", tz="UTC")
+        assert details is not None
+        assert details["conversation"]["cache_read_tokens"] == 0
+        assert details["conversation"]["cache_hit_rate"] == 0.0
+        assert details["conversation"]["cache_savings_cost"] == 0.0
+        assert len(details["steps"]) == 2
+        assert all(s["cache_read_tokens"] == 0 for s in details["steps"])
+        assert all(s["cache_hit_rate"] == 0.0 for s in details["steps"])
+        assert all(s["cache_savings_cost"] == 0.0 for s in details["steps"])
+
+        direct_analytics = api_routes.get_analytics_data(conn, tz="UTC")
+        assert direct_analytics["summary"]["total_cache_read_tokens"] == 0
+        direct_details = api_routes.get_conversation_details(conn, "c1", tz="UTC")
+        assert direct_details is not None
+        assert direct_details["conversation"]["cache_read_tokens"] == 0
+
+    # Read-only DB guard: if init_db raises OperationalError, db_path entrypoints still succeed
+    import sqlite3
+
+    legacy_db_ro = tmp_path / "legacy_readonly.db"
+    _seed_unmigrated_legacy_db(legacy_db_ro)
+
+    def _raise_readonly(_conn):
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("context_monitor.db.init_db", _raise_readonly)
+        ro_analytics = api_routes.get_analytics_data(db_path=legacy_db_ro, tz="UTC")
+        assert ro_analytics["summary"]["total_cache_read_tokens"] == 0
+        ro_details = api_routes.get_conversation_details("c1", db_path=legacy_db_ro, tz="UTC")
+        assert ro_details is not None
+        assert ro_details["conversation"]["cache_read_tokens"] == 0
+
+    # Direct db_path entrypoints must auto-migrate the DB schema via init_db(c)
+    legacy_db_analytics = tmp_path / "legacy_analytics_entrypoint.db"
+    _seed_unmigrated_legacy_db(legacy_db_analytics)
+    analytics_payload = api_routes.get_analytics_data(db_path=legacy_db_analytics, tz="UTC")
+    assert analytics_payload["summary"]["total_cache_read_tokens"] == 0
+    assert analytics_payload["summary"]["cache_hit_rate"] == 0.0
+    assert analytics_payload["summary"]["total_cache_savings_cost"] == 0.0
+    with get_db_connection(legacy_db_analytics) as conn_a:
+        step_cols_a = {r[1] for r in conn_a.execute("PRAGMA table_info(steps)").fetchall()}
+        assert {"cache_read_tokens", "cache_savings_cost"}.issubset(step_cols_a)
+
+    legacy_db_details = tmp_path / "legacy_details_entrypoint.db"
+    _seed_unmigrated_legacy_db(legacy_db_details)
+    details_payload = api_routes.get_conversation_details("c1", db_path=legacy_db_details, tz="UTC")
+    assert details_payload is not None
+    assert details_payload["conversation"]["cache_read_tokens"] == 0
+    assert details_payload["conversation"]["cache_hit_rate"] == 0.0
+    assert details_payload["conversation"]["cache_savings_cost"] == 0.0
+    with get_db_connection(legacy_db_details) as conn_d:
+        step_cols_d = {r[1] for r in conn_d.execute("PRAGMA table_info(steps)").fetchall()}
+        assert {"cache_read_tokens", "cache_savings_cost"}.issubset(step_cols_d)
+
+
+
 
 
 
