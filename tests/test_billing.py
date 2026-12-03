@@ -1186,6 +1186,17 @@ def test_ingest_and_backfill_parity_with_native_gemini4_tokens(tmp_path):
     assert bf["conversation"]["billed_input_tokens"] == ing["billed_input_tokens"]
     assert bf["conversation"]["billed_output_tokens"] == ing["billed_output_tokens"]
     assert bf["conversation"]["active_context_tokens"] == ing["active_context_tokens"]
+    assert ing["cache_read_tokens"] == 21_000
+    assert ing["cache_read_tokens"] > 0
+    assert bf["conversation"]["cache_read_tokens"] == ing["cache_read_tokens"]
+    assert ing["cache_savings_cost"] == pytest.approx(0.029925, rel=1e-6)
+    assert ing["cache_savings_cost"] > 0
+    assert bf["conversation"]["cache_savings_cost"] == pytest.approx(ing["cache_savings_cost"])
+    assert [s["cache_read_tokens"] for s in ing["steps"]] == [
+        s["cache_read_tokens"] for s in bf["steps"]
+    ]
+    for s_ing, s_bf in zip(ing["steps"], bf["steps"]):
+        assert s_ing["cache_savings_cost"] == pytest.approx(s_bf["cache_savings_cost"])
 
 
 def test_calculate_step_cost_breakdown_intro_post_intro_and_uncached_models():

@@ -2535,6 +2535,256 @@ def test_analyze_transcript_and_parse_conversation_ignore_planner_prose_paths(
     assert parse_conversation(t_dir)["conversation"]["project"] is None
 
 
+def test_sync_to_sqlite_invalidates_append_only_when_stored_cache_read_tokens_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verifies sync_to_sqlite invalidates append-only fast path when stored steps.cache_read_tokens is stale."""
+    monkeypatch.setattr(
+        "context_monitor.quota.discover_language_server_credentials",
+        lambda: (None, None),
+    )
+
+    db_file = tmp_path / "test_stale_cache.db"
+    init_db(db_file)
+    convs_dir = tmp_path / "conversations"
+    convs_dir.mkdir(parents=True)
+    cid = "stale-cache-cid"
+
+    t_file = tmp_path / "transcript.jsonl"
+    initial_lines = [
+        {
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "source": "USER",
+            "created_at": "2026-12-02T10:00:00Z",
+            "content": (
+                "<USER_SETTINGS_CHANGE>\n"
+                "The user changed setting `Model Selection` from None to Gemini 4 Carbon (High).\n"
+                "</USER_SETTINGS_CHANGE>\nStart"
+            ),
+        },
+        {
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "created_at": "2026-12-02T10:00:05Z",
+            "content": "Step 2 response",
+            "input_tokens": 10_000,
+            "cache_read_tokens": 40_000,
+            "output_tokens": 1_000,
+        },
+        {
+            "step_index": 3,
+            "type": "USER_INPUT",
+            "source": "USER",
+            "created_at": "2026-12-02T10:00:10Z",
+            "content": "Continue",
+        },
+    ]
+    t_file.write_text(
+        "\n".join(json.dumps(line) for line in initial_lines) + "\n",
+        encoding="utf-8",
+    )
+
+    res1 = analyze_transcript(t_file, cid=cid, conversations_dir=convs_dir)
+    sync_to_sqlite(
+        cid,
+        res1["latest_model"],
+        res1,
+        attach_profile=False,
+        db_path=db_file,
+        conversations_dir=convs_dir,
+    )
+
+    # Simulate a pre-migration database state where existing rows have stale 0 cache metrics
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            "UPDATE steps SET cache_read_tokens = 0, cache_savings_cost = 0.0 WHERE conversation_id = ?",
+            (cid,),
+        )
+        conn.execute(
+            "UPDATE conversations SET cache_read_tokens = 0, cache_savings_cost = 0.0 WHERE id = ?",
+            (cid,),
+        )
+        conn.commit()
+
+    # Append step 4 and sync again; append-only must be invalidated so step 2 is rewritten too
+    updated_lines = initial_lines + [
+        {
+            "step_index": 4,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "created_at": "2026-12-02T10:00:15Z",
+            "content": "Step 4 response",
+            "input_tokens": 5_000,
+            "cache_read_tokens": 50_000,
+            "output_tokens": 500,
+        }
+    ]
+    t_file.write_text(
+        "\n".join(json.dumps(line) for line in updated_lines) + "\n",
+        encoding="utf-8",
+    )
+
+    res2 = analyze_transcript(t_file, cid=cid, conversations_dir=convs_dir)
+    sync_to_sqlite(
+        cid,
+        res2["latest_model"],
+        res2,
+        attach_profile=False,
+        db_path=db_file,
+        conversations_dir=convs_dir,
+    )
+
+    with get_db_connection(db_file) as conn:
+        step_rows = conn.execute(
+            "SELECT step_index, cache_read_tokens, cache_savings_cost FROM steps WHERE conversation_id = ? ORDER BY step_index",
+            (cid,),
+        ).fetchall()
+        conv_row = conn.execute(
+            "SELECT cache_read_tokens, cache_savings_cost FROM conversations WHERE id = ?",
+            (cid,),
+        ).fetchone()
+        rollup_row = conn.execute(
+            "SELECT COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, COALESCE(SUM(cache_savings_cost), 0.0) AS cache_savings_cost FROM hourly_step_rollups WHERE conversation_id = ?",
+            (cid,),
+        ).fetchone()
+
+    assert [(r["step_index"], r["cache_read_tokens"]) for r in step_rows] == [
+        (1, 0),
+        (2, 40_000),
+        (3, 0),
+        (4, 50_000),
+    ]
+    sum_step_cached = sum(r["cache_read_tokens"] for r in step_rows)
+    sum_step_savings = sum(r["cache_savings_cost"] for r in step_rows)
+    assert conv_row["cache_read_tokens"] == sum_step_cached == 90_000
+    assert conv_row["cache_savings_cost"] == pytest.approx(sum_step_savings)
+    assert conv_row["cache_savings_cost"] > 0.0
+    assert rollup_row["cache_read_tokens"] == conv_row["cache_read_tokens"]
+    assert rollup_row["cache_savings_cost"] == pytest.approx(
+        conv_row["cache_savings_cost"]
+    )
+
+
+def test_sync_to_sqlite_two_step_stale_cache_and_model_fallback_cache_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verifies 2-step append-only invalidation and model-fallback recompute cache parity."""
+    monkeypatch.setattr(
+        "context_monitor.quota.discover_language_server_credentials",
+        lambda: (None, None),
+    )
+
+    db_file = tmp_path / "test_fallback_cache.db"
+    init_db(db_file)
+    convs_dir = tmp_path / "conversations"
+    convs_dir.mkdir(parents=True)
+
+    # Seed parent conversation with Gemini 4 Carbon (High)
+    parent_id = "11111111-1111-4111-8111-111111111111"
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, title, model_name, models_used, root_id, depth) VALUES (?, 'Parent', 'Gemini 4 Carbon (High)', 'Gemini 4 Carbon (High)', ?, 0)",
+            (parent_id, parent_id),
+        )
+        conn.commit()
+
+    # Subagent transcript with no explicit model (triggers parent inheritance fallback) and 2 initial steps
+    child_id = "22222222-2222-4222-8222-222222222222"
+    t_file = tmp_path / "child_transcript.jsonl"
+    lines_2 = [
+        {
+            "step_index": 1,
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "created_at": "2026-12-02T10:00:00Z",
+            "content": (
+                f"[Message] timestamp=2026-12-02T10:00:00Z sender={parent_id} "
+                "priority=MESSAGE_PRIORITY_HIGH content=You have just started. "
+                "Your assignment (recorded on the board as #1 for @worker):"
+            ),
+        },
+        {
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "created_at": "2026-12-02T10:00:05Z",
+            "content": "Done part 1",
+            "input_tokens": 10_000,
+            "cache_read_tokens": 40_000,
+            "output_tokens": 500,
+        },
+    ]
+    t_file.write_text("\n".join(json.dumps(x) for x in lines_2) + "\n", encoding="utf-8")
+
+    res1 = analyze_transcript(t_file, cid=child_id, conversations_dir=convs_dir)
+    assert res1["has_explicit_model"] is False
+    assert res1["parent_id"] == parent_id
+    sync_to_sqlite(
+        child_id,
+        res1["latest_model"],
+        res1,
+        attach_profile=False,
+        db_path=db_file,
+        conversations_dir=convs_dir,
+    )
+
+    # Model fallback inherited Gemini 4 Carbon (High): $3.80/M savings on 40k cached = $0.152
+    assert res1["cache_read_tokens"] == 40_000
+    assert res1["cache_savings_cost"] == pytest.approx(0.152, rel=1e-6)
+
+    # Simulate stale 2-step DB state and append step 3
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            "UPDATE steps SET cache_read_tokens = 0, cache_savings_cost = 0.0 WHERE conversation_id = ?",
+            (child_id,),
+        )
+        conn.commit()
+
+    lines_3 = lines_2 + [
+        {
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "created_at": "2026-12-02T10:00:10Z",
+            "content": "Done part 2",
+            "input_tokens": 5_000,
+            "cache_read_tokens": 50_000,
+            "output_tokens": 500,
+        }
+    ]
+    t_file.write_text("\n".join(json.dumps(x) for x in lines_3) + "\n", encoding="utf-8")
+    res2 = analyze_transcript(t_file, cid=child_id, conversations_dir=convs_dir)
+    sync_to_sqlite(
+        child_id,
+        res2["latest_model"],
+        res2,
+        attach_profile=False,
+        db_path=db_file,
+        conversations_dir=convs_dir,
+    )
+
+    with get_db_connection(db_file) as conn:
+        step_rows = conn.execute(
+            "SELECT step_index, cache_read_tokens, cache_savings_cost FROM steps WHERE conversation_id = ? ORDER BY step_index",
+            (child_id,),
+        ).fetchall()
+        conv_row = conn.execute(
+            "SELECT cache_read_tokens, cache_savings_cost FROM conversations WHERE id = ?",
+            (child_id,),
+        ).fetchone()
+
+    assert [(r["step_index"], r["cache_read_tokens"]) for r in step_rows] == [
+        (1, 0),
+        (2, 40_000),
+        (3, 50_000),
+    ]
+    assert conv_row["cache_read_tokens"] == 90_000
+    assert conv_row["cache_savings_cost"] == pytest.approx(0.342, rel=1e-6)
+
+
+
 
 
 

@@ -960,6 +960,8 @@ def analyze_transcript(
     total_billed_cost = cost_summary["billed_cost"]
     total_billed_input_tokens = int(cost_summary["billed_input_tokens"])
     total_billed_output_tokens = int(cost_summary["billed_output_tokens"])
+    total_cache_read_tokens = int(cost_summary["cache_read_tokens"])
+    total_cache_savings_cost = float(cost_summary["cache_savings_cost"])
     running_ctx = int(cost_summary["active_context_tokens"])
 
     billed_tokens = total_billed_input_tokens + total_billed_output_tokens
@@ -1036,6 +1038,8 @@ def analyze_transcript(
         "billed_cost": total_billed_cost,
         "billed_input_tokens": total_billed_input_tokens,
         "billed_output_tokens": total_billed_output_tokens,
+        "cache_read_tokens": total_cache_read_tokens,
+        "cache_savings_cost": total_cache_savings_cost,
         "latest_model": cur_model,
         "models_used": models_used,
         "model_transitions": model_transitions,
@@ -1120,11 +1124,11 @@ def sync_to_sqlite(
                         ).fetchone()
 
                         last_step_row = cur.execute(
-                            "SELECT step_index, est_tokens, model_name FROM steps WHERE conversation_id = ? AND step_index = ?",
+                            "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? AND step_index = ?",
                             (cid, prev_max_step),
                         ).fetchone()
                         first_step_row = cur.execute(
-                            "SELECT step_index, est_tokens, model_name FROM steps WHERE conversation_id = ? ORDER BY step_index ASC LIMIT 1",
+                            "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? ORDER BY step_index ASC LIMIT 1",
                             (cid,),
                         ).fetchone()
 
@@ -1157,6 +1161,8 @@ def sync_to_sqlite(
                                 or ""
                             )
                             != (last_step_row[2] or "")
+                            or int(curr_steps_le[-1].get("cache_read_tokens") or 0)
+                            != int(last_step_row[3] or 0)
                             or not first_step_row
                             or curr_steps_le[0]["step_index"] != first_step_row[0]
                             or curr_steps_le[0]["est_tokens"] != first_step_row[1]
@@ -1167,11 +1173,13 @@ def sync_to_sqlite(
                                 or ""
                             )
                             != (first_step_row[2] or "")
+                            or int(curr_steps_le[0].get("cache_read_tokens") or 0)
+                            != int(first_step_row[3] or 0)
                         ):
                             steps_match = False
                         elif len(curr_steps_le) > 2:
                             existing_step_models = cur.execute(
-                                "SELECT step_index, model_name FROM steps WHERE conversation_id = ? ORDER BY step_index ASC",
+                                "SELECT step_index, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? ORDER BY step_index ASC",
                                 (cid,),
                             ).fetchall()
                             if len(existing_step_models) != len(curr_steps_le) or any(
@@ -1180,6 +1188,7 @@ def sync_to_sqlite(
                                     s.get("model_name", fallback_step_model) or ""
                                 )
                                 != (r[1] or "")
+                                or int(s.get("cache_read_tokens") or 0) != int(r[2] or 0)
                                 for s, r in zip(curr_steps_le, existing_step_models)
                             ):
                                 steps_match = False
@@ -1354,6 +1363,8 @@ def sync_to_sqlite(
                         analysis["billed_cost"] = recomputed["billed_cost"]
                         analysis["billed_input_tokens"] = recomputed["billed_input_tokens"]
                         analysis["billed_output_tokens"] = recomputed["billed_output_tokens"]
+                        analysis["cache_read_tokens"] = recomputed["cache_read_tokens"]
+                        analysis["cache_savings_cost"] = recomputed["cache_savings_cost"]
                         analysis["active_context_tokens"] = recomputed["active_context_tokens"]
                         is_append_only = False
                     else:
@@ -1426,6 +1437,8 @@ def sync_to_sqlite(
                             analysis["billed_cost"] = recomputed["billed_cost"]
                             analysis["billed_input_tokens"] = recomputed["billed_input_tokens"]
                             analysis["billed_output_tokens"] = recomputed["billed_output_tokens"]
+                            analysis["cache_read_tokens"] = recomputed["cache_read_tokens"]
+                            analysis["cache_savings_cost"] = recomputed["cache_savings_cost"]
                             analysis["active_context_tokens"] = recomputed["active_context_tokens"]
                             is_append_only = False
 
@@ -1537,11 +1550,11 @@ def sync_to_sqlite(
                         id, title, project, model_name, models_used, created_at, updated_at, total_steps, total_characters, total_tokens,
                         duration_seconds, active_agent_seconds, active_pairing_seconds, thinking_tokens,
                         user_prompts, tool_calls_count, redundant_file_reads, lines_written, lines_edited, failed_tool_calls,
-                        billed_cost, billed_input_tokens, billed_output_tokens,
+                        billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost,
                         parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
                         compaction_count, pruned_tokens
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
                         project = CASE
@@ -1567,6 +1580,8 @@ def sync_to_sqlite(
                         billed_cost = excluded.billed_cost,
                         billed_input_tokens = excluded.billed_input_tokens,
                         billed_output_tokens = excluded.billed_output_tokens,
+                        cache_read_tokens = excluded.cache_read_tokens,
+                        cache_savings_cost = excluded.cache_savings_cost,
                         parent_id = excluded.parent_id,
                         root_id = excluded.root_id,
                         depth = excluded.depth,
@@ -1600,6 +1615,8 @@ def sync_to_sqlite(
                         analysis.get("billed_cost", 0.0),
                         analysis.get("billed_input_tokens", 0),
                         analysis.get("billed_output_tokens", 0),
+                        int(analysis.get("cache_read_tokens", 0) or 0),
+                        float(analysis.get("cache_savings_cost", 0.0) or 0.0),
                         parent_id,
                         root_id,
                         depth,
@@ -1656,6 +1673,8 @@ def sync_to_sqlite(
                                 s.get("billed_cost", 0.0),
                                 s.get("billed_input_tokens", 0),
                                 s.get("billed_output_tokens", 0),
+                                int(s.get("cache_read_tokens", 0) or 0),
+                                float(s.get("cache_savings_cost", 0.0) or 0.0),
                             )
                             for s in steps_to_insert
                         ]
@@ -1664,9 +1683,9 @@ def sync_to_sqlite(
                             INSERT INTO steps (
                                 conversation_id, step_index, created_at, source, step_type, category, activity,
                                 tool_or_source, characters, est_tokens, thinking_tokens, phase, model_name, detail,
-                                billed_cost, billed_input_tokens, billed_output_tokens
+                                billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost
                             )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                             step_params,
                         )
@@ -1758,6 +1777,8 @@ def sync_to_sqlite(
                             s.get("billed_cost", 0.0),
                             s.get("billed_input_tokens", 0),
                             s.get("billed_output_tokens", 0),
+                            int(s.get("cache_read_tokens", 0) or 0),
+                            float(s.get("cache_savings_cost", 0.0) or 0.0),
                         )
                         for s in curr_steps
                     ]
@@ -1766,9 +1787,9 @@ def sync_to_sqlite(
                         INSERT INTO steps (
                             conversation_id, step_index, created_at, source, step_type, category, activity,
                             tool_or_source, characters, est_tokens, thinking_tokens, phase, model_name, detail,
-                            billed_cost, billed_input_tokens, billed_output_tokens
+                            billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(conversation_id, step_index) DO UPDATE SET
                             characters = excluded.characters,
                             est_tokens = excluded.est_tokens,
@@ -1778,7 +1799,9 @@ def sync_to_sqlite(
                             detail = excluded.detail,
                             billed_cost = excluded.billed_cost,
                             billed_input_tokens = excluded.billed_input_tokens,
-                            billed_output_tokens = excluded.billed_output_tokens
+                            billed_output_tokens = excluded.billed_output_tokens,
+                            cache_read_tokens = excluded.cache_read_tokens,
+                            cache_savings_cost = excluded.cache_savings_cost
                     """,
                         step_params,
                     )

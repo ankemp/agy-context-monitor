@@ -277,9 +277,19 @@ def test_backfill_links_swarm_coordinator_and_workers(tmp_path: Path):
             assert w["billed_input_tokens"] == 50000
             assert w["billed_output_tokens"] == 1000
             assert w["billed_cost"] == pytest.approx(expected_worker_cost, abs=1e-6)
+            assert w["cache_read_tokens"] == 10000
+            assert w["cache_savings_cost"] == pytest.approx(0.01425, abs=1e-6)
+            assert w["cache_savings_cost"] > 0
+
+            step_rows = conn.execute(
+                "SELECT step_index, cache_read_tokens, cache_savings_cost FROM steps WHERE conversation_id = ? ORDER BY step_index",
+                (wid,),
+            ).fetchall()
+            assert [r["cache_read_tokens"] for r in step_rows] == [0, 0, 10000]
+            assert step_rows[2]["cache_savings_cost"] == pytest.approx(0.01425, abs=1e-6)
 
             rollup = conn.execute(
-                "SELECT hour_key, step_count, billed_tokens, billed_cost FROM hourly_step_rollups WHERE conversation_id = ?",
+                "SELECT hour_key, step_count, billed_tokens, billed_cost, billed_input_tokens, cache_read_tokens, cache_savings_cost FROM hourly_step_rollups WHERE conversation_id = ?",
                 (wid,),
             ).fetchone()
             assert rollup is not None
@@ -289,6 +299,9 @@ def test_backfill_links_swarm_coordinator_and_workers(tmp_path: Path):
             assert rollup["billed_cost"] == pytest.approx(
                 expected_worker_cost, abs=1e-6
             )
+            assert rollup["billed_input_tokens"] == 50000
+            assert rollup["cache_read_tokens"] == 10000
+            assert rollup["cache_savings_cost"] == pytest.approx(0.01425, abs=1e-6)
 
 
 def test_backfill_missing_only_ingests_missing_workers_and_updates_coordinator(

@@ -868,6 +868,8 @@ def parse_conversation(
     total_billed_cost = cost_summary["billed_cost"]
     total_billed_input_tokens = int(cost_summary["billed_input_tokens"])
     total_billed_output_tokens = int(cost_summary["billed_output_tokens"])
+    total_cache_read_tokens = int(cost_summary["cache_read_tokens"])
+    total_cache_savings_cost = float(cost_summary["cache_savings_cost"])
     running_ctx = int(cost_summary["active_context_tokens"])
     compaction_count = int(cost_summary["compaction_count"])
     pruned_tokens = int(cost_summary["pruned_tokens"])
@@ -928,6 +930,8 @@ def parse_conversation(
             "billed_cost": total_billed_cost,
             "billed_input_tokens": total_billed_input_tokens,
             "billed_output_tokens": total_billed_output_tokens,
+            "cache_read_tokens": total_cache_read_tokens,
+            "cache_savings_cost": total_cache_savings_cost,
             "parent_id": detected_parent_id,
             "subagent_role": detected_subagent_role,
             "subagent_type": detected_subagent_type,
@@ -949,6 +953,8 @@ def _recompute_conv_costs(data: dict, active_model: str) -> None:
     conv["billed_cost"] = metrics["billed_cost"]
     conv["billed_input_tokens"] = metrics["billed_input_tokens"]
     conv["billed_output_tokens"] = metrics["billed_output_tokens"]
+    conv["cache_read_tokens"] = metrics["cache_read_tokens"]
+    conv["cache_savings_cost"] = metrics["cache_savings_cost"]
     conv["active_context_tokens"] = metrics["active_context_tokens"]
     conv["compaction_count"] = metrics["compaction_count"]
     conv["pruned_tokens"] = metrics["pruned_tokens"]
@@ -1559,11 +1565,11 @@ def run_backfill(
                         id, title, project, model_name, models_used, created_at, updated_at, total_steps, total_characters, total_tokens,
                         duration_seconds, active_agent_seconds, active_pairing_seconds, thinking_tokens,
                         user_prompts, tool_calls_count, redundant_file_reads, lines_written, lines_edited, failed_tool_calls,
-                        billed_cost, billed_input_tokens, billed_output_tokens,
+                        billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost,
                         parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
                         compaction_count, pruned_tokens
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
                         project = excluded.project,
@@ -1587,6 +1593,8 @@ def run_backfill(
                         billed_cost = excluded.billed_cost,
                         billed_input_tokens = excluded.billed_input_tokens,
                         billed_output_tokens = excluded.billed_output_tokens,
+                        cache_read_tokens = excluded.cache_read_tokens,
+                        cache_savings_cost = excluded.cache_savings_cost,
                         parent_id = excluded.parent_id,
                         root_id = excluded.root_id,
                         depth = excluded.depth,
@@ -1620,6 +1628,8 @@ def run_backfill(
                         conv.get("billed_cost", 0.0),
                         conv.get("billed_input_tokens", 0),
                         conv.get("billed_output_tokens", 0),
+                        int(conv.get("cache_read_tokens", 0) or 0),
+                        float(conv.get("cache_savings_cost", 0.0) or 0.0),
                         conv["parent_id"],
                         conv["root_id"],
                         conv["depth"],
@@ -1655,11 +1665,11 @@ def run_backfill(
                     INSERT INTO steps (
                         conversation_id, step_index, created_at, source, step_type, category, activity,
                         tool_or_source, characters, est_tokens, thinking_tokens, phase, model_name, detail,
-                        billed_cost, billed_input_tokens, billed_output_tokens
+                        billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost
                     )
                     VALUES (:conversation_id, :step_index, :created_at, :source, :step_type, :category, :activity,
                             :tool_or_source, :characters, :est_tokens, :thinking_tokens, :phase, :model_name, :detail,
-                            :billed_cost, :billed_input_tokens, :billed_output_tokens)
+                            :billed_cost, :billed_input_tokens, :billed_output_tokens, :cache_read_tokens, :cache_savings_cost)
                     ON CONFLICT(conversation_id, step_index) DO UPDATE SET
                         created_at = excluded.created_at,
                         source = excluded.source,
@@ -1675,7 +1685,9 @@ def run_backfill(
                         detail = excluded.detail,
                         billed_cost = excluded.billed_cost,
                         billed_input_tokens = excluded.billed_input_tokens,
-                        billed_output_tokens = excluded.billed_output_tokens
+                        billed_output_tokens = excluded.billed_output_tokens,
+                        cache_read_tokens = excluded.cache_read_tokens,
+                        cache_savings_cost = excluded.cache_savings_cost
                 """,
                     steps,
                 )
