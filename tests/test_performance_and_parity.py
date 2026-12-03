@@ -2,6 +2,8 @@ import sqlite3
 import json
 from datetime import datetime, timezone
 
+import pytest
+
 from context_monitor.db import get_db_connection, init_db
 from context_monitor.dashboard import api_routes
 from context_monitor.dashboard.server import get_cached_api_response, _API_CACHE
@@ -1774,6 +1776,82 @@ def test_hourly_model_rollups_sync_and_upgrade(tmp_path):
     ensure_rollups_synced(SpyConn(conn))
     assert not any("steps" in q.lower() for q in executed)
     conn.close()
+
+
+def test_hourly_step_rollups_aggregate_and_detect_cache_drift(tmp_path):
+    from context_monitor.db import (
+        _stats_differ,
+        ensure_rollups_synced,
+        invalidate_rollups_sync_cache,
+        refresh_conversation_rollups,
+    )
+
+    # Existing 6-arg callers of _stats_differ must remain compatible
+    assert not _stats_differ(1, 500, 0.10, 1, 500, 0.10)
+    assert _stats_differ(1, 500, 0.10, 2, 500, 0.10)
+
+    db_file = tmp_path / "rollup_cache.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    try:
+        conn.execute(
+            "INSERT INTO conversations (id, model_name, created_at) VALUES ('c1', 'Gemini 4 Carbon', '2026-12-02T10:00:00Z')"
+        )
+        conn.execute(
+            """INSERT INTO steps (conversation_id, step_index, created_at, est_tokens, billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost)
+               VALUES ('c1', 1, '2026-12-02T10:05:00Z', 500, 0.10, 100000, 1000, 80000, 0.304)"""
+        )
+        conn.commit()
+        refresh_conversation_rollups(conn, "c1")
+
+        row = conn.execute(
+            "SELECT billed_input_tokens, cache_read_tokens, cache_savings_cost FROM hourly_step_rollups WHERE conversation_id = 'c1'"
+        ).fetchone()
+        assert row["billed_input_tokens"] == 100000
+        assert row["cache_read_tokens"] == 80000
+        assert row["cache_savings_cost"] == pytest.approx(0.304, rel=1e-6)
+
+        # Mutate only cache_read_tokens/cache_savings_cost on step; ensure_rollups_synced must detect drift
+        conn.execute(
+            "UPDATE steps SET cache_read_tokens = 90000, cache_savings_cost = 0.342 WHERE conversation_id = 'c1'"
+        )
+        conn.commit()
+        invalidate_rollups_sync_cache()
+        ensure_rollups_synced(conn)
+
+        row2 = conn.execute(
+            "SELECT cache_read_tokens, cache_savings_cost FROM hourly_step_rollups WHERE conversation_id = 'c1'"
+        ).fetchone()
+        assert row2["cache_read_tokens"] == 90000
+        assert row2["cache_savings_cost"] == pytest.approx(0.342, rel=1e-6)
+
+        # Large-DB (> MAX_ID_FULL_SYNC_THRESHOLD) latest-conversation path must also detect cache/billed_input_tokens drift
+        conn.execute(
+            "INSERT INTO conversations (id, model_name, created_at) VALUES ('c_large', 'Gemini 4 Carbon', '2026-12-02T11:00:00Z')"
+        )
+        conn.execute(
+            """INSERT INTO steps (id, conversation_id, step_index, created_at, est_tokens, billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost)
+               VALUES (6000, 'c_large', 1, '2026-12-02T11:05:00Z', 500, 0.10, 100000, 1000, 50000, 0.19)"""
+        )
+        conn.commit()
+        refresh_conversation_rollups(conn, "c_large")
+
+        conn.execute(
+            "UPDATE steps SET billed_input_tokens = 120000, cache_read_tokens = 70000, cache_savings_cost = 0.266 WHERE id = 6000"
+        )
+        conn.commit()
+        invalidate_rollups_sync_cache()
+        ensure_rollups_synced(conn)
+
+        row_large = conn.execute(
+            "SELECT billed_input_tokens, cache_read_tokens, cache_savings_cost FROM hourly_step_rollups WHERE conversation_id = 'c_large'"
+        ).fetchone()
+        assert row_large["billed_input_tokens"] == 120000
+        assert row_large["cache_read_tokens"] == 70000
+        assert row_large["cache_savings_cost"] == pytest.approx(0.266, rel=1e-6)
+    finally:
+        conn.close()
+
 
 
 

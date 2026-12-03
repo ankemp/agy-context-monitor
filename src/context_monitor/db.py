@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     billed_cost REAL DEFAULT 0.0,
     billed_input_tokens INTEGER DEFAULT 0,
     billed_output_tokens INTEGER DEFAULT 0,
+    cache_read_tokens INTEGER DEFAULT 0,
+    cache_savings_cost REAL DEFAULT 0.0,
     parent_id TEXT,
     root_id TEXT,
     depth INTEGER DEFAULT 0,
@@ -95,6 +97,8 @@ CREATE TABLE IF NOT EXISTS steps (
     billed_cost REAL DEFAULT 0.0,
     billed_input_tokens INTEGER DEFAULT 0,
     billed_output_tokens INTEGER DEFAULT 0,
+    cache_read_tokens INTEGER DEFAULT 0,
+    cache_savings_cost REAL DEFAULT 0.0,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
     UNIQUE(conversation_id, step_index)
 );
@@ -157,6 +161,9 @@ CREATE TABLE IF NOT EXISTS hourly_step_rollups (
     est_tokens INTEGER DEFAULT 0,
     billed_tokens INTEGER DEFAULT 0,
     billed_cost REAL DEFAULT 0.0,
+    billed_input_tokens INTEGER DEFAULT 0,
+    cache_read_tokens INTEGER DEFAULT 0,
+    cache_savings_cost REAL DEFAULT 0.0,
     PRIMARY KEY (hour_key, conversation_id)
 );
 
@@ -280,15 +287,31 @@ def init_db(db_or_conn: Path | str | sqlite3.Connection | None = None):
             _init_db_conn(conn)
 
 
+def _add_missing_columns(
+    conn: sqlite3.Connection,
+    cur: sqlite3.Cursor,
+    table: str,
+    columns: list[tuple[str, str]],
+) -> bool:
+    """Adds missing columns to an existing table; returns True if any column was added."""
+    existing = {c[1] for c in cur.execute(f"PRAGMA table_info({table})").fetchall()}
+    migrated = False
+    for col, ctype in columns:
+        if col not in existing:
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ctype};")
+                migrated = True
+            except Exception:
+                pass
+    return migrated
+
+
 def _init_db_conn(conn: sqlite3.Connection) -> None:
     """Executes schema initialization and migrations on the provided connection."""
     conn.executescript(TABLES_SQL)
     cur = conn.cursor()
 
     # Conversations column migrations
-    conv_cols = [
-        c[1] for c in cur.execute("PRAGMA table_info(conversations)").fetchall()
-    ]
     conv_new_cols = [
         ("project", "TEXT"),
         ("created_at", "TEXT"),
@@ -309,6 +332,8 @@ def _init_db_conn(conn: sqlite3.Connection) -> None:
         ("billed_cost", "REAL DEFAULT 0.0"),
         ("billed_input_tokens", "INTEGER DEFAULT 0"),
         ("billed_output_tokens", "INTEGER DEFAULT 0"),
+        ("cache_read_tokens", "INTEGER DEFAULT 0"),
+        ("cache_savings_cost", "REAL DEFAULT 0.0"),
         ("parent_id", "TEXT"),
         ("root_id", "TEXT"),
         ("depth", "INTEGER DEFAULT 0"),
@@ -319,15 +344,9 @@ def _init_db_conn(conn: sqlite3.Connection) -> None:
         ("pruned_tokens", "INTEGER DEFAULT 0"),
         ("models_used", "TEXT"),
     ]
-    for col, ctype in conv_new_cols:
-        if col not in conv_cols:
-            try:
-                conn.execute(f"ALTER TABLE conversations ADD COLUMN {col} {ctype};")
-            except Exception:
-                pass
+    _add_missing_columns(conn, cur, "conversations", conv_new_cols)
 
     # Steps column migrations
-    step_cols = [c[1] for c in cur.execute("PRAGMA table_info(steps)").fetchall()]
     step_new_cols = [
         ("thinking_tokens", "INTEGER DEFAULT 0"),
         ("phase", "TEXT"),
@@ -335,30 +354,16 @@ def _init_db_conn(conn: sqlite3.Connection) -> None:
         ("billed_cost", "REAL DEFAULT 0.0"),
         ("billed_input_tokens", "INTEGER DEFAULT 0"),
         ("billed_output_tokens", "INTEGER DEFAULT 0"),
+        ("cache_read_tokens", "INTEGER DEFAULT 0"),
+        ("cache_savings_cost", "REAL DEFAULT 0.0"),
     ]
-    for col, ctype in step_new_cols:
-        if col not in step_cols:
-            try:
-                conn.execute(f"ALTER TABLE steps ADD COLUMN {col} {ctype};")
-            except Exception:
-                pass
+    _add_missing_columns(conn, cur, "steps", step_new_cols)
 
     # Tool executions column migrations
-    tool_cols = [
-        c[1] for c in cur.execute("PRAGMA table_info(tool_executions)").fetchall()
-    ]
     tool_new_cols = [("mcp_server", "TEXT"), ("mcp_tool", "TEXT")]
-    for col, ctype in tool_new_cols:
-        if col not in tool_cols:
-            try:
-                conn.execute(f"ALTER TABLE tool_executions ADD COLUMN {col} {ctype};")
-            except Exception:
-                pass
+    _add_missing_columns(conn, cur, "tool_executions", tool_new_cols)
 
     # Quota state column migrations
-    quota_cols = [
-        c[1] for c in cur.execute("PRAGMA table_info(quota_state)").fetchall()
-    ]
     quota_new_cols = [
         ("group_name", "TEXT NOT NULL DEFAULT ''"),
         ("window", "TEXT NOT NULL DEFAULT ''"),
@@ -367,12 +372,17 @@ def _init_db_conn(conn: sqlite3.Connection) -> None:
         ("calibrated_capacity", "REAL NOT NULL DEFAULT 0.0"),
         ("fetched_at", "TEXT NOT NULL DEFAULT ''"),
     ]
-    for col, ctype in quota_new_cols:
-        if col not in quota_cols:
-            try:
-                conn.execute(f"ALTER TABLE quota_state ADD COLUMN {col} {ctype};")
-            except Exception:
-                pass
+    _add_missing_columns(conn, cur, "quota_state", quota_new_cols)
+
+    # Hourly step rollups column migrations
+    rollup_new_cols = [
+        ("billed_input_tokens", "INTEGER DEFAULT 0"),
+        ("cache_read_tokens", "INTEGER DEFAULT 0"),
+        ("cache_savings_cost", "REAL DEFAULT 0.0"),
+    ]
+    rollup_migrated = _add_missing_columns(
+        conn, cur, "hourly_step_rollups", rollup_new_cols
+    )
 
     # Backfill any steps with NULL model_name from parent conversation
     try:
@@ -452,7 +462,7 @@ def _init_db_conn(conn: sqlite3.Connection) -> None:
 
     # Ensure hourly_step_rollups is in sync with steps
     try:
-        ensure_rollups_synced(conn)
+        ensure_rollups_synced(conn, force=rollup_migrated)
     except Exception:
         pass
 
@@ -1005,19 +1015,27 @@ def _rebuild_hourly_model_rollups(conn: sqlite3.Connection) -> None:
     _populate_hourly_model_rollups(conn)
 
 
-def refresh_conversation_rollups(
-    conn: sqlite3.Connection, conversation_id: str
+def _populate_hourly_step_rollups(
+    conn: sqlite3.Connection, conversation_id: str | None = None
 ) -> None:
-    """Recomputes and updates hourly rollup tables for a specific conversation."""
-    was_in_transaction = getattr(conn, "in_transaction", False)
+    """Deletes and recomputes hourly_step_rollups for all rows or one conversation."""
+    where_filter = "created_at IS NOT NULL AND created_at != ''"
+    params: tuple[Any, ...] = ()
+    if conversation_id is not None:
+        conn.execute(
+            "DELETE FROM hourly_step_rollups WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        where_filter = f"conversation_id = ? AND {where_filter}"
+        params = (conversation_id,)
+    else:
+        conn.execute("DELETE FROM hourly_step_rollups")
+
     conn.execute(
-        "DELETE FROM hourly_step_rollups WHERE conversation_id = ?",
-        (conversation_id,),
-    )
-    conn.execute(
-        """
+        f"""
         INSERT INTO hourly_step_rollups (
-            hour_key, conversation_id, step_count, est_tokens, billed_tokens, billed_cost
+            hour_key, conversation_id, step_count, est_tokens, billed_tokens, billed_cost,
+            billed_input_tokens, cache_read_tokens, cache_savings_cost
         )
         SELECT 
             substr(replace(created_at, ' ', 'T'), 1, 13) AS hour_key,
@@ -1025,13 +1043,24 @@ def refresh_conversation_rollups(
             COUNT(*) AS step_count,
             COALESCE(SUM(est_tokens), 0) AS est_tokens,
             COALESCE(SUM(COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)), 0) AS billed_tokens,
-            COALESCE(SUM(COALESCE(billed_cost, 0.0)), 0.0) AS billed_cost
+            COALESCE(SUM(COALESCE(billed_cost, 0.0)), 0.0) AS billed_cost,
+            COALESCE(SUM(COALESCE(billed_input_tokens, 0)), 0) AS billed_input_tokens,
+            COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0) AS cache_read_tokens,
+            COALESCE(SUM(COALESCE(cache_savings_cost, 0.0)), 0.0) AS cache_savings_cost
         FROM steps
-        WHERE conversation_id = ? AND created_at IS NOT NULL AND created_at != ''
+        WHERE {where_filter}
         GROUP BY hour_key, conversation_id
         """,
-        (conversation_id,),
+        params,
     )
+
+
+def refresh_conversation_rollups(
+    conn: sqlite3.Connection, conversation_id: str
+) -> None:
+    """Recomputes and updates hourly rollup tables for a specific conversation."""
+    was_in_transaction = getattr(conn, "in_transaction", False)
+    _populate_hourly_step_rollups(conn, conversation_id)
     _populate_hourly_model_rollups(conn, conversation_id)
     if not was_in_transaction:
         conn.commit()
@@ -1063,24 +1092,7 @@ def invalidate_rollups_sync_cache() -> None:
 
 def _rebuild_hourly_rollups(conn: sqlite3.Connection) -> None:
     was_in_transaction = getattr(conn, "in_transaction", False)
-    conn.execute("DELETE FROM hourly_step_rollups")
-    conn.execute(
-        """
-        INSERT INTO hourly_step_rollups (
-            hour_key, conversation_id, step_count, est_tokens, billed_tokens, billed_cost
-        )
-        SELECT 
-            substr(replace(created_at, ' ', 'T'), 1, 13) AS hour_key,
-            conversation_id,
-            COUNT(*) AS step_count,
-            COALESCE(SUM(est_tokens), 0) AS est_tokens,
-            COALESCE(SUM(COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)), 0) AS billed_tokens,
-            COALESCE(SUM(COALESCE(billed_cost, 0.0)), 0.0) AS billed_cost
-        FROM steps
-        WHERE created_at IS NOT NULL AND created_at != ''
-        GROUP BY hour_key, conversation_id
-        """
-    )
+    _populate_hourly_step_rollups(conn)
     _rebuild_hourly_model_rollups(conn)
     if not was_in_transaction:
         conn.commit()
@@ -1120,13 +1132,68 @@ def _stats_differ(
     rollup_cnt: int,
     rollup_tokens: int,
     rollup_cost: float,
+    step_billed_in: int = 0,
+    step_cache_read: int = 0,
+    step_cache_savings: float = 0.0,
+    rollup_billed_in: int = 0,
+    rollup_cache_read: int = 0,
+    rollup_cache_savings: float = 0.0,
 ) -> bool:
     """Returns True if aggregate step stats differ from hourly rollup stats."""
     return (
         step_cnt != rollup_cnt
         or step_tokens != rollup_tokens
         or abs(step_cost - rollup_cost) > 1e-4
+        or step_billed_in != rollup_billed_in
+        or step_cache_read != rollup_cache_read
+        or abs(step_cache_savings - rollup_cache_savings) > 1e-4
     )
+
+
+def _query_rollup_sync_stats(
+    cur: sqlite3.Cursor, conversation_id: str | None = None
+) -> tuple[tuple[int, int, float, int, int, float], tuple[int, int, float, int, int, float]]:
+    """Queries aggregate step and rollup stats globally or for one conversation."""
+    step_where = "created_at IS NOT NULL AND created_at != ''"
+    rollup_where = ""
+    params: tuple[Any, ...] = ()
+    if conversation_id is not None:
+        step_where = f"conversation_id = ? AND {step_where}"
+        rollup_where = "WHERE conversation_id = ?"
+        params = (conversation_id,)
+
+    step_stats = cur.execute(
+        f"""
+        SELECT 
+            COUNT(*), 
+            COALESCE(SUM(est_tokens), 0), 
+            COALESCE(SUM(COALESCE(billed_cost, 0.0)), 0.0),
+            COALESCE(SUM(COALESCE(billed_input_tokens, 0)), 0),
+            COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
+            COALESCE(SUM(COALESCE(cache_savings_cost, 0.0)), 0.0)
+        FROM steps 
+        WHERE {step_where}
+        """,
+        params,
+    ).fetchone()
+    rollup_stats = cur.execute(
+        f"""
+        SELECT 
+            COALESCE(SUM(step_count), 0), 
+            COALESCE(SUM(est_tokens), 0), 
+            COALESCE(SUM(billed_cost), 0.0),
+            COALESCE(SUM(COALESCE(billed_input_tokens, 0)), 0),
+            COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
+            COALESCE(SUM(COALESCE(cache_savings_cost, 0.0)), 0.0)
+        FROM hourly_step_rollups
+        {rollup_where}
+        """,
+        params,
+    ).fetchone()
+
+    s_vals = tuple(step_stats) if step_stats else (0, 0, 0.0, 0, 0, 0.0)
+    r_vals = tuple(rollup_stats) if rollup_stats else (0, 0, 0.0, 0, 0, 0.0)
+    return s_vals, r_vals  # type: ignore[return-value]
 
 
 def _ensure_model_rollups_populated(
@@ -1199,35 +1266,24 @@ def ensure_rollups_synced(conn: sqlite3.Connection, force: bool = False) -> None
 
         if max_id <= MAX_ID_FULL_SYNC_THRESHOLD:
             # Small databases / unit tests: run full steps vs hourly_step_rollups comparison
-            step_stats = cur.execute(
-                """
-                SELECT 
-                    COUNT(*), 
-                    COALESCE(SUM(est_tokens), 0), 
-                    COALESCE(SUM(COALESCE(billed_cost, 0.0)), 0.0)
-                FROM steps 
-                WHERE created_at IS NOT NULL AND created_at != ''
-                """
-            ).fetchone()
-            step_cnt = step_stats[0] if step_stats else 0
-            step_tokens = step_stats[1] if step_stats else 0
-            step_cost = step_stats[2] if step_stats else 0.0
-
-            rollup_stats = cur.execute(
-                """
-                SELECT 
-                    COALESCE(SUM(step_count), 0), 
-                    COALESCE(SUM(est_tokens), 0), 
-                    COALESCE(SUM(billed_cost), 0.0)
-                FROM hourly_step_rollups
-                """
-            ).fetchone()
-            rollup_cnt = rollup_stats[0] if rollup_stats else 0
-            rollup_tokens = rollup_stats[1] if rollup_stats else 0
-            rollup_cost = rollup_stats[2] if rollup_stats else 0.0
+            (
+                (step_cnt, step_tokens, step_cost, step_billed_in, step_cache_read, step_cache_savings),
+                (rollup_cnt, rollup_tokens, rollup_cost, rollup_billed_in, rollup_cache_read, rollup_cache_savings),
+            ) = _query_rollup_sync_stats(cur)
 
             if _stats_differ(
-                step_cnt, step_tokens, step_cost, rollup_cnt, rollup_tokens, rollup_cost
+                step_cnt,
+                step_tokens,
+                step_cost,
+                rollup_cnt,
+                rollup_tokens,
+                rollup_cost,
+                step_billed_in,
+                step_cache_read,
+                step_cache_savings,
+                rollup_billed_in,
+                rollup_cache_read,
+                rollup_cache_savings,
             ):
                 _rebuild_hourly_rollups(conn)
 
@@ -1240,35 +1296,10 @@ def ensure_rollups_synced(conn: sqlite3.Connection, force: bool = False) -> None
             ).fetchone()
             if row:
                 latest_cid = row[0]
-                conv_step_stats = cur.execute(
-                    """
-                    SELECT 
-                        COUNT(*), 
-                        COALESCE(SUM(est_tokens), 0), 
-                        COALESCE(SUM(COALESCE(billed_cost, 0.0)), 0.0)
-                    FROM steps 
-                    WHERE conversation_id = ? AND created_at IS NOT NULL AND created_at != ''
-                    """,
-                    (latest_cid,),
-                ).fetchone()
-                c_step_cnt = conv_step_stats[0] if conv_step_stats else 0
-                c_step_tokens = conv_step_stats[1] if conv_step_stats else 0
-                c_step_cost = conv_step_stats[2] if conv_step_stats else 0.0
-
-                conv_rollup_stats = cur.execute(
-                    """
-                    SELECT 
-                        COALESCE(SUM(step_count), 0), 
-                        COALESCE(SUM(est_tokens), 0), 
-                        COALESCE(SUM(billed_cost), 0.0)
-                    FROM hourly_step_rollups
-                    WHERE conversation_id = ?
-                    """,
-                    (latest_cid,),
-                ).fetchone()
-                c_rollup_cnt = conv_rollup_stats[0] if conv_rollup_stats else 0
-                c_rollup_tokens = conv_rollup_stats[1] if conv_rollup_stats else 0
-                c_rollup_cost = conv_rollup_stats[2] if conv_rollup_stats else 0.0
+                (
+                    (c_step_cnt, c_step_tokens, c_step_cost, c_step_billed_in, c_step_cache_read, c_step_cache_savings),
+                    (c_rollup_cnt, c_rollup_tokens, c_rollup_cost, c_rollup_billed_in, c_rollup_cache_read, c_rollup_cache_savings),
+                ) = _query_rollup_sync_stats(cur, latest_cid)
 
                 if _stats_differ(
                     c_step_cnt,
@@ -1277,6 +1308,12 @@ def ensure_rollups_synced(conn: sqlite3.Connection, force: bool = False) -> None
                     c_rollup_cnt,
                     c_rollup_tokens,
                     c_rollup_cost,
+                    c_step_billed_in,
+                    c_step_cache_read,
+                    c_step_cache_savings,
+                    c_rollup_billed_in,
+                    c_rollup_cache_read,
+                    c_rollup_cache_savings,
                 ):
                     refresh_conversation_rollups(conn, latest_cid)
 

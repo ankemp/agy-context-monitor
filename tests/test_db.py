@@ -508,5 +508,42 @@ def test_db_default_path_resolved_at_call_time(tmp_path, monkeypatch):
     conn.close()
 
 
+def test_cache_columns_created_and_migrated_on_legacy_db(tmp_path):
+    db_file = tmp_path / "legacy_cache.db"
+    conn = sqlite3.connect(db_file)
+    conn.executescript("""
+        CREATE TABLE conversations (id TEXT PRIMARY KEY, model_name TEXT, billed_cost REAL DEFAULT 0.0, billed_input_tokens INTEGER DEFAULT 0, billed_output_tokens INTEGER DEFAULT 0);
+        CREATE TABLE steps (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT, step_index INTEGER, created_at TEXT, est_tokens INTEGER DEFAULT 0, billed_cost REAL DEFAULT 0.0, billed_input_tokens INTEGER DEFAULT 0, billed_output_tokens INTEGER DEFAULT 0);
+        CREATE TABLE hourly_step_rollups (hour_key TEXT NOT NULL, conversation_id TEXT NOT NULL, step_count INTEGER DEFAULT 0, est_tokens INTEGER DEFAULT 0, billed_tokens INTEGER DEFAULT 0, billed_cost REAL DEFAULT 0.0, PRIMARY KEY (hour_key, conversation_id));
+        INSERT INTO conversations (id, model_name, billed_cost, billed_input_tokens, billed_output_tokens) VALUES ('c1', 'Gemini 4 Carbon', 0.20, 100000, 1000);
+        INSERT INTO steps (conversation_id, step_index, created_at, est_tokens, billed_cost, billed_input_tokens, billed_output_tokens) VALUES ('c1', 1, '2026-12-02T10:15:00Z', 1000, 0.20, 100000, 1000);
+        INSERT INTO hourly_step_rollups (hour_key, conversation_id, step_count, est_tokens, billed_tokens, billed_cost) VALUES ('2026-12-02T10', 'c1', 1, 1000, 101000, 0.20);
+    """)
+    conn.commit()
+    conn.close()
+
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    try:
+        for table, expected_cols in [
+            ("conversations", {"cache_read_tokens", "cache_savings_cost"}),
+            ("steps", {"cache_read_tokens", "cache_savings_cost"}),
+            ("hourly_step_rollups", {"billed_input_tokens", "cache_read_tokens", "cache_savings_cost"}),
+        ]:
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            assert expected_cols.issubset(cols)
+
+        # Upgraded hourly_step_rollups must immediately backfill billed_input_tokens from steps
+        row = conn.execute(
+            "SELECT billed_input_tokens, cache_read_tokens, cache_savings_cost FROM hourly_step_rollups WHERE conversation_id = 'c1'"
+        ).fetchone()
+        assert row["billed_input_tokens"] == 100000
+        assert row["cache_read_tokens"] == 0
+        assert row["cache_savings_cost"] == 0.0
+    finally:
+        conn.close()
+
+
+
 
 
