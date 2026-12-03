@@ -438,6 +438,17 @@ def query_quota_resets(
     return results
 
 
+def _compute_cache_hit_rate(
+    cache_read_tokens: int, billed_input_tokens: int
+) -> float:
+    """Computes prompt cache hit percentage clamped to [0.0, 100.0] with zero-input safety."""
+    billed_in = int(billed_input_tokens or 0)
+    if billed_in <= 0:
+        return 0.0
+    cached = min(max(0, int(cache_read_tokens or 0)), billed_in)
+    return round((cached / billed_in) * 100.0, 1)
+
+
 def query_summary_data(conn, tz=None, project=None):
     cur = conn.cursor()
 
@@ -478,6 +489,8 @@ def query_summary_data(conn, tz=None, project=None):
             SUM(billed_cost) as total_billed_cost,
             SUM(billed_input_tokens) as total_billed_input_tokens,
             SUM(billed_output_tokens) as total_billed_output_tokens,
+            SUM(COALESCE(cache_read_tokens, 0)) as total_cache_read_tokens,
+            SUM(COALESCE(cache_savings_cost, 0.0)) as total_cache_savings_cost,
             AVG(total_steps) as avg_steps,
             AVG(total_tokens) as avg_tokens,
             MIN(created_at) as earliest,
@@ -581,6 +594,11 @@ def query_summary_data(conn, tz=None, project=None):
     total_billed_cost = row["total_billed_cost"] or 0.0
     total_billed_input_tokens = row["total_billed_input_tokens"] or 0
     total_billed_output_tokens = row["total_billed_output_tokens"] or 0
+    total_cache_read_tokens = int(row["total_cache_read_tokens"] or 0)
+    total_cache_savings_cost = float(row["total_cache_savings_cost"] or 0.0)
+    cache_hit_rate = _compute_cache_hit_rate(
+        total_cache_read_tokens, total_billed_input_tokens
+    )
 
     models = []
     model_data: dict[str, dict[str, Any]] = {}
@@ -746,6 +764,9 @@ def query_summary_data(conn, tz=None, project=None):
         "total_billed_cost": round(total_billed_cost, 2),
         "total_billed_input_tokens": total_billed_input_tokens,
         "total_billed_output_tokens": total_billed_output_tokens,
+        "total_cache_read_tokens": total_cache_read_tokens,
+        "cache_hit_rate": cache_hit_rate,
+        "total_cache_savings_cost": round(total_cache_savings_cost, 2),
         "avg_steps": round(row["avg_steps"] or 0, 1),
         "avg_tokens": int(row["avg_tokens"] or 0),
         "earliest": earliest_local.strftime("%Y-%m-%d %H:%M")
@@ -980,16 +1001,26 @@ def _make_timeline_item(
     steps: int = 0,
     tokens: int = 0,
     cost: float = 0.0,
+    billed_input_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    cache_savings_cost: float = 0.0,
     projects: dict[str, int] | None = None,
     models: dict[str, int] | None = None,
     model_costs: dict[str, float] | None = None,
 ) -> dict[str, Any]:
+    billed_in = int(billed_input_tokens or 0)
+    cached_in = int(cache_read_tokens or 0)
     item: dict[str, Any] = {
         "day": day,
         "sessions": sessions,
         "steps": steps,
         "tokens": tokens,
         "cost": round(cost, 2),
+        "billed_input_tokens": billed_in,
+        "cache_read_tokens": cached_in,
+        "uncached_input_tokens": max(0, billed_in - cached_in),
+        "cache_hit_rate": _compute_cache_hit_rate(cached_in, billed_in),
+        "cache_savings_cost": round(float(cache_savings_cost or 0.0), 4),
         "projects": projects if projects is not None else {},
         "models": models if models is not None else {},
         "model_costs": (
@@ -1230,30 +1261,15 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                     conversation_id,
                     step_count,
                     billed_tokens as tokens,
-                    billed_cost as cost
+                    billed_cost as cost,
+                    COALESCE(billed_input_tokens, 0) as billed_input_tokens,
+                    COALESCE(cache_read_tokens, 0) as cache_read_tokens,
+                    COALESCE(cache_savings_cost, 0.0) as cache_savings_cost
                 FROM hourly_step_rollups
                 {where_clause}
             """,
                 tuple(params),
             ).fetchall()
-
-            if boundary_spec is not None:
-                _, b_clause, b_params = boundary_spec
-                b_rows = cur.execute(
-                    f"""
-                    SELECT 
-                        substr(replace(steps.created_at, ' ', 'T'), 1, 13) as hour_key,
-                        steps.conversation_id,
-                        COUNT(*) as step_count,
-                        SUM(COALESCE(steps.billed_input_tokens, 0) + COALESCE(steps.billed_output_tokens, 0)) as tokens,
-                        SUM(steps.billed_cost) as cost
-                    FROM steps
-                    {b_clause}
-                    GROUP BY hour_key, steps.conversation_id
-                """,
-                    tuple(b_params),
-                ).fetchall()
-                rows = [r for r in rows if r["hour_key"] != start_hour] + list(b_rows)
         except (sqlite3.OperationalError, Exception):
             legacy_where = where_clause.replace(
                 "hour_key", "substr(replace(created_at, ' ', 'T'), 1, 13)"
@@ -1265,13 +1281,37 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                     conversation_id,
                     COUNT(*) as step_count,
                     SUM(COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)) as tokens,
-                    SUM(billed_cost) as cost
+                    SUM(billed_cost) as cost,
+                    COALESCE(SUM(COALESCE(billed_input_tokens, 0)), 0) as billed_input_tokens,
+                    COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0) as cache_read_tokens,
+                    COALESCE(SUM(COALESCE(cache_savings_cost, 0.0)), 0.0) as cache_savings_cost
                 FROM steps
                 {legacy_where}
                 GROUP BY hour_key, conversation_id
             """,
                 tuple(params),
             ).fetchall()
+
+        if boundary_spec is not None:
+            _, b_clause, b_params = boundary_spec
+            b_rows = cur.execute(
+                f"""
+                SELECT 
+                    substr(replace(steps.created_at, ' ', 'T'), 1, 13) as hour_key,
+                    steps.conversation_id,
+                    COUNT(*) as step_count,
+                    SUM(COALESCE(steps.billed_input_tokens, 0) + COALESCE(steps.billed_output_tokens, 0)) as tokens,
+                    SUM(steps.billed_cost) as cost,
+                    COALESCE(SUM(COALESCE(steps.billed_input_tokens, 0)), 0) as billed_input_tokens,
+                    COALESCE(SUM(COALESCE(steps.cache_read_tokens, 0)), 0) as cache_read_tokens,
+                    COALESCE(SUM(COALESCE(steps.cache_savings_cost, 0.0)), 0.0) as cache_savings_cost
+                FROM steps
+                {b_clause}
+                GROUP BY hour_key, steps.conversation_id
+            """,
+                tuple(b_params),
+            ).fetchall()
+            rows = [r for r in rows if r["hour_key"] != start_hour] + list(b_rows)
 
         if is_project_filtered:
             model_legacy_where = _qualify_steps_where(
@@ -1306,7 +1346,10 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                     conversation_id,
                     step_count,
                     billed_tokens as tokens,
-                    billed_cost as cost
+                    billed_cost as cost,
+                    COALESCE(billed_input_tokens, 0) as billed_input_tokens,
+                    COALESCE(cache_read_tokens, 0) as cache_read_tokens,
+                    COALESCE(cache_savings_cost, 0.0) as cache_savings_cost
                 FROM hourly_step_rollups
                 {where_clause}
             """,
@@ -1321,7 +1364,10 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                     conversation_id,
                     COUNT(*) as step_count,
                     SUM(COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)) as tokens,
-                    SUM(billed_cost) as cost
+                    SUM(billed_cost) as cost,
+                    COALESCE(SUM(COALESCE(billed_input_tokens, 0)), 0) as billed_input_tokens,
+                    COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0) as cache_read_tokens,
+                    COALESCE(SUM(COALESCE(cache_savings_cost, 0.0)), 0.0) as cache_savings_cost
                 FROM steps
                 {legacy_where}
                 GROUP BY hour_key, conversation_id
@@ -1345,6 +1391,9 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
         step_cnt = r["step_count"]
         tokens = r["tokens"] or 0
         cost = r["cost"] or 0.0
+        billed_in = r["billed_input_tokens"] or 0
+        cache_read = r["cache_read_tokens"] or 0
+        cache_savings = r["cache_savings_cost"] or 0.0
 
         cached_day = hour_cache.get(hour_key)
         if cached_day is None:
@@ -1365,6 +1414,9 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                 "steps": 0,
                 "tokens": 0,
                 "cost": 0.0,
+                "billed_input_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_savings_cost": 0.0,
                 "projects": {},
                 "models": {},
                 "model_costs": {},
@@ -1374,6 +1426,9 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
         daily_map[day_str]["steps"] += step_cnt
         daily_map[day_str]["tokens"] += tokens
         daily_map[day_str]["cost"] += cost
+        daily_map[day_str]["billed_input_tokens"] += billed_in
+        daily_map[day_str]["cache_read_tokens"] += cache_read
+        daily_map[day_str]["cache_savings_cost"] += cache_savings
         day_sessions[day_str].add(cid)
 
         proj = conv_proj.get(cid, "(unassigned)")
@@ -1474,6 +1529,9 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                             steps=item["steps"],
                             tokens=item["tokens"],
                             cost=item["cost"],
+                            billed_input_tokens=item["billed_input_tokens"],
+                            cache_read_tokens=item["cache_read_tokens"],
+                            cache_savings_cost=item["cache_savings_cost"],
                             projects=item["projects"],
                             models=item["models"],
                             model_costs=item["model_costs"],
@@ -1499,6 +1557,9 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                         steps=item["steps"],
                         tokens=item["tokens"],
                         cost=item["cost"],
+                        billed_input_tokens=item["billed_input_tokens"],
+                        cache_read_tokens=item["cache_read_tokens"],
+                        cache_savings_cost=item["cache_savings_cost"],
                         projects=item["projects"],
                         models=item["models"],
                         model_costs=item["model_costs"],
@@ -1903,6 +1964,8 @@ def query_conversations_list(
             SELECT id, title, project, model_name, models_used, created_at, updated_at, total_steps, total_tokens,
                    duration_seconds, active_agent_seconds, active_pairing_seconds,
                    billed_cost, billed_input_tokens, billed_output_tokens,
+                   COALESCE(cache_read_tokens, 0) as cache_read_tokens,
+                   COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
                    parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
                    compaction_count, pruned_tokens
             FROM conversations
@@ -1918,6 +1981,8 @@ def query_conversations_list(
             SELECT id, title, project, model_name, created_at, updated_at, total_steps, total_tokens,
                    duration_seconds, active_agent_seconds, active_pairing_seconds,
                    billed_cost, billed_input_tokens, billed_output_tokens,
+                   COALESCE(cache_read_tokens, 0) as cache_read_tokens,
+                   COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
                    parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
                    compaction_count, pruned_tokens
             FROM conversations
@@ -1935,6 +2000,7 @@ def query_conversations_list(
     root_ids = [r["id"] for r in rows]
 
     descendants_by_root = {}
+    raw_desc_savings_by_id: dict[str, float] = {}
     if view_mode == "hierarchy" and root_ids:
         placeholders = ",".join("?" for _ in root_ids)
         try:
@@ -1943,6 +2009,8 @@ def query_conversations_list(
                 SELECT id, title, project, model_name, models_used, created_at, updated_at, total_steps, total_tokens,
                        duration_seconds, active_agent_seconds, active_pairing_seconds,
                        billed_cost, billed_input_tokens, billed_output_tokens,
+                       COALESCE(cache_read_tokens, 0) as cache_read_tokens,
+                       COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
                        parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
                        compaction_count, pruned_tokens
                 FROM conversations
@@ -1957,6 +2025,8 @@ def query_conversations_list(
                 SELECT id, title, project, model_name, created_at, updated_at, total_steps, total_tokens,
                        duration_seconds, active_agent_seconds, active_pairing_seconds,
                        billed_cost, billed_input_tokens, billed_output_tokens,
+                       COALESCE(cache_read_tokens, 0) as cache_read_tokens,
+                       COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
                        parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
                        compaction_count, pruned_tokens
                 FROM conversations
@@ -1976,7 +2046,13 @@ def query_conversations_list(
                 if ("updated_at" in dr.keys() and dr["updated_at"])
                 else None
             )
-            d_act = (dr["billed_input_tokens"] or 0) + (dr["billed_output_tokens"] or 0)
+            d_billed_in = int(dr["billed_input_tokens"] or 0)
+            d_act = d_billed_in + (dr["billed_output_tokens"] or 0)
+            d_cache_read = int(dr["cache_read_tokens"] or 0)
+            d_cache_savings_raw = float(dr["cache_savings_cost"] or 0.0)
+            raw_desc_savings_by_id[dr["id"]] = d_cache_savings_raw
+            d_cache_savings = round(d_cache_savings_raw, 4)
+            d_cache_hit_rate = _compute_cache_hit_rate(d_cache_read, d_billed_in)
             dr_m_used = dr["model_name"] or "Gemini"
             try:
                 if "models_used" in dr.keys() and dr["models_used"]:
@@ -2014,6 +2090,10 @@ def query_conversations_list(
                     "total_steps": dr["total_steps"] or 0,
                     "tokens": d_act,
                     "total_tokens": d_act,
+                    "billed_input_tokens": d_billed_in,
+                    "cache_read_tokens": d_cache_read,
+                    "cache_hit_rate": d_cache_hit_rate,
+                    "cache_savings_cost": d_cache_savings,
                     "disk_tokens": dr["total_tokens"] or 0,
                     "duration_seconds": dr["duration_seconds"] or 0,
                     "active_agent_seconds": dr["active_agent_seconds"] or 0,
@@ -2068,7 +2148,12 @@ def query_conversations_list(
             if ("updated_at" in r.keys() and r["updated_at"])
             else None
         )
-        act_tok = (r["billed_input_tokens"] or 0) + (r["billed_output_tokens"] or 0)
+        c_billed_in = int(r["billed_input_tokens"] or 0)
+        act_tok = c_billed_in + (r["billed_output_tokens"] or 0)
+        c_cache_read = int(r["cache_read_tokens"] or 0)
+        c_cache_savings_raw = float(r["cache_savings_cost"] or 0.0)
+        c_cache_savings = round(c_cache_savings_raw, 4)
+        c_cache_hit_rate = _compute_cache_hit_rate(c_cache_read, c_billed_in)
         c_cost = round(r["billed_cost"] or 0.0, 2)
         c_steps = r["total_steps"] or 0
         c_id = r["id"]
@@ -2079,6 +2164,16 @@ def query_conversations_list(
         fleet_cost = round(c_cost + sum(d["billed_cost"] for d in all_desc), 2)
         fleet_tokens = act_tok + sum(d["tokens"] for d in all_desc)
         fleet_steps = c_steps + sum(d["total_steps"] for d in all_desc)
+        fleet_billed_in = c_billed_in + sum(d["billed_input_tokens"] for d in all_desc)
+        fleet_cache_read = c_cache_read + sum(d["cache_read_tokens"] for d in all_desc)
+        fleet_cache_savings = round(
+            c_cache_savings_raw
+            + sum(raw_desc_savings_by_id.get(d["id"], d["cache_savings_cost"]) for d in all_desc),
+            4,
+        )
+        fleet_cache_hit_rate = _compute_cache_hit_rate(
+            fleet_cache_read, fleet_billed_in
+        )
         fleet_compaction = c_compaction + sum(
             d.get("compaction_count", 0) for d in all_desc
         )
@@ -2129,6 +2224,10 @@ def query_conversations_list(
                 "total_steps": c_steps,
                 "tokens": act_tok,
                 "total_tokens": act_tok,
+                "billed_input_tokens": c_billed_in,
+                "cache_read_tokens": c_cache_read,
+                "cache_hit_rate": c_cache_hit_rate,
+                "cache_savings_cost": c_cache_savings,
                 "disk_tokens": r["total_tokens"] or 0,
                 "duration_seconds": r["duration_seconds"] or 0,
                 "active_agent_seconds": r["active_agent_seconds"] or 0,
@@ -2150,6 +2249,10 @@ def query_conversations_list(
                 "fleet_cost": fleet_cost,
                 "fleet_tokens": fleet_tokens,
                 "fleet_steps": fleet_steps,
+                "fleet_billed_input_tokens": fleet_billed_in,
+                "fleet_cache_read_tokens": fleet_cache_read,
+                "fleet_cache_hit_rate": fleet_cache_hit_rate,
+                "fleet_cache_savings_cost": fleet_cache_savings,
                 "fleet_weekly_quota_pct": f_w_pct,
                 "fleet_5h_quota_pct": f_5h_pct,
                 "compaction_count": c_compaction,
@@ -2171,7 +2274,9 @@ def query_session_details(conn, cid, tz=None):
     steps_rows = cur.execute(
         """
         SELECT step_index, created_at, source, activity, tool_or_source, category, est_tokens, thinking_tokens, phase, model_name, detail,
-               billed_cost, billed_input_tokens, billed_output_tokens
+               billed_cost, billed_input_tokens, billed_output_tokens,
+               COALESCE(cache_read_tokens, 0) as cache_read_tokens,
+               COALESCE(cache_savings_cost, 0.0) as cache_savings_cost
         FROM steps
         WHERE conversation_id = ?
         ORDER BY step_index ASC
@@ -2422,6 +2527,11 @@ def query_session_details(conn, cid, tz=None):
         s_w_pct, s_5h_pct = _compute_quota_pcts(s_cost, s_m, bucket_caps)
         d["weekly_quota_pct"] = s_w_pct
         d["five_hour_quota_pct"] = s_5h_pct
+        s_billed_in = int(d.get("billed_input_tokens") or 0)
+        s_cache_read = int(d.get("cache_read_tokens") or 0)
+        d["cache_read_tokens"] = s_cache_read
+        d["cache_savings_cost"] = round(float(d.get("cache_savings_cost") or 0.0), 4)
+        d["cache_hit_rate"] = _compute_cache_hit_rate(s_cache_read, s_billed_in)
         steps.append(d)
 
     cat_rows = cur.execute(
@@ -2463,6 +2573,13 @@ def query_session_details(conn, cid, tz=None):
     conv_dict["total_steps"] = conv_dict.get("total_steps") or len(steps)
     conv_dict["compaction_count"] = conv_dict.get("compaction_count") or 0
     conv_dict["pruned_tokens"] = conv_dict.get("pruned_tokens") or 0
+    c_billed_in = int(conv_dict.get("billed_input_tokens") or 0)
+    c_cache_read = int(conv_dict.get("cache_read_tokens") or 0)
+    conv_dict["cache_read_tokens"] = c_cache_read
+    conv_dict["cache_savings_cost"] = round(
+        float(conv_dict.get("cache_savings_cost") or 0.0), 4
+    )
+    conv_dict["cache_hit_rate"] = _compute_cache_hit_rate(c_cache_read, c_billed_in)
 
     c_billed_cost = conv_dict.get("billed_cost") or 0.0
     conv_quota = calculate_quota_metrics(

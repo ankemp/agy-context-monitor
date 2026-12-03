@@ -8141,4 +8141,230 @@ def test_api_projects_strict_filters_against_registry(
             server_thread.join(timeout=2)
 
 
+def test_api_routes_expose_cache_metrics_and_zero_input_safety(tmp_path, monkeypatch):
+    from context_monitor.db import refresh_conversation_rollups
+
+    monkeypatch.setattr(
+        "context_monitor.quota.discover_language_server_credentials",
+        lambda: (None, None),
+    )
+    db_file = tmp_path / "cache_api.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    try:
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        conn.executemany(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                cache_read_tokens, cache_savings_cost, parent_id, root_id, depth
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "root1",
+                    "Root Cache Conv",
+                    "cache-proj",
+                    "Gemini 4 Carbon",
+                    f"{today_str}T10:00:00Z",
+                    f"{today_str}T10:15:00Z",
+                    2,
+                    102500,
+                    0.10,
+                    100_000,
+                    2_000,
+                    80_000,
+                    0.304,
+                    None,
+                    "root1",
+                    0,
+                ),
+                (
+                    "sub1",
+                    "Sub Cache Conv",
+                    "cache-proj",
+                    "Gemini 4 Carbon",
+                    f"{today_str}T10:05:00Z",
+                    f"{today_str}T10:10:00Z",
+                    1,
+                    41000,
+                    0.09,
+                    40_000,
+                    1_000,
+                    20_000,
+                    0.076,
+                    "root1",
+                    "root1",
+                    1,
+                ),
+                (
+                    "zero1",
+                    "Zero Input Conv",
+                    "cache-proj",
+                    "Gemini 4 Carbon",
+                    f"{today_str}T09:00:00Z",
+                    f"{today_str}T09:05:00Z",
+                    1,
+                    200,
+                    0.0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    None,
+                    "zero1",
+                    0,
+                ),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, created_at, source, step_type,
+                category, activity, tool_or_source, est_tokens, phase, model_name,
+                billed_cost, billed_input_tokens, billed_output_tokens,
+                cache_read_tokens, cache_savings_cost
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "root1",
+                    1,
+                    f"{today_str}T10:00:00Z",
+                    "user",
+                    "USER_INPUT",
+                    "User Prompt",
+                    "Prompting",
+                    "User",
+                    500,
+                    "discovery",
+                    "Gemini 4 Carbon",
+                    0.0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                ),
+                (
+                    "root1",
+                    2,
+                    f"{today_str}T10:05:00Z",
+                    "assistant",
+                    "PLANNER_RESPONSE",
+                    "Agent Reasoning & Text",
+                    "Reasoning",
+                    "Planner",
+                    102_000,
+                    "execution",
+                    "Gemini 4 Carbon",
+                    0.10,
+                    100_000,
+                    2_000,
+                    80_000,
+                    0.304,
+                ),
+                (
+                    "sub1",
+                    1,
+                    f"{today_str}T10:06:00Z",
+                    "assistant",
+                    "PLANNER_RESPONSE",
+                    "Agent Reasoning & Text",
+                    "Reasoning",
+                    "Planner",
+                    41_000,
+                    "execution",
+                    "Gemini 4 Carbon",
+                    0.09,
+                    40_000,
+                    1_000,
+                    20_000,
+                    0.076,
+                ),
+                (
+                    "zero1",
+                    1,
+                    f"{today_str}T09:00:00Z",
+                    "user",
+                    "USER_INPUT",
+                    "User Prompt",
+                    "Prompting",
+                    "User",
+                    200,
+                    "discovery",
+                    "Gemini 4 Carbon",
+                    0.0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                ),
+            ],
+        )
+        conn.commit()
+        for cid in ("root1", "sub1", "zero1"):
+            refresh_conversation_rollups(conn, cid)
+
+        assert api_routes._compute_cache_hit_rate(0, 0) == 0.0
+        assert api_routes._compute_cache_hit_rate(500, 0) == 0.0
+        assert api_routes._compute_cache_hit_rate(-100, 1_000) == 0.0
+        assert api_routes._compute_cache_hit_rate(1_500, 1_000) == 100.0
+        assert api_routes._compute_cache_hit_rate(80_000, 100_000) == 80.0
+
+        summary = api_routes.query_summary_data(conn)
+        assert summary["total_cache_read_tokens"] == 100_000
+        assert summary["cache_hit_rate"] == pytest.approx(71.4, abs=0.1)
+        assert summary["total_cache_savings_cost"] == pytest.approx(0.38, abs=0.01)
+
+        timeline = api_routes.query_timeline_data(conn, days=7, tz="UTC")
+        active_day = next(d for d in timeline if d["billed_input_tokens"] > 0)
+        assert active_day["billed_input_tokens"] == 140_000
+        assert active_day["cache_read_tokens"] == 100_000
+        assert active_day["uncached_input_tokens"] == 40_000
+        assert active_day["cache_hit_rate"] == pytest.approx(71.4, abs=0.1)
+        assert active_day["cache_savings_cost"] == pytest.approx(0.38, abs=0.001)
+
+        inactive_day = next(d for d in timeline if d["billed_input_tokens"] == 0)
+        assert inactive_day["cache_read_tokens"] == 0
+        assert inactive_day["uncached_input_tokens"] == 0
+        assert inactive_day["cache_hit_rate"] == 0.0
+        assert inactive_day["cache_savings_cost"] == 0.0
+
+        convs = api_routes.query_conversations_list(conn, tz="UTC", view_mode="hierarchy")
+        root = next(c for c in convs if c["id"] == "root1")
+        assert root["cache_read_tokens"] == 80_000
+        assert root["cache_hit_rate"] == 80.0
+        assert root["cache_savings_cost"] == pytest.approx(0.304, abs=1e-4)
+        assert root["fleet_cache_read_tokens"] == 100_000
+        assert root["fleet_cache_hit_rate"] == pytest.approx(71.4, abs=0.1)
+        assert root["fleet_cache_savings_cost"] == pytest.approx(0.38, abs=0.001)
+        assert root["subagents"][0]["cache_read_tokens"] == 20_000
+        assert root["subagents"][0]["cache_hit_rate"] == 50.0
+        assert root["subagents"][0]["cache_savings_cost"] == pytest.approx(0.076, abs=1e-4)
+
+        zero_conv = next(c for c in convs if c["id"] == "zero1")
+        assert zero_conv["cache_read_tokens"] == 0
+        assert zero_conv["cache_hit_rate"] == 0.0
+        assert zero_conv["cache_savings_cost"] == 0.0
+
+        details = api_routes.query_session_details(conn, "root1", tz="UTC")
+        assert details["conversation"]["cache_read_tokens"] == 80_000
+        assert details["conversation"]["cache_hit_rate"] == 80.0
+        assert details["conversation"]["cache_savings_cost"] == pytest.approx(0.304, abs=1e-4)
+
+        planner_step = next(s for s in details["steps"] if s["billed_input_tokens"] > 0)
+        assert planner_step["cache_read_tokens"] == 80_000
+        assert planner_step["cache_hit_rate"] == 80.0
+        assert planner_step["cache_savings_cost"] == pytest.approx(0.304, abs=1e-4)
+
+        non_planner = next(s for s in details["steps"] if s["billed_input_tokens"] == 0)
+        assert non_planner["cache_read_tokens"] == 0
+        assert non_planner["cache_hit_rate"] == 0.0
+        assert non_planner["cache_savings_cost"] == 0.0
+    finally:
+        conn.close()
+
+
+
 

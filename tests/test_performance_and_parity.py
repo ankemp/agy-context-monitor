@@ -1853,6 +1853,93 @@ def test_hourly_step_rollups_aggregate_and_detect_cache_drift(tmp_path):
         conn.close()
 
 
+def test_timeline_cache_metrics_cycle_subhour_boundary_and_rollup_fallback_parity(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from context_monitor.dashboard import api_routes
+    from context_monitor.db import refresh_conversation_rollups, upsert_quota_state
+
+    db_file = tmp_path / "cycle_cache_fallback.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    try:
+        now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+        reset_utc = (now_utc + timedelta(days=3)).replace(minute=30, second=0)
+        start_utc = reset_utc - timedelta(days=7)
+
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.7,
+                    "reset_time": reset_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "calibrated_capacity": 672.0,
+                    "fetched_at": now_utc.isoformat(),
+                }
+            ],
+        )
+
+        conn.execute(
+            "INSERT INTO conversations (id, title, project, model_name, created_at) VALUES ('c1', 'Cycle Cache Conv', 'proj-a', 'Gemini 4 Carbon', ?)",
+            (start_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),),
+        )
+
+        # Boundary hour: step 1 BEFORE reset minute (excluded), step 2 AFTER reset minute (included)
+        ts_before_boundary = (start_utc - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts_after_boundary = (start_utc + timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts_mid_cycle = (start_utc + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        conn.executemany(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, phase, category, activity,
+                tool_or_source, model_name, est_tokens, detail, created_at,
+                billed_cost, billed_input_tokens, billed_output_tokens,
+                cache_read_tokens, cache_savings_cost
+            ) VALUES (?, ?, 'execution', 'code', 'act', 'Planner', 'Gemini 4 Carbon', 500, '', ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("c1", 1, ts_before_boundary, 0.05, 50_000, 500, 50_000, 0.19),
+                ("c1", 2, ts_after_boundary, 0.10, 100_000, 1_000, 80_000, 0.304),
+                ("c1", 3, ts_mid_cycle, 0.12, 40_000, 500, 10_000, 0.038),
+            ],
+        )
+        conn.commit()
+        refresh_conversation_rollups(conn, "c1")
+
+        timeline_cycle_rollup = api_routes.query_timeline_data(conn, days="cycle", tz="UTC")
+        start_item = next(d for d in timeline_cycle_rollup if d.get("is_start"))
+        assert start_item["billed_input_tokens"] == 100_000
+        assert start_item["cache_read_tokens"] == 80_000
+        assert start_item["uncached_input_tokens"] == 20_000
+        assert start_item["cache_hit_rate"] == 80.0
+        assert start_item["cache_savings_cost"] == pytest.approx(0.304, abs=1e-4)
+
+        future_item = next(d for d in timeline_cycle_rollup if d.get("is_future"))
+        assert future_item["billed_input_tokens"] == 0
+        assert future_item["cache_read_tokens"] == 0
+        assert future_item["uncached_input_tokens"] == 0
+        assert future_item["cache_hit_rate"] == 0.0
+        assert future_item["cache_savings_cost"] == 0.0
+
+        timeline_7d_rollup = api_routes.query_timeline_data(conn, days=7, tz="UTC")
+
+        # Drop hourly_step_rollups and verify fallback steps query produces identical cache fields
+        conn.execute("DROP TABLE hourly_step_rollups")
+        conn.commit()
+
+        timeline_cycle_fallback = api_routes.query_timeline_data(conn, days="cycle", tz="UTC")
+        assert timeline_cycle_fallback == timeline_cycle_rollup
+
+        timeline_7d_fallback = api_routes.query_timeline_data(conn, days=7, tz="UTC")
+        assert timeline_7d_fallback == timeline_7d_rollup
+    finally:
+        conn.close()
+
+
+
 
 
 
