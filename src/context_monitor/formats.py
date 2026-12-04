@@ -6,7 +6,7 @@ from enum import Enum
 from dataclasses import dataclass, field
 from typing import Any
 
-__all__ = ["BlockParser", "ContentBlock", "BlockType"]
+__all__ = ["BlockParser", "ContentBlock", "BlockType", "format_block_storage_content"]
 
 
 class BlockType(str, Enum):
@@ -39,6 +39,23 @@ class ContentBlock:
         return hashlib.sha1(f"{self.kind.value}:{content}".encode("utf-8")).hexdigest()
 
 
+def format_block_storage_content(block: ContentBlock, max_chars: int = 8192) -> str:
+    """Formats a ContentBlock for transcript_blocks storage.
+
+    Preserves TOOL_USE blocks verbatim so downstream json.loads stays valid,
+    and head/tail caps oversized non-TOOL_USE blocks to prevent SQLite bloat.
+    """
+    content_str = block.text or ""
+    if block.arguments is not None:
+        content_str += "\n" + json.dumps(block.arguments)
+    if block.kind == BlockType.TOOL_USE or len(content_str) <= max_chars:
+        return content_str
+    half = max_chars // 2
+    omitted = len(content_str) - max_chars
+    tail = content_str[-half:] if half > 0 else ""
+    return f"{content_str[:half]}\n<truncated {omitted} chars>\n{tail}"
+
+
 class BlockParser:
     def __init__(self):
         self.mcp_dir = Path.home() / ".gemini" / "antigravity" / "mcp"
@@ -47,14 +64,24 @@ class BlockParser:
     def parse_step(self, step: dict, step_index: int) -> list[ContentBlock]:
         blocks = []
         step_type = step.get("type", "")
-        content = step.get("content", "")
+        raw_content = step.get("content")
+        content = (
+            raw_content
+            if isinstance(raw_content, str)
+            else (str(raw_content) if raw_content is not None else "")
+        )
 
         if step_type == "USER_INPUT":
             blocks.append(
                 ContentBlock(kind=BlockType.USER, text=content, step_index=step_index)
             )
         elif step_type == "PLANNER_RESPONSE":
-            thinking = step.get("thinking", "")
+            raw_thinking = step.get("thinking")
+            thinking = (
+                raw_thinking
+                if isinstance(raw_thinking, str)
+                else (str(raw_thinking) if raw_thinking is not None else "")
+            )
             if thinking:
                 blocks.append(
                     ContentBlock(
@@ -84,11 +111,20 @@ class BlockParser:
                     )
                 )
 
-            tool_calls = step.get("tool_calls", [])
+            raw_tool_calls = step.get("tool_calls")
+            tool_calls = raw_tool_calls if isinstance(raw_tool_calls, list) else []
             for i, tc in enumerate(tool_calls):
+                if not isinstance(tc, dict):
+                    continue
                 call_id = f"{step_index}_{i}"
-                name = tc.get("name", "")
-                args = tc.get("args", {})
+                raw_name = tc.get("name")
+                name = (
+                    raw_name
+                    if isinstance(raw_name, str)
+                    else (str(raw_name) if raw_name is not None else "")
+                )
+                raw_args = tc.get("args")
+                args = raw_args if isinstance(raw_args, dict) else {}
                 self._pending_tool_calls.append(call_id)
                 blocks.append(
                     ContentBlock(

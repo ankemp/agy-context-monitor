@@ -33,6 +33,7 @@ class DiffResult:
     compaction_detected: bool = False
     pruned_step_indices: list[int] = field(default_factory=list)
     pruned_kinds: dict[str, int] = field(default_factory=dict)
+    pruned_tokens: int = 0
     summary: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -137,20 +138,24 @@ def diff_block_lists(
     common_tokens = sum(x["est_tokens"] for x in common)
     net_token_delta = added_tokens - removed_tokens
 
-    compaction_detected = len(removed) > 0
+    b_step_indices = {x["step_index"] for x in norm_b}
+    truly_pruned = [x for x in removed if x["step_index"] not in b_step_indices]
+
+    compaction_detected = len(truly_pruned) > 0
     pruned_step_indices = (
-        sorted(list({x["step_index"] for x in removed})) if removed else []
+        sorted(list({x["step_index"] for x in truly_pruned})) if truly_pruned else []
     )
+    pruned_tokens = sum(x["est_tokens"] for x in truly_pruned)
     pruned_kinds: dict[str, int] = {}
-    for x in removed:
+    for x in truly_pruned:
         k = x["kind"]
         pruned_kinds[k] = pruned_kinds.get(k, 0) + 1
 
     summary_parts = []
     if added:
         summary_parts.append(f"+{len(added)} blocks (~{added_tokens:,} tok)")
-    if removed:
-        summary_parts.append(f"-{len(removed)} pruned (~{removed_tokens:,} tok)")
+    if truly_pruned:
+        summary_parts.append(f"-{len(truly_pruned)} pruned (~{pruned_tokens:,} tok)")
     if not summary_parts:
         summary = "No change"
     else:
@@ -167,6 +172,7 @@ def diff_block_lists(
         compaction_detected=compaction_detected,
         pruned_step_indices=pruned_step_indices,
         pruned_kinds=pruned_kinds,
+        pruned_tokens=pruned_tokens,
         summary=summary,
     )
 

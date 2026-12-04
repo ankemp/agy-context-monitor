@@ -97,6 +97,64 @@ def test_diff_block_lists_empty():
     assert res.compaction_detected is False
 
 
+def test_diff_block_lists_same_step_reencoding_not_compaction():
+    # Simulates live cutover from truncated transcript.jsonl -> untruncated transcript_full.jsonl
+    b0_old = ContentBlock(kind=BlockType.USER, text="Prompt", step_index=0)
+    b1_old = ContentBlock(
+        kind=BlockType.TOOL_USE,
+        text="",
+        step_index=1,
+        call_id="1_0",
+        name="read_file",
+        arguments={"Path": '"/tmp/a.py"'},
+    )
+    b2_old = ContentBlock(
+        kind=BlockType.TOOL_RESULT,
+        text="head <truncated 9000 bytes> tail",
+        step_index=2,
+        call_id="1_0",
+    )
+
+    b1_new = ContentBlock(
+        kind=BlockType.TOOL_USE,
+        text="",
+        step_index=1,
+        call_id="1_0",
+        name="read_file",
+        arguments={"Path": "/tmp/a.py"},
+    )
+    b2_new = ContentBlock(
+        kind=BlockType.TOOL_RESULT, text="x" * 10000, step_index=2, call_id="1_0"
+    )
+    b3_new = ContentBlock(kind=BlockType.ASSISTANT, text="Done.", step_index=3)
+
+    res = diff_block_lists([b0_old, b1_old, b2_old], [b0_old, b1_new, b2_new, b3_new])
+    assert res.compaction_detected is False
+    assert res.pruned_step_indices == []
+    assert res.pruned_kinds == {}
+    assert res.pruned_tokens == 0
+    assert len(res.removed) == 2  # hash-level diff still visible
+    assert len(res.added) == 3
+    assert "pruned" not in res.summary
+
+
+def test_diff_block_lists_mixed_reencode_and_real_pruning():
+    b1_dropped = ContentBlock(kind=BlockType.USER, text="Dropped step 1", step_index=1)
+    b2_reencoded_old = ContentBlock(
+        kind=BlockType.TOOL_RESULT, text="short", step_index=2
+    )
+    b2_reencoded_new = ContentBlock(
+        kind=BlockType.TOOL_RESULT, text="expanded full content", step_index=2
+    )
+
+    res = diff_block_lists([b1_dropped, b2_reencoded_old], [b2_reencoded_new])
+    assert res.compaction_detected is True
+    assert res.pruned_step_indices == [1]
+    assert res.pruned_kinds == {"user": 1}
+    assert res.pruned_tokens == res.removed[0]["est_tokens"]
+    assert f"-1 pruned (~{res.pruned_tokens:,} tok)" in res.summary
+
+
 @pytest.fixture
 def in_memory_db():
     conn = sqlite3.connect(":memory:")
