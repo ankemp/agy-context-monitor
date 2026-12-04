@@ -392,6 +392,7 @@
       'gemini-4-argon-b': 'Gemini 4 Argon (High)',
       'gemini-4-carbon': 'Gemini 4 Carbon (Medium)',
       'gemini-4-hydrogen': 'Gemini 4 Hydrogen (High)',
+      'gemini-4-hydrogen-tiered-high': 'Gemini 4 Hydrogen (High)',
       'gemini-4-neon': 'Gemini 4 Neon (High)',
       'gemini-pro-orchestrator': 'Orchestrator (Carbon)',
       'gemini-pro-orchestrator-neon': 'Orchestrator (Neon)',
@@ -408,7 +409,10 @@
       'model_placeholder_m525': 'Gemini 4 Hydrogen (High)',
       'model_placeholder_m526': 'Gemini 4 Hydrogen (Medium)',
       'model_placeholder_m528': 'Gemini 4 Hydrogen (XHigh)',
+      'model_placeholder_m530': 'Gemini 4 Hydrogen (High)',
+      'model_placeholder_m532': 'Gemini 4 Neon (High)',
       'model_placeholder_m533': 'Gemini 4 Neon (Medium)',
+      'model_placeholder_m535': 'Gemini 4 Neon (XHigh)',
       'model_placeholder_m537': 'Orchestrator (Neon)',
       'model_placeholder_m667': 'Orchestrator (Carbon)',
       'model_placeholder_m669': 'Gemini Flash'

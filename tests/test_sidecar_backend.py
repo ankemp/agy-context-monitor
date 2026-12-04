@@ -498,18 +498,63 @@ def test_sidecar_model_detection_and_naive_utc_countdown():
     assert data["sonnetPrefix"] == "3p"
     assert data["opusLimit"] == 200000
     assert data["opusPrefix"] == "3p"
-    assert data["argonLimit"] == 1000000
+    assert data["argonLimit"] == 512000
     assert data["argonPrefix"] == "gemini"
-    assert data["carbonLimit"] == 1000000
+    assert data["carbonLimit"] == 512000
     assert data["carbonPrefix"] == "gemini"
-    assert data["hydrogenLimit"] == 1000000
+    assert data["hydrogenLimit"] == 512000
     assert data["hydrogenPrefix"] == "gemini"
-    assert data["neonLimit"] == 1000000
+    assert data["neonLimit"] == 512000
     assert data["neonPrefix"] == "gemini"
-    assert data["orchLimit"] == 1000000
+    assert data["orchLimit"] == 512000
     assert data["orchPrefix"] == "gemini"
     assert data["utcZ"] == "2h 0m"
     assert data["naive"] == "2h 0m"
+
+
+def test_sidecar_transition_chain_model_detection():
+    node_code = """
+    import { extractActiveModel, getModelContextLimit, getModelQuotaPrefix } from './sidecars/panel/query.mjs';
+    const g4ToClaude = 'Gemini 4 Neon (High) → Claude Opus 5.5 (High)';
+    const claudeToG4 = 'Claude Opus 5.5 (High) → Gemini 4 Neon (High)';
+    const ellipsisChain = 'Gemini 4 Argon (Medium) → ... → Gemini 3.8 Flash (High)';
+    const asciiArrow = 'Claude 3.7 Sonnet -> Gemini 4 Neon (High)';
+    const trailingHeavyArrow = 'Gemini 4 Hydrogen (High) ➔ ';
+
+    console.log(JSON.stringify({
+      activeG4ToClaude: extractActiveModel(g4ToClaude),
+      activeEllipsis: extractActiveModel(ellipsisChain),
+      activeAscii: extractActiveModel(asciiArrow),
+      activeTrailing: extractActiveModel(trailingHeavyArrow),
+      g4ToClaudeLimit: getModelContextLimit(g4ToClaude),
+      g4ToClaudePrefix: getModelQuotaPrefix(g4ToClaude),
+      claudeToG4Limit: getModelContextLimit(claudeToG4),
+      claudeToG4Prefix: getModelQuotaPrefix(claudeToG4),
+      ellipsisLimit: getModelContextLimit(ellipsisChain),
+      ellipsisPrefix: getModelQuotaPrefix(ellipsisChain),
+      flashLimit: getModelContextLimit('Gemini 3.7 Flash'),
+    }));
+    """
+
+    res = subprocess.run(
+        ["node", "--input-type=module", "-e", node_code],
+        capture_output=True,
+        text=True,
+        cwd=Path.cwd(),
+    )
+    assert res.returncode == 0, f"Node script failed: {res.stderr}"
+    data = json.loads(res.stdout)
+    assert data["activeG4ToClaude"] == "Claude Opus 5.5 (High)"
+    assert data["activeEllipsis"] == "Gemini 3.8 Flash (High)"
+    assert data["activeAscii"] == "Gemini 4 Neon (High)"
+    assert data["activeTrailing"] == "Gemini 4 Hydrogen (High)"
+    assert data["g4ToClaudeLimit"] == 200000
+    assert data["g4ToClaudePrefix"] == "3p"
+    assert data["claudeToG4Limit"] == 512000
+    assert data["claudeToG4Prefix"] == "gemini"
+    assert data["ellipsisLimit"] == 1000000
+    assert data["ellipsisPrefix"] == "gemini"
+    assert data["flashLimit"] == 1000000
 
 
 def test_sidecar_global_cost_breakdown_by_model_family(tmp_path):

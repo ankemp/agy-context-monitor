@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const MODEL_LIMIT_RULES = [
-  { match: ['carbon', 'argon', 'hydrogen', 'neon', 'orchestrator', 'flash', 'gemini-4'], limit: 1000000 },
+  { match: ['carbon', 'argon', 'hydrogen', 'neon', 'orchestrator', 'gemini-4', 'gemini 4'], limit: 512000 },
+  { match: ['flash'], limit: 1000000 },
   { match: ['pro'], limit: 2000000 },
   { match: ['gemini'], limit: 1000000 },
   { match: ['claude', 'sonnet', 'opus'], limit: 200000 },
@@ -444,8 +445,17 @@ export function queryVelocityMetrics(db, options = {}) {
   };
 }
 
+export function extractActiveModel(modelName) {
+  if (!modelName) return '';
+  const parts = String(modelName)
+    .split(/\s*(?:→|➔|->)\s*/)
+    .map(seg => seg.trim())
+    .filter(seg => seg && seg !== '...' && seg !== '…');
+  return parts.length ? parts[parts.length - 1] : '';
+}
+
 export function getModelContextLimit(modelName) {
-  const lower = (modelName || '').toLowerCase();
+  const lower = extractActiveModel(modelName).toLowerCase();
   for (const rule of MODEL_LIMIT_RULES) {
     if (rule.match.some(m => lower.includes(m))) {
       return rule.limit;
@@ -455,7 +465,7 @@ export function getModelContextLimit(modelName) {
 }
 
 export function getModelQuotaPrefix(modelName) {
-  const lower = (modelName || '').toLowerCase();
+  const lower = extractActiveModel(modelName).toLowerCase();
   const is3p = lower.includes('claude')
     || lower.includes('sonnet')
     || lower.includes('opus')

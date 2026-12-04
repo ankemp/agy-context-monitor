@@ -23,6 +23,7 @@ __all__ = [
     "StepCostBreakdown",
     "calculate_step_cost",
     "calculate_step_cost_breakdown",
+    "extract_active_model",
     "extract_model_switch",
     "extract_native_step_models",
     "extract_native_step_tokens",
@@ -45,6 +46,7 @@ RAW_MODEL_DISPLAY_MAP: dict[str, str] = {
     "gemini-4-argon-b": "Gemini 4 Argon (High)",
     "gemini-4-carbon": "Gemini 4 Carbon (Medium)",
     "gemini-4-hydrogen": "Gemini 4 Hydrogen (High)",
+    "gemini-4-hydrogen-tiered-high": "Gemini 4 Hydrogen (High)",
     "gemini-4-neon": "Gemini 4 Neon (High)",
     "gemini-pro-orchestrator": "Orchestrator (Carbon)",
     "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
@@ -61,7 +63,10 @@ RAW_MODEL_DISPLAY_MAP: dict[str, str] = {
     "model_placeholder_m525": "Gemini 4 Hydrogen (High)",
     "model_placeholder_m526": "Gemini 4 Hydrogen (Medium)",
     "model_placeholder_m528": "Gemini 4 Hydrogen (XHigh)",
+    "model_placeholder_m530": "Gemini 4 Hydrogen (High)",
+    "model_placeholder_m532": "Gemini 4 Neon (High)",
     "model_placeholder_m533": "Gemini 4 Neon (Medium)",
+    "model_placeholder_m535": "Gemini 4 Neon (XHigh)",
     "model_placeholder_m537": "Orchestrator (Neon)",
     "model_placeholder_m667": "Orchestrator (Carbon)",
     "model_placeholder_m669": "Gemini Flash",
@@ -113,20 +118,34 @@ POST_INTRO_CACHED_INPUT_PRICING: dict[str, float] = {
 CACHE_TTL_SECONDS: int = 300
 
 MODEL_CONTEXT_LIMITS: dict[str, int] = {
-    "carbon": 1_000_000,
-    "argon": 1_000_000,
-    "neon": 1_000_000,
-    "hydrogen": 1_000_000,
+    "carbon": 512_000,
+    "argon": 512_000,
+    "neon": 512_000,
+    "hydrogen": 512_000,
     "flash": 1_000_000,
     "pro": 2_000_000,
     "claude": 200_000,
     "gpt": 128_000,
 }
 
+_MODEL_TRANSITION_SPLIT_RE = re.compile(r"\s*(?:→|➔|->)\s*")
+
+
+def extract_active_model(model_name: str) -> str:
+    """Extracts the active (terminal) model name from a transition chain."""
+    if not model_name:
+        return ""
+    parts = [
+        seg.strip()
+        for seg in _MODEL_TRANSITION_SPLIT_RE.split(str(model_name))
+        if seg.strip() and seg.strip() not in ("...", "…")
+    ]
+    return parts[-1] if parts else ""
+
 
 def get_pricing_key(model_name: str) -> str:
     """Resolves a model name string to its canonical pricing key."""
-    m = (model_name or "").lower()
+    m = extract_active_model(model_name).lower()
     if "neon" in m:
         return "neon"
     if "hydrogen" in m:

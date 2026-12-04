@@ -492,7 +492,7 @@ def test_argon_pricing_and_context_limit():
         "Gemini 4 Argo (High)",
     ]:
         assert get_pricing_key(name) == "argon"
-        assert get_model_context_limit(name) == 1_000_000
+        assert get_model_context_limit(name) == 512_000
 
     # 100k input tokens + 2k output tokens on Argon:
     # (100_000 / 1M * 2.00) + (2_000 / 1M * 10.00) = 0.20 + 0.02 = 0.22
@@ -827,7 +827,7 @@ def test_carbon_hydrogen_pricing_and_context_limits():
         "gemini-pro-orchestrator",
     ]:
         assert get_pricing_key(name) == "carbon"
-        assert get_model_context_limit(name) == 1_000_000
+        assert get_model_context_limit(name) == 512_000
 
     for name in [
         "Gemini 4 Hydrogen (High)",
@@ -836,7 +836,7 @@ def test_carbon_hydrogen_pricing_and_context_limits():
         "gemini-4-hydrogen",
     ]:
         assert get_pricing_key(name) == "hydrogen"
-        assert get_model_context_limit(name) == 1_000_000
+        assert get_model_context_limit(name) == 512_000
 
     # Hydrogen: 100k uncached + 200k cached + 10k output (flat across 1M context)
     # 100k * 1.50/M (0.15) + 200k * 0.075/M (0.015) + 10k * 7.50/M (0.075) = 0.24
@@ -914,7 +914,7 @@ def test_neon_pricing_and_context_limits():
         "gemini-4-neon",
     ]:
         assert get_pricing_key(name) == "neon"
-        assert get_model_context_limit(name) == 1_000_000
+        assert get_model_context_limit(name) == 512_000
 
     # Neon: 100k uncached + 200k cached + 10k output (flat across 1M context)
     # 100k * 3.00/M (0.30) + 200k * 0.15/M (0.03) + 10k * 15.00/M (0.15) = 0.48
@@ -1179,7 +1179,7 @@ def test_ingest_and_backfill_parity_with_native_gemini4_tokens(tmp_path):
     assert bf is not None
 
     assert ing["latest_model"] == "Gemini 4 Hydrogen (High)"
-    assert ing["latest_max_tokens"] == 1_000_000
+    assert ing["latest_max_tokens"] == 512_000
     assert ing["active_context_tokens"] == 23_500
     assert ing["billed_cost"] == pytest.approx(0.0375 + 0.008325)
     assert bf["conversation"]["billed_cost"] == pytest.approx(ing["billed_cost"])
@@ -1323,5 +1323,36 @@ def test_calculate_step_cost_breakdown_returns_named_tuple():
         res.billed_cost, res.billed_input_tokens, res.billed_output_tokens,
         res.cache_read_tokens, res.cache_savings_cost,
     )
+
+
+def test_extract_active_model_and_transition_chain_limits():
+    from context_monitor.pricing import (
+        extract_active_model,
+        get_model_context_limit,
+        get_pricing_key,
+        normalize_native_model_name,
+    )
+
+    assert extract_active_model("Gemini 4 Neon (High) → Claude Opus 5.5 (High)") == "Claude Opus 5.5 (High)"
+    assert extract_active_model("Gemini 4 Argon (Medium) → ... → Gemini 3.8 Flash (High)") == "Gemini 3.8 Flash (High)"
+    assert extract_active_model("Claude 3.7 Sonnet -> Gemini 4 Neon (High)") == "Gemini 4 Neon (High)"
+    assert extract_active_model("Gemini 4 Hydrogen (High) ➔ ") == "Gemini 4 Hydrogen (High)"
+    assert extract_active_model("Gemini 4 Neon (High) → … → ") == "Gemini 4 Neon (High)"
+    assert extract_active_model("") == ""
+
+    assert get_pricing_key("Gemini 4 Neon (High) → Claude Opus 5.5 (High)") == "claude"
+    assert get_model_context_limit("Gemini 4 Neon (High) → Claude Opus 5.5 (High)") == 200_000
+    assert get_pricing_key("Claude Opus 5.5 (High) → Gemini 4 Neon (High)") == "neon"
+    assert get_model_context_limit("Claude Opus 5.5 (High) → Gemini 4 Neon (High)") == 512_000
+    assert get_pricing_key("Gemini 4 Argon (Medium) → ... → Gemini 3.8 Flash (High)") == "flash"
+    assert get_model_context_limit("Gemini 4 Argon (Medium) → ... → Gemini 3.8 Flash (High)") == 1_000_000
+    assert get_model_context_limit("gemini-4-hydrogen-tiered-high") == 512_000
+    assert get_model_context_limit("Gemini 4 Hydrogen (Orchestrator)") == 512_000
+
+    assert normalize_native_model_name("gemini-4-hydrogen-tiered-high", "", "") == "Gemini 4 Hydrogen (High)"
+    assert normalize_native_model_name("", "", "MODEL_PLACEHOLDER_M530") == "Gemini 4 Hydrogen (High)"
+    assert normalize_native_model_name("", "", "MODEL_PLACEHOLDER_M532") == "Gemini 4 Neon (High)"
+    assert normalize_native_model_name("", "", "MODEL_PLACEHOLDER_M535") == "Gemini 4 Neon (XHigh)"
+
 
 
