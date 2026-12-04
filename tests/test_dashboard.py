@@ -8390,6 +8390,187 @@ def test_api_routes_expose_cache_metrics_and_zero_input_safety(tmp_path, monkeyp
         conn.close()
 
 
+def test_cache_hit_rate_excludes_non_cacheable_models(tmp_path):
+    """Non-cacheable models (Flash, Pro, Claude, GPT) must be excluded from cache hit rate denominators."""
+    db_file = tmp_path / "cache_filter.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    try:
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        conn.executemany(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens,
+                billed_output_tokens, cache_read_tokens, cache_savings_cost,
+                parent_id, root_id, depth
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "c_carbon",
+                    "Carbon Root",
+                    "projA",
+                    "Gemini 4 Carbon",
+                    f"{today_str}T10:00:00Z",
+                    f"{today_str}T10:05:00Z",
+                    1,
+                    101_000,
+                    0.10,
+                    100_000,
+                    1_000,
+                    80_000,
+                    0.304,
+                    None,
+                    "c_carbon",
+                    0,
+                ),
+                (
+                    "c_flash_sub",
+                    "Flash Subagent",
+                    "projA",
+                    "Gemini 3.8 Flash (High)",
+                    f"{today_str}T10:02:00Z",
+                    f"{today_str}T10:04:00Z",
+                    1,
+                    50_500,
+                    0.01,
+                    50_000,
+                    500,
+                    0,
+                    0.0,
+                    "c_carbon",
+                    "c_carbon",
+                    1,
+                ),
+                (
+                    "c_flash_root",
+                    "Flash Root",
+                    "projA",
+                    "Gemini 3.8 Flash (High)",
+                    f"{today_str}T11:00:00Z",
+                    f"{today_str}T11:05:00Z",
+                    1,
+                    202_000,
+                    0.03,
+                    200_000,
+                    2_000,
+                    10_000,
+                    0.0,
+                    None,
+                    "c_flash_root",
+                    0,
+                ),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, created_at, source, step_type,
+                category, activity, tool_or_source, est_tokens, phase,
+                model_name, billed_cost, billed_input_tokens, billed_output_tokens,
+                cache_read_tokens, cache_savings_cost
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "c_carbon",
+                    1,
+                    f"{today_str}T10:00:05Z",
+                    "planner",
+                    "PLANNER_RESPONSE",
+                    "context",
+                    "Reasoning",
+                    "Planner",
+                    101_000,
+                    "execution",
+                    "Gemini 4 Carbon",
+                    0.10,
+                    100_000,
+                    1_000,
+                    80_000,
+                    0.304,
+                ),
+                (
+                    "c_carbon",
+                    2,
+                    f"{today_str}T10:01:05Z",
+                    "planner",
+                    "PLANNER_RESPONSE",
+                    "context",
+                    "Reasoning",
+                    "Planner",
+                    10_000,
+                    "execution",
+                    "Gemini 3.8 Flash (High)",
+                    0.01,
+                    20_000,
+                    500,
+                    5_000,
+                    0.0,
+                ),
+                (
+                    "c_flash_sub",
+                    1,
+                    f"{today_str}T10:02:05Z",
+                    "planner",
+                    "PLANNER_RESPONSE",
+                    "context",
+                    "Reasoning",
+                    "Planner",
+                    50_500,
+                    "execution",
+                    "Gemini 3.8 Flash (High)",
+                    0.01,
+                    50_000,
+                    500,
+                    0,
+                    0.0,
+                ),
+                (
+                    "c_flash_root",
+                    1,
+                    f"{today_str}T11:00:05Z",
+                    "planner",
+                    "PLANNER_RESPONSE",
+                    "context",
+                    "Reasoning",
+                    "Planner",
+                    202_000,
+                    "execution",
+                    "Gemini 3.8 Flash (High)",
+                    0.03,
+                    200_000,
+                    2_000,
+                    10_000,
+                    0.0,
+                ),
+            ],
+        )
+        conn.commit()
+
+        summary = api_routes.query_summary_data(conn)
+        assert summary["total_billed_input_tokens"] == 350_000
+        assert summary["cacheable_billed_input_tokens"] == 100_000
+        assert summary["cacheable_cache_read_tokens"] == 80_000
+        assert summary["cache_hit_rate"] == 80.0
+
+        convs = api_routes.query_conversations_list(conn, tz="UTC", view_mode="hierarchy")
+        carbon_root = next(c for c in convs if c["id"] == "c_carbon")
+        assert carbon_root["cache_hit_rate"] == 80.0
+        assert carbon_root["fleet_cache_hit_rate"] == 80.0
+        assert carbon_root["subagents"][0]["cache_hit_rate"] == 0.0
+        flash_root = next(c for c in convs if c["id"] == "c_flash_root")
+        assert flash_root["cache_hit_rate"] == 0.0
+
+        details = api_routes.query_session_details(conn, "c_carbon", tz="UTC")
+        assert details["conversation"]["cache_hit_rate"] == 80.0
+        assert details["steps"][0]["cache_hit_rate"] == 80.0
+        assert details["steps"][1]["cache_hit_rate"] == 0.0
+    finally:
+        conn.close()
+
+
 def test_dashboard_cache_rate_frontend_rendering():
     """Verifies KPI cache sub-label, Hygiene diagnostics card, Cache Split timeline mode,
     tooltip footers, and Session Deep-Dive modal cache scorecard/column in Node.js."""
@@ -8565,6 +8746,23 @@ def test_dashboard_cache_rate_frontend_rendering():
       assert(elements.cardApiValue.title.includes('$2.80'), `cardApiValue.title missing savings: ${{elements.cardApiValue.title}}`);
       assert(!elements.cardDiagReRead.title.includes('Context cache health'), `cardDiagReRead.title still has Context cache health`);
       assert(elements.cardDiagReRead.title.includes('File re-read health:'), `cardDiagReRead.title missing File re-read health:`);
+
+      // 1b. renderKPIs with separate cacheable_* fields (non-cacheable models excluded)
+      api.renderKPIs({{
+        total_billed_cost: 20.0,
+        total_billed_input_tokens: 40000000,
+        total_billed_output_tokens: 100000,
+        total_cache_read_tokens: 12400000,
+        cacheable_billed_input_tokens: 16000000,
+        cacheable_cache_read_tokens: 12000000,
+        cache_hit_rate: 75.0,
+        total_cache_savings_cost: 21.0,
+        re_read_rate: 10.0,
+        total_re_reads: 2,
+        re_read_waste_tokens: 1500
+      }});
+      assert(elements.diagCacheRate.textContent === '75.0%', `cacheable diagCacheRate: ${{elements.diagCacheRate.textContent}}`);
+      assert(elements.diagCacheTokens.textContent === '12.00M / 16.00M in', `cacheable diagCacheTokens: ${{elements.diagCacheTokens.textContent}}`);
 
       // 2. renderKPIs with zero billed input
       api.renderKPIs({{

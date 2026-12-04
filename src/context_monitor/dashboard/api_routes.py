@@ -18,6 +18,7 @@ from context_monitor.pricing import (
     get_model_context_limit,
     get_model_family,
     get_pricing_key,
+    is_cacheable_model,
     is_legacy_model,
 )
 from context_monitor.quota import (
@@ -691,44 +692,65 @@ def query_summary_data(conn, tz=None, project=None):
     total_billed_output_tokens = row["total_billed_output_tokens"] or 0
     total_cache_read_tokens = int(row["total_cache_read_tokens"] or 0)
     total_cache_savings_cost = float(row["total_cache_savings_cost"] or 0.0)
-    cache_hit_rate = _compute_cache_hit_rate(
-        total_cache_read_tokens, total_billed_input_tokens
-    )
 
     models = []
     model_data: dict[str, dict[str, Any]] = {}
-    if project:
-        if project == "(unassigned)":
-            model_sql = """
+    cacheable_billed_input_tokens = 0
+    cacheable_cache_read_tokens = 0
+
+    def _build_model_sql(cache_select: str) -> tuple[str, tuple[Any, ...]]:
+        if project:
+            if project == "(unassigned)":
+                return (
+                    f"""
+                    SELECT s.model_name as mname,
+                           COUNT(*) as steps,
+                           SUM(COALESCE(s.billed_input_tokens, 0) + COALESCE(s.billed_output_tokens, 0)) as tokens,
+                           SUM(COALESCE(s.billed_input_tokens, 0)) as billed_input_tokens,
+                           {cache_select}
+                    FROM steps s
+                    WHERE s.conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = '')
+                    GROUP BY s.model_name
+                """,
+                    (),
+                )
+            return (
+                f"""
                 SELECT s.model_name as mname,
                        COUNT(*) as steps,
-                       SUM(COALESCE(s.billed_input_tokens, 0) + COALESCE(s.billed_output_tokens, 0)) as tokens
-                FROM steps s
-                WHERE s.conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = '')
-                GROUP BY s.model_name
-            """
-            model_params = ()
-        else:
-            model_sql = """
-                SELECT s.model_name as mname,
-                       COUNT(*) as steps,
-                       SUM(COALESCE(s.billed_input_tokens, 0) + COALESCE(s.billed_output_tokens, 0)) as tokens
+                       SUM(COALESCE(s.billed_input_tokens, 0) + COALESCE(s.billed_output_tokens, 0)) as tokens,
+                       SUM(COALESCE(s.billed_input_tokens, 0)) as billed_input_tokens,
+                       {cache_select}
                 FROM steps s
                 WHERE s.conversation_id IN (SELECT id FROM conversations WHERE project = ?)
                 GROUP BY s.model_name
-            """
-            model_params = (project,)
-    else:
-        model_sql = """
+            """,
+                (project,),
+            )
+        return (
+            f"""
             SELECT model_name as mname,
                    COUNT(*) as steps,
-                   SUM(COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)) as tokens
+                   SUM(COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)) as tokens,
+                   SUM(COALESCE(billed_input_tokens, 0)) as billed_input_tokens,
+                   {cache_select}
             FROM steps
             GROUP BY model_name
-        """
-        model_params = ()
+        """,
+            (),
+        )
 
-    def _merge_model_bucket(model_name: str, steps_cnt: int, tok_cnt: int) -> None:
+    def _merge_model_bucket(
+        model_name: str,
+        steps_cnt: int,
+        tok_cnt: int,
+        billed_in_cnt: int = 0,
+        cache_read_cnt: int = 0,
+    ) -> None:
+        nonlocal cacheable_billed_input_tokens, cacheable_cache_read_tokens
+        if is_cacheable_model(model_name):
+            cacheable_billed_input_tokens += int(billed_in_cnt or 0)
+            cacheable_cache_read_tokens += int(cache_read_cnt or 0)
         if model_name in model_data:
             model_data[model_name]["steps"] += steps_cnt
             model_data[model_name]["tokens"] += tok_cnt
@@ -739,7 +761,17 @@ def query_summary_data(conn, tz=None, project=None):
                 "tokens": tok_cnt,
             }
 
-    model_rows = cur.execute(model_sql, model_params).fetchall()
+    try:
+        model_sql, model_params = _build_model_sql(
+            "SUM(COALESCE(cache_read_tokens, 0)) as cache_read_tokens"
+        )
+        model_rows = cur.execute(model_sql, model_params).fetchall()
+        has_step_cache_col = True
+    except sqlite3.OperationalError:
+        model_sql, model_params = _build_model_sql("0 as cache_read_tokens")
+        model_rows = cur.execute(model_sql, model_params).fetchall()
+        has_step_cache_col = False
+
     has_resolved_nulls = False
     for r in model_rows:
         name = r["mname"]
@@ -759,10 +791,17 @@ def query_summary_data(conn, tz=None, project=None):
                     null_where_extra = " AND c.project = ?"
                     null_params = (project,)
 
+                null_cache_select = (
+                    "SUM(COALESCE(s.cache_read_tokens, 0)) as cache_read_tokens"
+                    if has_step_cache_col
+                    else "0 as cache_read_tokens"
+                )
                 null_sql = f"""
                     SELECT COALESCE(NULLIF(TRIM(c.model_name), ''), 'Gemini Flash') as cname,
                            COUNT(*) as steps,
-                           SUM(COALESCE(s.billed_input_tokens, 0) + COALESCE(s.billed_output_tokens, 0)) as tokens
+                           SUM(COALESCE(s.billed_input_tokens, 0) + COALESCE(s.billed_output_tokens, 0)) as tokens,
+                           SUM(COALESCE(s.billed_input_tokens, 0)) as billed_input_tokens,
+                           {null_cache_select}
                     FROM steps s
                     {join_clause}
                     WHERE (s.model_name IS NULL OR s.model_name = ''){null_where_extra}
@@ -772,11 +811,25 @@ def query_summary_data(conn, tz=None, project=None):
                 for null_row in null_rows:
                     cname = null_row["cname"] or "Gemini Flash"
                     _merge_model_bucket(
-                        cname, null_row["steps"] or 0, null_row["tokens"] or 0
+                        cname,
+                        null_row["steps"] or 0,
+                        null_row["tokens"] or 0,
+                        null_row["billed_input_tokens"] or 0,
+                        null_row["cache_read_tokens"] or 0,
                     )
             continue
 
-        _merge_model_bucket(name, r["steps"] or 0, r["tokens"] or 0)
+        _merge_model_bucket(
+            name,
+            r["steps"] or 0,
+            r["tokens"] or 0,
+            r["billed_input_tokens"] or 0,
+            r["cache_read_tokens"] or 0,
+        )
+
+    cache_hit_rate = _compute_cache_hit_rate(
+        cacheable_cache_read_tokens, cacheable_billed_input_tokens
+    )
 
     models = sorted(model_data.values(), key=lambda x: x["tokens"], reverse=True)
     for m in models:
@@ -860,6 +913,8 @@ def query_summary_data(conn, tz=None, project=None):
         "total_billed_input_tokens": total_billed_input_tokens,
         "total_billed_output_tokens": total_billed_output_tokens,
         "total_cache_read_tokens": total_cache_read_tokens,
+        "cacheable_billed_input_tokens": cacheable_billed_input_tokens,
+        "cacheable_cache_read_tokens": cacheable_cache_read_tokens,
         "cache_hit_rate": cache_hit_rate,
         "total_cache_savings_cost": round(total_cache_savings_cost, 2),
         "avg_steps": round(row["avg_steps"] or 0, 1),
@@ -2151,13 +2206,17 @@ def query_conversations_list(
             d_cache_savings_raw = float(dr["cache_savings_cost"] or 0.0)
             raw_desc_savings_by_id[dr["id"]] = d_cache_savings_raw
             d_cache_savings = round(d_cache_savings_raw, 4)
-            d_cache_hit_rate = _compute_cache_hit_rate(d_cache_read, d_billed_in)
             dr_m_used = dr["model_name"] or "Gemini"
             try:
                 if "models_used" in dr.keys() and dr["models_used"]:
                     dr_m_used = dr["models_used"]
             except Exception:
                 pass
+            d_cache_hit_rate = (
+                _compute_cache_hit_rate(d_cache_read, d_billed_in)
+                if is_cacheable_model(dr["model_name"] or dr_m_used)
+                else 0.0
+            )
             d_cost = round(dr["billed_cost"] or 0.0, 2)
             d_w_pct, d_5h_pct = _compute_quota_pcts(d_cost, dr_m_used, bucket_caps)
             descendant_vel = compute_active_velocity(
@@ -2252,7 +2311,11 @@ def query_conversations_list(
         c_cache_read = int(r["cache_read_tokens"] or 0)
         c_cache_savings_raw = float(r["cache_savings_cost"] or 0.0)
         c_cache_savings = round(c_cache_savings_raw, 4)
-        c_cache_hit_rate = _compute_cache_hit_rate(c_cache_read, c_billed_in)
+        c_model_for_cache = r["model_name"] or "Gemini"
+        c_cacheable = is_cacheable_model(c_model_for_cache)
+        c_cache_hit_rate = (
+            _compute_cache_hit_rate(c_cache_read, c_billed_in) if c_cacheable else 0.0
+        )
         c_cost = round(r["billed_cost"] or 0.0, 2)
         c_steps = r["total_steps"] or 0
         c_id = r["id"]
@@ -2265,13 +2328,23 @@ def query_conversations_list(
         fleet_steps = c_steps + sum(d["total_steps"] for d in all_desc)
         fleet_billed_in = c_billed_in + sum(d["billed_input_tokens"] for d in all_desc)
         fleet_cache_read = c_cache_read + sum(d["cache_read_tokens"] for d in all_desc)
+        fleet_cacheable_billed_in = (c_billed_in if c_cacheable else 0) + sum(
+            d["billed_input_tokens"]
+            for d in all_desc
+            if is_cacheable_model(d.get("model_name") or "")
+        )
+        fleet_cacheable_read = (c_cache_read if c_cacheable else 0) + sum(
+            d["cache_read_tokens"]
+            for d in all_desc
+            if is_cacheable_model(d.get("model_name") or "")
+        )
         fleet_cache_savings = round(
             c_cache_savings_raw
             + sum(raw_desc_savings_by_id.get(d["id"], d["cache_savings_cost"]) for d in all_desc),
             4,
         )
         fleet_cache_hit_rate = _compute_cache_hit_rate(
-            fleet_cache_read, fleet_billed_in
+            fleet_cacheable_read, fleet_cacheable_billed_in
         )
         fleet_compaction = c_compaction + sum(
             d.get("compaction_count", 0) for d in all_desc
@@ -2644,7 +2717,11 @@ def query_session_details(conn, cid, tz=None):
         s_cache_read = int(d.get("cache_read_tokens") or 0)
         d["cache_read_tokens"] = s_cache_read
         d["cache_savings_cost"] = round(float(d.get("cache_savings_cost") or 0.0), 4)
-        d["cache_hit_rate"] = _compute_cache_hit_rate(s_cache_read, s_billed_in)
+        d["cache_hit_rate"] = (
+            _compute_cache_hit_rate(s_cache_read, s_billed_in)
+            if is_cacheable_model(s_m)
+            else 0.0
+        )
         steps.append(d)
 
     cat_rows = cur.execute(
@@ -2692,7 +2769,26 @@ def query_session_details(conn, cid, tz=None):
     conv_dict["cache_savings_cost"] = round(
         float(conv_dict.get("cache_savings_cost") or 0.0), 4
     )
-    conv_dict["cache_hit_rate"] = _compute_cache_hit_rate(c_cache_read, c_billed_in)
+    if steps:
+        conv_cacheable_in = sum(
+            int(s.get("billed_input_tokens") or 0)
+            for s in steps
+            if is_cacheable_model(s.get("model_name") or conv_model)
+        )
+        conv_cacheable_read = sum(
+            int(s.get("cache_read_tokens") or 0)
+            for s in steps
+            if is_cacheable_model(s.get("model_name") or conv_model)
+        )
+    elif is_cacheable_model(conv_model):
+        conv_cacheable_in = c_billed_in
+        conv_cacheable_read = c_cache_read
+    else:
+        conv_cacheable_in = 0
+        conv_cacheable_read = 0
+    conv_dict["cache_hit_rate"] = _compute_cache_hit_rate(
+        conv_cacheable_read, conv_cacheable_in
+    )
 
     c_billed_cost = conv_dict.get("billed_cost") or 0.0
     conv_quota = calculate_quota_metrics(

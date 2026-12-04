@@ -31,6 +31,7 @@ __all__ = [
     "get_model_context_limit",
     "get_model_family",
     "get_pricing_key",
+    "is_cacheable_model",
     "is_legacy_model",
     "normalize_native_model_name",
     "recompute_step_costs",
@@ -163,6 +164,11 @@ def get_pricing_key(model_name: str) -> str:
     if "pro" in m:
         return "pro"
     return "flash"
+
+
+def is_cacheable_model(model_name: str) -> bool:
+    """Returns True if the model's pricing family supports prompt caching."""
+    return get_pricing_key(model_name) in CACHED_INPUT_PRICING
 
 
 def get_effective_rates(

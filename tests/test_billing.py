@@ -1355,4 +1355,23 @@ def test_extract_active_model_and_transition_chain_limits():
     assert normalize_native_model_name("", "", "MODEL_PLACEHOLDER_M535") == "Gemini 4 Neon (XHigh)"
 
 
+def test_is_cacheable_model():
+    from context_monitor.pricing import is_cacheable_model
+
+    assert is_cacheable_model("Gemini 4 Carbon (Medium)") is True
+    assert is_cacheable_model("Gemini 4 Argon (High)") is True
+    assert is_cacheable_model("Gemini 4 Neon (High)") is True
+    assert is_cacheable_model("Gemini 4 Hydrogen (Medium)") is True
+    assert is_cacheable_model("Orchestrator") is True
+    assert is_cacheable_model("Gemini 3.8 Flash (High) -> Gemini 4 Hydrogen (High)") is True
+
+    assert is_cacheable_model("Gemini 3.8 Flash (High)") is False
+    assert is_cacheable_model("Gemini Flash") is False
+    assert is_cacheable_model("Gemini 3.1 Pro (High)") is False
+    assert is_cacheable_model("Claude Opus 5.5 (High)") is False
+    assert is_cacheable_model("GPT-4o") is False
+    assert is_cacheable_model("Gemini 4 Neon (High) → Claude Opus 5.5 (High)") is False
+
+
+
 

@@ -1093,18 +1093,28 @@
       const cacheSavingsStr = cacheSavings.toFixed(2);
       const billedInTokens = Number(data.total_billed_input_tokens || 0);
       const cachedReadTokens = Number(data.total_cache_read_tokens || 0);
+      const cacheableBilledInTokens = Number(
+        data.cacheable_billed_input_tokens !== undefined
+          ? data.cacheable_billed_input_tokens
+          : billedInTokens
+      );
+      const cacheableCachedTokens = Number(
+        data.cacheable_cache_read_tokens !== undefined
+          ? data.cacheable_cache_read_tokens
+          : cachedReadTokens
+      );
 
       const elKpiCacheSavings = document.getElementById('kpiCacheSavings');
       if (elKpiCacheSavings) {
-        elKpiCacheSavings.textContent = billedInTokens > 0
+        elKpiCacheSavings.textContent = cacheableBilledInTokens > 0
           ? `${cacheHitRate.toFixed(1)}% cached · $${cacheSavingsStr} saved`
-          : 'No cached input yet';
+          : (billedInTokens > 0 ? 'No cacheable input yet' : 'No cached input yet');
       }
       const cardApiValue = document.getElementById('cardApiValue');
       if (cardApiValue) {
         const baseApiTooltip = 'Calculated as the multi-turn cumulative context cost (with implicit KV cache-read discounts on Gemini 4) across Gemini 4 Carbon/Argon ($2-$4/M in, $10-$20/M out), Neon ($3/M in, $15/M out), Hydrogen ($1.50/M in, $7.50/M out), Pro ($1.25-$2.50/M), Flash ($0.075-$0.15/M), and 3P models.';
-        cardApiValue.title = billedInTokens > 0
-          ? `${baseApiTooltip}\nPrompt Cache Savings: ${cacheHitRate.toFixed(1)}% cached (${formatTokens(cachedReadTokens)} / ${formatTokens(billedInTokens)} in) saving $${cacheSavingsStr}.`
+        cardApiValue.title = cacheableBilledInTokens > 0
+          ? `${baseApiTooltip}\nPrompt Cache Savings: ${cacheHitRate.toFixed(1)}% cached (${formatTokens(cacheableCachedTokens)} / ${formatTokens(cacheableBilledInTokens)} cacheable in) saving $${cacheSavingsStr}.`
           : baseApiTooltip;
       }
 
@@ -1235,12 +1245,12 @@
       const elDiagCacheBar = document.getElementById('diagCacheBar');
       if (elDiagCacheBar) elDiagCacheBar.style.width = `${Math.min(100, Math.max(0, cacheHitRate))}%`;
       const elDiagCacheTokens = document.getElementById('diagCacheTokens');
-      if (elDiagCacheTokens) elDiagCacheTokens.textContent = `${formatTokens(cachedReadTokens)} / ${formatTokens(billedInTokens)} in`;
+      if (elDiagCacheTokens) elDiagCacheTokens.textContent = `${formatTokens(cacheableCachedTokens)} / ${formatTokens(cacheableBilledInTokens)} in`;
       const elDiagCacheSavings = document.getElementById('diagCacheSavings');
       if (elDiagCacheSavings) elDiagCacheSavings.textContent = `$${cacheSavingsStr} saved`;
       const cardDiagCacheRate = document.getElementById('cardDiagCacheRate');
       if (cardDiagCacheRate) {
-        cardDiagCacheRate.title = `Prompt KV cache hit rate: ${cacheHitRate.toFixed(1)}%\n${formatTokens(cachedReadTokens)} cached out of ${formatTokens(billedInTokens)} billed input tokens.\nEstimated cache savings: $${cacheSavingsStr}.`;
+        cardDiagCacheRate.title = `Prompt KV cache hit rate: ${cacheHitRate.toFixed(1)}%\n${formatTokens(cacheableCachedTokens)} cached out of ${formatTokens(cacheableBilledInTokens)} cache-eligible input tokens.\nEstimated cache savings: $${cacheSavingsStr}.`;
       }
 
       // Bloat Table
