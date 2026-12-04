@@ -13,13 +13,14 @@ Performs lightweight, zero-overhead transcript analysis:
 3. Returns empty JSON {} to keep conversation context 100% clean.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
 from typing import Any
 
 _root = Path(__file__).resolve().parent.parent
@@ -1171,6 +1172,189 @@ def _is_schema_mismatch_error(exc: sqlite3.OperationalError) -> bool:
     )
 
 
+DEFAULT_BRAIN_DIR = Path(os.path.expanduser("~/.gemini/antigravity/brain"))
+CHILD_SYNC_TIME_BUDGET_SEC = 2.5
+
+
+def _resolve_brain_dir_from_transcript(transcript_path: str | None) -> Path:
+    """Resolve the brain root directory from a transcript path, falling back to DEFAULT_BRAIN_DIR."""
+    if transcript_path:
+        p = Path(transcript_path)
+        parts = p.parts
+        if "brain" in parts:
+            idx = parts.index("brain")
+            return Path(*parts[: idx + 1])
+    return DEFAULT_BRAIN_DIR
+
+
+def _parse_iso_to_utc_ts(ts_str: str | None) -> float | None:
+    """Parse an ISO-8601 timestamp string into a UTC epoch float."""
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _read_transcript_tail_metadata(
+    transcript_path: str,
+) -> tuple[int | None, str | None]:
+    """Read (step_index, created_at) from the last non-empty JSONL line without scanning the whole file."""
+    try:
+        file_size = os.path.getsize(transcript_path)
+        if file_size <= 0:
+            return None, None
+        chunk_size = min(file_size, 65536)
+        with open(transcript_path, "rb") as f:
+            f.seek(file_size - chunk_size)
+            tail = f.read(chunk_size)
+        for raw_line in reversed(tail.splitlines()):
+            line = raw_line.strip()
+            if not line:
+                continue
+            obj = json.loads(line.decode("utf-8", errors="replace"))
+            if not isinstance(obj, dict):
+                return None, None
+            step_idx = obj.get("step_index")
+            created_at = obj.get("created_at")
+            return (
+                int(step_idx) if isinstance(step_idx, int) else None,
+                str(created_at) if isinstance(created_at, str) and created_at else None,
+            )
+    except Exception:
+        return None, None
+    return None, None
+
+
+def _sync_stale_fleet_children(
+    conn: sqlite3.Connection,
+    *,
+    root_id: str,
+    current_cid: str,
+    brain_dir: Path | None = None,
+    conversations_dir: Path | None = None,
+    time_budget_sec: float = CHILD_SYNC_TIME_BUDGET_SEC,
+) -> int:
+    """Sync dispatched fleet children whose transcripts on disk are newer than DB state.
+
+    Swarm workers and custom/plugin subagents do not always receive PostInvocation hooks
+    from the host, leaving their parent-created stub rows at 0 steps / $0.00. Running a
+    bounded staleness check during the parent's PostInvocation hook keeps fleet usage
+    accurate in real time while respecting the hook timeout.
+    """
+    if not root_id or time_budget_sec <= 0:
+        return 0
+    base_brain = brain_dir if brain_dir is not None else DEFAULT_BRAIN_DIR
+    if not base_brain.exists():
+        return 0
+
+    deadline = time.monotonic() + time_budget_sec
+    visited: set[str] = {current_cid}
+    synced = 0
+
+    # Up to 3 passes to pick up grandchildren discovered when a child is synced.
+    for _ in range(3):
+        if time.monotonic() >= deadline:
+            break
+
+        rows = conn.execute(
+            """
+            SELECT
+                c.id,
+                COALESCE(c.total_steps, 0) AS total_steps,
+                c.updated_at,
+                (SELECT MAX(s.step_index) FROM steps s WHERE s.conversation_id = c.id) AS max_step_index
+            FROM conversations c
+            WHERE (c.root_id = ? OR c.parent_id = ?) AND c.id != ?
+            """,
+            (root_id, root_id, current_cid),
+        ).fetchall()
+
+        candidates: list[tuple[int, float, str, str]] = []
+        for row in rows:
+            child_id = row[0]
+            if not child_id or child_id in visited:
+                continue
+            total_steps = int(row[1] or 0)
+            updated_at = row[2]
+            max_step_index = row[3]
+
+            raw_tx = (
+                base_brain
+                / child_id
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            child_tx = resolve_preferred_transcript_path(str(raw_tx))
+            if not os.path.exists(child_tx):
+                visited.add(child_id)
+                continue
+            try:
+                st = os.stat(child_tx)
+            except OSError:
+                visited.add(child_id)
+                continue
+            if st.st_size <= 0:
+                visited.add(child_id)
+                continue
+
+            is_stub = total_steps == 0 or max_step_index is None
+            if is_stub:
+                candidates.append((0, -st.st_mtime, child_id, child_tx))
+                continue
+
+            last_step_idx, last_created_at = _read_transcript_tail_metadata(child_tx)
+            if last_step_idx is not None:
+                is_stale = last_step_idx > int(max_step_index) or bool(
+                    last_created_at and updated_at and last_created_at != updated_at
+                )
+            else:
+                upd_ts = _parse_iso_to_utc_ts(updated_at)
+                is_stale = upd_ts is None or st.st_mtime > upd_ts + 2.0
+
+            if is_stale:
+                candidates.append((1, -st.st_mtime, child_id, child_tx))
+            else:
+                visited.add(child_id)
+
+        if not candidates:
+            break
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        for _, _, child_id, child_tx in candidates:
+            if time.monotonic() >= deadline:
+                return synced
+            visited.add(child_id)
+            try:
+                child_analysis = analyze_transcript(child_tx, cid=child_id)
+                child_model = child_analysis.get("latest_model", DEFAULT_MODEL)
+                _sync_to_sqlite_body(
+                    conn,
+                    child_id,
+                    child_model,
+                    child_analysis,
+                    attach_profile=False,
+                    conversations_dir=conversations_dir,
+                    brain_dir=base_brain,
+                    sync_children=False,
+                    is_child_sync=True,
+                )
+                synced += 1
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                continue
+
+    return synced
+
+
 def _sync_to_sqlite_body(
     conn: sqlite3.Connection,
     cid: str,
@@ -1179,6 +1363,9 @@ def _sync_to_sqlite_body(
     *,
     attach_profile: bool = True,
     conversations_dir: Path | None = None,
+    brain_dir: Path | None = None,
+    sync_children: bool = True,
+    is_child_sync: bool = False,
 ):
     """Execute the transactional SQLite sync and post-commit quota/fleet enrichment."""
     diff_res = None
@@ -1910,6 +2097,21 @@ def _sync_to_sqlite_body(
         refresh_conversation_rollups(conn, cid)
         conn.commit()
 
+    if sync_children and brain_dir is not None:
+        try:
+            _sync_stale_fleet_children(
+                conn,
+                root_id=root_id,
+                current_cid=cid,
+                brain_dir=brain_dir,
+                conversations_dir=conversations_dir,
+            )
+        except Exception:
+            pass
+
+    if is_child_sync:
+        return diff_res
+
     # Query fleet rollups across root + subagents
     try:
         fleet_row = conn.execute(
@@ -1947,6 +2149,8 @@ def sync_to_sqlite(
     attach_profile: bool = True,
     db_path: Path | None = None,
     conversations_dir: Path | None = None,
+    brain_dir: Path | None = None,
+    sync_children: bool = True,
 ):
     """Safely and incrementally syncs session data to SQLite in WAL mode and computes turn diff."""
     diff_res = None
@@ -1954,6 +2158,12 @@ def sync_to_sqlite(
         target_db = Path(db_path) if db_path else DEFAULT_DB_PATH
         if not target_db:
             return None
+        effective_brain_dir = (
+            brain_dir
+            if brain_dir is not None
+            else (DEFAULT_BRAIN_DIR if target_db == DEFAULT_DB_PATH else None)
+        )
+        effective_sync_children = bool(sync_children and effective_brain_dir is not None)
         db_existed = target_db.exists()
         conn = get_db_connection(target_db, timeout=5.0)
         try:
@@ -1967,6 +2177,8 @@ def sync_to_sqlite(
                     analysis,
                     attach_profile=attach_profile,
                     conversations_dir=conversations_dir,
+                    brain_dir=effective_brain_dir,
+                    sync_children=effective_sync_children,
                 )
             except sqlite3.OperationalError as exc:
                 if not _is_schema_mismatch_error(exc):
@@ -1980,6 +2192,8 @@ def sync_to_sqlite(
                     analysis,
                     attach_profile=attach_profile,
                     conversations_dir=conversations_dir,
+                    brain_dir=effective_brain_dir,
+                    sync_children=effective_sync_children,
                 )
         finally:
             conn.close()
@@ -2413,6 +2627,7 @@ def main():
         latest_model,
         analysis,
         attach_profile=should_generate_artifacts(),
+        brain_dir=_resolve_brain_dir_from_transcript(transcript_path),
     )
 
     # Refresh latest_model and max_tokens in case sync_to_sqlite resolved an inherited or native model
