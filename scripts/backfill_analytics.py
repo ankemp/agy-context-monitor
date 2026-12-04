@@ -33,7 +33,7 @@ from context_monitor.db import (  # noqa: E402
     init_db,
     refresh_conversation_rollups,
 )
-from context_monitor.formats import BlockParser  # noqa: E402
+from context_monitor.formats import BlockParser, format_block_storage_content  # noqa: E402
 from context_monitor.pricing import (  # noqa: E402
     DEFAULT_MODEL,
     calculate_step_cost,
@@ -185,13 +185,18 @@ def classify_phase(step_type: str, tool_name: str) -> str:
 
 def _find_transcript_path(conv_dir: Path) -> Path | None:
     """Returns the primary transcript JSONL path inside a brain conversation directory."""
-    for candidate in (
-        conv_dir / ".system_generated" / "logs" / "transcript.jsonl",
-        conv_dir / ".system_generated" / "logs" / "transcript_full.jsonl",
-        conv_dir / "transcript.jsonl",
+    for candidate, require_non_empty in (
+        (conv_dir / ".system_generated" / "logs" / "transcript_full.jsonl", True),
+        (conv_dir / ".system_generated" / "logs" / "transcript.jsonl", False),
+        (conv_dir / "transcript_full.jsonl", True),
+        (conv_dir / "transcript.jsonl", False),
     ):
-        if candidate.exists():
-            return candidate
+        try:
+            if candidate.is_file():
+                if not require_non_empty or candidate.stat().st_size > 0:
+                    return candidate
+        except OSError:
+            continue
     return None
 
 
@@ -445,9 +450,12 @@ def parse_conversation(
                 activity = "Agent Reasoning & Text"
                 tool_or_source = "Agent"
                 category = "Agent Reasoning & Text"
-                if tool_calls:
+                if isinstance(tool_calls, list) and tool_calls:
                     pending_tool_calls = [
-                        (tc.get("name", ""), tc.get("args", {}))
+                        (
+                            str(tc.get("name") or ""),
+                            tc.get("args") if isinstance(tc.get("args"), dict) else {},
+                        )
                         for tc in tool_calls
                         if isinstance(tc, dict)
                     ]
@@ -470,9 +478,15 @@ def parse_conversation(
 
                         project_tracker.observe_tool_args(tc_args)
 
-                        cmd_line = tc_args.get("CommandLine", "")
+                        raw_cmd = tc_args.get("CommandLine")
                         clean_path = str(target_p).strip("\"'") if target_p else None
-                        clean_cmd = str(cmd_line).strip("\"'") if cmd_line else None
+                        clean_cmd = (
+                            str(raw_cmd).strip("\"'")
+                            if raw_cmd not in (None, "")
+                            else None
+                        )
+                        if clean_cmd == "":
+                            clean_cmd = None
 
                         # Check redundant file reads
                         if tc_name == "invoke_subagent":
@@ -498,14 +512,22 @@ def parse_conversation(
                             else:
                                 seen_files.add(norm_path)
                         elif tc_name in ("write_to_file", "write_file"):
-                            code = tc_args.get("Content") or tc_args.get("CodeContent", "")
+                            code = (
+                                tc_args.get("Content")
+                                or tc_args.get("CodeContent")
+                                or ""
+                            )
                             lines_written += len(str(code).splitlines())
                         elif tc_name in (
                             "edit_file",
                             "replace_file_content",
                             "multi_replace_file_content",
                         ):
-                            rep = tc_args.get("Replacement") or tc_args.get("ReplacementContent", "")
+                            rep = (
+                                tc_args.get("Replacement")
+                                or tc_args.get("ReplacementContent")
+                                or ""
+                            )
                             lines_edited += len(str(rep).splitlines())
 
                         mcp_server = None
@@ -513,8 +535,18 @@ def parse_conversation(
                         stored_tool_name = tc_name
 
                         if tc_name == "call_mcp_tool":
-                            server = str(tc_args.get("ServerName", "")).strip("\"'")
-                            t_name = str(tc_args.get("ToolName", "")).strip("\"'")
+                            raw_server = tc_args.get("ServerName")
+                            raw_tool = tc_args.get("ToolName")
+                            server = (
+                                str(raw_server).strip("\"'")
+                                if raw_server is not None
+                                else ""
+                            )
+                            t_name = (
+                                str(raw_tool).strip("\"'")
+                                if raw_tool is not None
+                                else ""
+                            )
                             if server and t_name:
                                 mcp_server = server
                                 mcp_tool = t_name
@@ -718,15 +750,15 @@ def parse_conversation(
                     target = str(target).strip("\"'")
                     if target:
                         detail = f"File: {Path(target).name}"
-                    elif "AbsolutePath" in tool_args:
-                        detail = f"File: {Path(tool_args['AbsolutePath']).name}"
+                    elif tool_args.get("AbsolutePath"):
+                        detail = f"File: {Path(str(tool_args['AbsolutePath']).strip('\"\'')).name}"
                     else:
                         detail = f"File: {extract_file_basename(content)}"
                 elif tool_name == "run_command" or "The command exited" in content:
                     activity = "Shell Output"
                     tool_or_source = "`run_command`"
                     category = "Tool Output: Shell Execution (`run_command`)"
-                    cmd = str(tool_args.get("CommandLine", "")).strip("\"' ")
+                    cmd = str(tool_args.get("CommandLine") or "").strip("\"' ")
                     detail = (
                         f"Cmd: {cmd[:40]}..."
                         if len(cmd) > 40
@@ -739,7 +771,7 @@ def parse_conversation(
                     activity = "Directory Listing"
                     tool_or_source = "`list_dir`"
                     category = "Tool Output: Directory Listings (`list_dir`)"
-                    dir_path = str(tool_args.get("DirectoryPath", "")).strip("\"' ")
+                    dir_path = str(tool_args.get("DirectoryPath") or "").strip("\"' ")
                     detail = (
                         f"Dir: {Path(dir_path).name or dir_path}"
                         if dir_path
@@ -751,13 +783,13 @@ def parse_conversation(
                     activity = "File Search"
                     tool_or_source = "`find_by_name`"
                     category = "Tool Output: File Search (`find_by_name`)"
-                    pattern = str(tool_args.get("Pattern", "")).strip("\"' ")
+                    pattern = str(tool_args.get("Pattern") or "").strip("\"' ")
                     detail = f"Pattern: {pattern}" if pattern else "File search"
                 elif tool_name == "grep_search" or "LineNumber" in content:
                     activity = "Pattern Search"
                     tool_or_source = "`grep_search`"
                     category = "Tool Output: Pattern Search (`grep_search`)"
-                    query = str(tool_args.get("Query", "")).strip("\"' ")
+                    query = str(tool_args.get("Query") or "").strip("\"' ")
                     detail = f"Grep: {query}" if query else "Ripgrep search"
                 elif tool_name in ("write_to_file", "write_file") or "Created file" in content:
                     activity = "File Write"
@@ -791,8 +823,8 @@ def parse_conversation(
                         f"Edit: {Path(target).name}" if target else "Edit diff block"
                     )
                 elif tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
-                    srv = tool_args.get("ServerName", "")
-                    t_n = tool_args.get("ToolName", tool_name)
+                    srv = str(tool_args.get("ServerName") or "").strip("\"' ")
+                    t_n = str(tool_args.get("ToolName") or tool_name or "").strip("\"' ")
                     activity = f"MCP: {srv}/{t_n}" if srv else f"MCP: {t_n}"
                     tool_or_source = f"`{t_n}`"
                     category = "Tool Output: MCP Tools"
@@ -1713,11 +1745,7 @@ def run_backfill(
                     )
                     block_params = []
                     for b in data["parsed_blocks"]:
-                        content_str = b.text
-                        if b.arguments is not None:
-                            import json
-
-                            content_str += "\n" + json.dumps(b.arguments)
+                        content_str = format_block_storage_content(b)
 
                         block_params.append(
                             (

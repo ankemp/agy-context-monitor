@@ -33,7 +33,7 @@ from context_monitor.db import (  # noqa: E402
     refresh_conversation_rollups,
 )
 from context_monitor.diff import DiffResult, diff_block_lists  # noqa: E402
-from context_monitor.formats import BlockParser  # noqa: E402
+from context_monitor.formats import BlockParser, format_block_storage_content  # noqa: E402
 from context_monitor.html_report import generate_html_report  # noqa: E402
 from context_monitor.pricing import (  # noqa: E402
     DEFAULT_MODEL,
@@ -317,6 +317,35 @@ def classify_phase(step_type: str, tool_name: str) -> str:
     return "reasoning"
 
 
+def resolve_preferred_transcript_path(transcript_path: Path | str) -> Path:
+    """Prefer non-empty transcript_full.jsonl over transcript.jsonl when available."""
+    p = Path(transcript_path)
+    if p.is_dir():
+        for rel_path, require_non_empty in (
+            (Path(".system_generated") / "logs" / "transcript_full.jsonl", True),
+            (Path(".system_generated") / "logs" / "transcript.jsonl", False),
+            (Path("transcript_full.jsonl"), True),
+            (Path("transcript.jsonl"), False),
+        ):
+            candidate = p / rel_path
+            try:
+                if candidate.is_file():
+                    if not require_non_empty or candidate.stat().st_size > 0:
+                        return candidate
+            except OSError:
+                continue
+        return p / "transcript.jsonl"
+
+    if p.name == "transcript.jsonl":
+        full_candidate = p.parent / "transcript_full.jsonl"
+        try:
+            if full_candidate.is_file() and full_candidate.stat().st_size > 0:
+                return full_candidate
+        except OSError:
+            pass
+    return p
+
+
 def analyze_transcript(
     transcript_path: Path | str,
     initial_model: str | None = None,
@@ -355,11 +384,7 @@ def analyze_transcript(
     if cid and cid.endswith(".db"):
         cid = cid[:-3]
 
-    if transcript_path.is_dir():
-        t_file = transcript_path / ".system_generated" / "logs" / "transcript.jsonl"
-        if not t_file.exists():
-            t_file = transcript_path / "transcript.jsonl"
-        transcript_path = t_file
+    transcript_path = resolve_preferred_transcript_path(transcript_path)
 
     native_step_models = (
         extract_native_step_models(cid, conversations_dir=conversations_dir)
@@ -498,9 +523,12 @@ def analyze_transcript(
                 activity = "Agent Reasoning & Text"
                 tool_or_source = "Agent"
                 category = "Agent Reasoning & Text"
-                if tool_calls:
+                if isinstance(tool_calls, list) and tool_calls:
                     pending_tool_calls = [
-                        (tc.get("name", ""), tc.get("args", {}))
+                        (
+                            str(tc.get("name") or ""),
+                            tc.get("args") if isinstance(tc.get("args"), dict) else {},
+                        )
                         for tc in tool_calls
                         if isinstance(tc, dict)
                     ]
@@ -520,6 +548,14 @@ def analyze_transcript(
                         )
                         project_tracker.observe_tool_args(tc_args)
                         clean_path = str(target_p).strip("\"'") if target_p else None
+                        raw_cmd = tc_args.get("CommandLine")
+                        cmd_line = (
+                            str(raw_cmd).strip("\"'")
+                            if raw_cmd not in (None, "")
+                            else None
+                        )
+                        if cmd_line == "":
+                            cmd_line = None
 
                         if tc_name == "invoke_subagent":
                             specs = extract_subagent_specs(tc_args)
@@ -544,14 +580,22 @@ def analyze_transcript(
                             else:
                                 seen_files.add(norm_path)
                         elif tc_name in ("write_to_file", "write_file"):
-                            code = tc_args.get("Content") or tc_args.get("CodeContent", "")
+                            code = (
+                                tc_args.get("Content")
+                                or tc_args.get("CodeContent")
+                                or ""
+                            )
                             lines_written += len(str(code).splitlines())
                         elif tc_name in (
                             "edit_file",
                             "replace_file_content",
                             "multi_replace_file_content",
                         ):
-                            rep = tc_args.get("Replacement") or tc_args.get("ReplacementContent", "")
+                            rep = (
+                                tc_args.get("Replacement")
+                                or tc_args.get("ReplacementContent")
+                                or ""
+                            )
                             lines_edited += len(str(rep).splitlines())
 
                         mcp_server = None
@@ -559,8 +603,18 @@ def analyze_transcript(
                         stored_tool_name = tc_name
 
                         if tc_name == "call_mcp_tool":
-                            server = str(tc_args.get("ServerName", "")).strip("\"'")
-                            t_name = str(tc_args.get("ToolName", "")).strip("\"'")
+                            raw_server = tc_args.get("ServerName")
+                            raw_tool = tc_args.get("ToolName")
+                            server = (
+                                str(raw_server).strip("\"'")
+                                if raw_server is not None
+                                else ""
+                            )
+                            t_name = (
+                                str(raw_tool).strip("\"'")
+                                if raw_tool is not None
+                                else ""
+                            )
                             if server and t_name:
                                 mcp_server = server
                                 mcp_tool = t_name
@@ -580,7 +634,7 @@ def analyze_transcript(
                                 "mcp_server": mcp_server,
                                 "mcp_tool": mcp_tool,
                                 "target_path": clean_path,
-                                "command_line": tc_args.get("CommandLine"),
+                                "command_line": cmd_line,
                                 "exit_code": exit_code,
                                 "is_error": is_error,
                             }
@@ -819,15 +873,15 @@ def analyze_transcript(
                     target = str(target).strip("\"'")
                     if target:
                         detail = f"File: {Path(target).name}"
-                    elif "AbsolutePath" in tool_args:
-                        detail = f"File: {Path(tool_args['AbsolutePath']).name}"
+                    elif tool_args.get("AbsolutePath"):
+                        detail = f"File: {Path(str(tool_args['AbsolutePath']).strip('\"\'')).name}"
                     else:
                         detail = f"File: {extract_file_basename(content)}"
                 elif tool_name == "run_command" or "The command exited" in content:
                     activity = "Shell Output"
                     tool_or_source = "`run_command`"
                     category = "Tool Output: Shell Execution (`run_command`)"
-                    cmd = tool_args.get("CommandLine", "").strip()
+                    cmd = str(tool_args.get("CommandLine") or "").strip("\"' ")
                     detail = (
                         f"Cmd: {cmd[:40]}..."
                         if len(cmd) > 40
@@ -840,7 +894,7 @@ def analyze_transcript(
                     activity = "Directory Listing"
                     tool_or_source = "`list_dir`"
                     category = "Tool Output: Directory Listings (`list_dir`)"
-                    dir_path = tool_args.get("DirectoryPath", "")
+                    dir_path = str(tool_args.get("DirectoryPath") or "").strip("\"' ")
                     detail = (
                         f"Dir: {Path(dir_path).name or dir_path}"
                         if dir_path
@@ -852,13 +906,13 @@ def analyze_transcript(
                     activity = "File Search"
                     tool_or_source = "`find_by_name`"
                     category = "Tool Output: File Search (`find_by_name`)"
-                    pattern = tool_args.get("Pattern", "")
+                    pattern = str(tool_args.get("Pattern") or "").strip("\"' ")
                     detail = f"Pattern: {pattern}" if pattern else "File search"
                 elif tool_name == "grep_search" or "LineNumber" in content:
                     activity = "Pattern Search"
                     tool_or_source = "`grep_search`"
                     category = "Tool Output: Pattern Search (`grep_search`)"
-                    query = tool_args.get("Query", "")
+                    query = str(tool_args.get("Query") or "").strip("\"' ")
                     detail = f"Grep: {query}" if query else "Ripgrep search"
                 elif tool_name in ("write_to_file", "write_file") or "Created file" in content:
                     activity = "File Write"
@@ -892,8 +946,8 @@ def analyze_transcript(
                         f"Edit: {Path(target).name}" if target else "Edit diff block"
                     )
                 elif tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
-                    srv = tool_args.get("ServerName", "")
-                    t_n = tool_args.get("ToolName", tool_name)
+                    srv = str(tool_args.get("ServerName") or "").strip("\"' ")
+                    t_n = str(tool_args.get("ToolName") or tool_name or "").strip("\"' ")
                     activity = f"MCP: {srv}/{t_n}" if srv else f"MCP: {t_n}"
                     tool_or_source = f"`{t_n}`"
                     category = "Tool Output: MCP Tools"
@@ -1227,16 +1281,17 @@ def _sync_to_sqlite_body(
                     steps_match = False
                 elif len(curr_steps_le) > 2:
                     existing_step_models = cur.execute(
-                        "SELECT step_index, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? ORDER BY step_index ASC",
+                        "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? ORDER BY step_index ASC",
                         (cid,),
                     ).fetchall()
                     if len(existing_step_models) != len(curr_steps_le) or any(
                         s["step_index"] != r[0]
+                        or int(s.get("est_tokens") or 0) != int(r[1] or 0)
                         or (
                             s.get("model_name", fallback_step_model) or ""
                         )
-                        != (r[1] or "")
-                        or int(s.get("cache_read_tokens") or 0) != int(r[2] or 0)
+                        != (r[2] or "")
+                        or int(s.get("cache_read_tokens") or 0) != int(r[3] or 0)
                         for s, r in zip(curr_steps_le, existing_step_models)
                     ):
                         steps_match = False
@@ -1314,7 +1369,7 @@ def _sync_to_sqlite_body(
 
         if diff_res and diff_res.compaction_detected:
             comp_count += 1
-            pruned_toks += diff_res.removed_tokens
+            pruned_toks += diff_res.pruned_tokens
 
         if parent_id and not is_valid_subagent_id(parent_id):
             parent_id = None
@@ -1741,11 +1796,7 @@ def _sync_to_sqlite_body(
             if blocks_to_insert:
                 block_params = []
                 for b in blocks_to_insert:
-                    content_str = b.text
-                    if b.arguments is not None:
-                        import json
-
-                        content_str += "\n" + json.dumps(b.arguments)
+                    content_str = format_block_storage_content(b)
 
                     block_params.append(
                         (
@@ -1832,11 +1883,7 @@ def _sync_to_sqlite_body(
             if curr_blocks:
                 block_params = []
                 for b in curr_blocks:
-                    content_str = b.text
-                    if b.arguments is not None:
-                        import json
-
-                        content_str += "\n" + json.dumps(b.arguments)
+                    content_str = format_block_storage_content(b)
 
                     block_params.append(
                         (
@@ -2349,7 +2396,7 @@ def main():
             if idx + 1 < len(parts):
                 conversation_id = parts[idx + 1]
 
-    transcript_path = Path(transcript_path_str)
+    transcript_path = resolve_preferred_transcript_path(transcript_path_str)
     analysis = analyze_transcript(
         transcript_path,
         cid=conversation_id
