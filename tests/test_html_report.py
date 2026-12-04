@@ -240,3 +240,38 @@ def test_generate_html_report_with_precomputed_velocity_and_gauge_clamping():
     )
     assert "0 tok/min" in html_out_none
     assert "width: 0.0%;" in html_out_none
+
+
+def test_html_report_system_instructions_and_tools_bucket_not_misclassified():
+    """Verifies System: Instructions & Tools maps to System & Other and active_max resolves from get_model_context_limit."""
+    analysis = {
+        "latest_model": "Gemini 4 Neon (High)",
+        "latest_max_tokens": 0,
+        "total_tokens": 51_200,
+        "active_context_tokens": 51_200,
+        "total_chars": 57_000,
+        "billed_cost": 0.25,
+        "category_stats": {
+            "System: Instructions & Tools": 38_000,
+            "Tool Output: read_file": 19_000,
+        },
+        "steps": [],
+    }
+    html_out = generate_html_report("cid-overhead", "Gemini 4 Neon (High)", 0, analysis)
+
+    # active_max resolves via get_model_context_limit('Gemini 4 Neon (High)') == 512_000 -> 10.0%
+    assert "(512.0k limit)" in html_out
+    assert "Optimal: 10.0%" in html_out
+
+    # System: Instructions & Tools (38,000 / 3.8 = 10.0k) goes to System & Other, not Tools & Results
+    assert 'title="System & Other: ~10.0k' in html_out
+    assert 'title="Tools & Results: ~5.0k' in html_out
+
+    # Also verify None fallback for both latest_max_tokens and max_tokens
+    analysis_none = dict(analysis, latest_max_tokens=None)
+    html_out_none = generate_html_report(
+        "cid-overhead-none", "Gemini 4 Neon (High)", None, analysis_none  # type: ignore[arg-type]
+    )
+    assert "(512.0k limit)" in html_out_none
+    assert "Optimal: 10.0%" in html_out_none
+

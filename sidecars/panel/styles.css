@@ -684,6 +684,10 @@ button {
   background: #f9ab00;
 }
 
+.bar-segment.overhead {
+  background: #78909c;
+}
+
 .bar-segment.user {
   background: #34a853;
 }

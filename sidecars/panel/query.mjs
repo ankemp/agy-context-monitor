@@ -897,6 +897,7 @@ export function createDefaultSession(cid = null, title = 'No conversation record
     model_name: modelName,
     max_tokens: maxTokens,
     active_tokens: 0,
+    system_overhead_tokens: 0,
     pct: 0,
     total_tokens: 0,
     total_steps: 0,
@@ -1132,6 +1133,117 @@ export function getConversationFingerprint(db, cid = null, inspectCid = null) {
   return `${cid || 'global'}|${inspectPart}|${effectiveRoot || ''}|${nodeCount}|${maxUpdated}|${sumSteps}|${sumTokens}|${sumCost}|${sumCompactions}|${quotaStamp}`;
 }
 
+export function computeActiveContextFromDb(db, cid, fallbackTotalTokens = 0) {
+  const fallbackTokens = Number(fallbackTotalTokens) || 0;
+  if (!db || !cid) {
+    return {
+      sinceStep: 0,
+      hasCheckpoint: false,
+      minStep: 0,
+      maxStep: 0,
+      stepCount: 0,
+      activeTokens: fallbackTokens,
+      conversationEst: 0,
+      usedNativeTelemetry: false
+    };
+  }
+
+  let hasCheckpoint = false;
+  let sinceStep = 0;
+
+  try {
+    try {
+      const cpRow = db.prepare(`
+        SELECT MAX(step_index) as cp_step
+        FROM steps
+        WHERE conversation_id = ? AND step_type = 'CHECKPOINT'
+      `).get(cid);
+      hasCheckpoint = cpRow?.cp_step !== null && cpRow?.cp_step !== undefined;
+      sinceStep = hasCheckpoint ? Number(cpRow.cp_step) : 0;
+    } catch {
+      hasCheckpoint = false;
+      sinceStep = 0;
+    }
+
+    const plannerMinStep = hasCheckpoint ? sinceStep + 1 : 0;
+
+    const rangeRow = db.prepare(`
+      SELECT MIN(step_index) as min_step, MAX(step_index) as max_step, COUNT(*) as step_count, SUM(est_tokens) as est_sum
+      FROM steps
+      WHERE conversation_id = ? AND step_index >= ?
+    `).get(cid, sinceStep);
+
+    const conversationEst = rangeRow?.est_sum;
+
+    try {
+      const latestPr = db.prepare(`
+        SELECT step_index, billed_input_tokens, billed_output_tokens
+        FROM steps
+        WHERE conversation_id = ?
+          AND step_type = 'PLANNER_RESPONSE'
+          AND step_index >= ?
+          AND billed_input_tokens > 0
+        ORDER BY step_index DESC
+        LIMIT 1
+      `).get(cid, plannerMinStep);
+
+      if (latestPr) {
+        const postEstRow = db.prepare(`
+          SELECT COALESCE(SUM(est_tokens), 0) as post_est
+          FROM steps
+          WHERE conversation_id = ?
+            AND step_index > ?
+            AND COALESCE(step_type, '') != 'EPHEMERAL_MESSAGE'
+        `).get(cid, latestPr.step_index);
+
+        const activeTokens = Number(latestPr.billed_input_tokens)
+          + Number(latestPr.billed_output_tokens || 0)
+          + Number(postEstRow?.post_est || 0);
+
+        return {
+          sinceStep,
+          hasCheckpoint,
+          minStep: rangeRow?.min_step ?? 0,
+          maxStep: rangeRow?.max_step ?? 0,
+          stepCount: rangeRow?.step_count ?? 0,
+          activeTokens,
+          conversationEst: Number(conversationEst) || 0,
+          usedNativeTelemetry: true
+        };
+      }
+    } catch {
+      // Minimal test DBs may omit billed_input_tokens / billed_output_tokens / step_type
+    }
+
+    const activeTokens = (conversationEst !== null && conversationEst !== undefined)
+      ? Number(conversationEst)
+      : fallbackTokens;
+
+    return {
+      sinceStep,
+      hasCheckpoint,
+      minStep: rangeRow?.min_step ?? 0,
+      maxStep: rangeRow?.max_step ?? 0,
+      stepCount: rangeRow?.step_count ?? 0,
+      activeTokens,
+      conversationEst: Number(conversationEst) || 0,
+      usedNativeTelemetry: false
+    };
+  } catch {
+    // steps table might not exist in minimal test DBs
+    return {
+      sinceStep: 0,
+      hasCheckpoint: false,
+      minStep: 0,
+      maxStep: 0,
+      stepCount: 0,
+      activeTokens: fallbackTokens,
+      conversationEst: 0,
+      usedNativeTelemetry: false
+    };
+  }
+}
+
 export function getSessionData(db, cid, inspectCid = null, now = null) {
   if (!db) {
     return createDefaultSession(inspectCid || cid || null, 'No analytics database', 'Unknown', null, now || new Date());
@@ -1224,36 +1336,19 @@ export function getSessionData(db, cid, inspectCid = null, now = null) {
   const modelName = targetConv.model_name || 'Gemini 3.7 Flash';
   const billedCost = Number(targetConv.billed_cost) || 0.0;
 
-  // Determine active context start from checkpoint step if present (safely handles missing steps table)
-  let cpRow = null;
-  let rangeRow = null;
+  // Determine active context from checkpoint + latest post-checkpoint PLANNER_RESPONSE
+  const activeCtx = computeActiveContextFromDb(db, resolvedCid, targetConv.total_tokens ?? 0);
   let categories = [];
   let topSteps = [];
 
   try {
-    cpRow = db.prepare(`
-      SELECT MAX(step_index) as cp_step
-      FROM steps
-      WHERE conversation_id = ? AND step_type = 'CHECKPOINT'
-    `).get(resolvedCid);
-
-    const sinceStep = (cpRow && cpRow.cp_step !== null && cpRow.cp_step !== undefined)
-      ? cpRow.cp_step
-      : 0;
-
-    rangeRow = db.prepare(`
-      SELECT MIN(step_index) as min_step, MAX(step_index) as max_step, COUNT(*) as step_count, SUM(est_tokens) as active_tokens
-      FROM steps
-      WHERE conversation_id = ? AND step_index >= ?
-    `).get(resolvedCid, sinceStep);
-
     categories = db.prepare(`
       SELECT category, SUM(est_tokens) as tokens
       FROM steps
       WHERE conversation_id = ? AND step_index >= ?
       GROUP BY category
       ORDER BY tokens DESC
-    `).all(resolvedCid, sinceStep);
+    `).all(resolvedCid, activeCtx.sinceStep);
 
     try {
       topSteps = db.prepare(`
@@ -1262,7 +1357,7 @@ export function getSessionData(db, cid, inspectCid = null, now = null) {
         WHERE conversation_id = ? AND step_index >= ?
         ORDER BY est_tokens DESC
         LIMIT 3
-      `).all(resolvedCid, sinceStep);
+      `).all(resolvedCid, activeCtx.sinceStep);
     } catch {
       topSteps = db.prepare(`
         SELECT step_index, activity, tool_or_source, est_tokens, detail
@@ -1270,13 +1365,24 @@ export function getSessionData(db, cid, inspectCid = null, now = null) {
         WHERE conversation_id = ? AND step_index >= ?
         ORDER BY est_tokens DESC
         LIMIT 3
-      `).all(resolvedCid, sinceStep);
+      `).all(resolvedCid, activeCtx.sinceStep);
     }
   } catch {
     // steps table might not exist in minimal test DBs
   }
 
-  const activeTokens = rangeRow?.active_tokens ?? targetConv.total_tokens ?? 0;
+  const activeTokens = activeCtx.activeTokens;
+  const categorySum = categories.reduce((s, c) => s + (Number(c.tokens) || 0), 0);
+  const systemOverheadTokens = activeCtx.usedNativeTelemetry
+    ? Math.max(0, activeTokens - categorySum)
+    : 0;
+  if (systemOverheadTokens > 0) {
+    categories = [
+      ...categories,
+      { category: 'System: Instructions & Tools', tokens: systemOverheadTokens }
+    ].sort((a, b) => (Number(b.tokens) || 0) - (Number(a.tokens) || 0));
+  }
+
   const maxTokens = getModelContextLimit(modelName);
   const pct = maxTokens ? (activeTokens / maxTokens) * 100 : 0;
 
@@ -1325,46 +1431,11 @@ export function getSessionData(db, cid, inspectCid = null, now = null) {
     swarmRows.push(targetConv);
   }
 
-  let cpStmt = null;
-  let activeTokensStmt = null;
-  try {
-    cpStmt = db.prepare(`
-      SELECT MAX(step_index) as cp_step
-      FROM steps
-      WHERE conversation_id = ? AND step_type = 'CHECKPOINT'
-    `);
-    activeTokensStmt = db.prepare(`
-      SELECT SUM(est_tokens) as active_tokens
-      FROM steps
-      WHERE conversation_id = ? AND step_index >= ?
-    `);
-  } catch {
-    // steps table might not exist
-  }
-
   const nodes = swarmRows.map(node => {
-    let nodeActiveTokens = null;
-    if (node.id === resolvedCid && rangeRow?.active_tokens !== undefined && rangeRow?.active_tokens !== null) {
-      nodeActiveTokens = Number(rangeRow.active_tokens);
-    } else if (cpStmt && activeTokensStmt) {
-      try {
-        const cp = cpStmt.get(node.id);
-        const since = (cp && cp.cp_step !== null && cp.cp_step !== undefined)
-          ? cp.cp_step
-          : 0;
-
-        const row = activeTokensStmt.get(node.id, since);
-        if (row && row.active_tokens !== null && row.active_tokens !== undefined) {
-          nodeActiveTokens = Number(row.active_tokens);
-        }
-      } catch {
-        // query fallback
-      }
-    }
-
-    if (nodeActiveTokens === null || isNaN(nodeActiveTokens)) {
-      nodeActiveTokens = Number(node.total_tokens) || 0;
-    }
+    const nodeCtx = node.id === resolvedCid
+      ? activeCtx
+      : computeActiveContextFromDb(db, node.id, Number(node.total_tokens) || 0);
+    const nodeActiveTokens = nodeCtx.activeTokens;
 
     const nodeModel = node.model_name || 'Gemini 3.7 Flash';
     const nodeMaxTokens = getModelContextLimit(nodeModel);
@@ -1478,15 +1549,16 @@ export function getSessionData(db, cid, inspectCid = null, now = null) {
     model_name: modelName,
     max_tokens: maxTokens,
     active_tokens: activeTokens,
+    system_overhead_tokens: systemOverheadTokens,
     pct: Math.round(pct * 10) / 10,
     total_tokens: targetConv.total_tokens || activeTokens,
-    total_steps: targetConv.total_steps || (rangeRow?.step_count ?? 0),
+    total_steps: targetConv.total_steps || activeCtx.stepCount,
     billed_cost: billedCost,
     compaction_count: targetConv.compaction_count || 0,
     pruned_tokens: targetConv.pruned_tokens || 0,
     compaction_detected: (targetConv.compaction_count || 0) > 0,
-    min_step: rangeRow?.min_step ?? 0,
-    max_step: rangeRow?.max_step ?? 0,
+    min_step: activeCtx.minStep,
+    max_step: activeCtx.maxStep,
     categories: categories.map(c => ({
       category: c.category,
       tokens: c.tokens,

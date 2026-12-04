@@ -2896,6 +2896,142 @@ def test_sidecar_frontend_shared_leader_sse_and_lifecycle_hardening():
     assert data["directClosedOnPagehide"] is True
 
 
+def test_sidecar_category_color_for_instructions_and_system_tools():
+    """Verifies System: Instructions & Tools gets .bar-segment.overhead (#78909c), System: Background Tool Hooks gets .system (#f9ab00), and Tool Output gets .tools (#12b5cb)."""
+    import json
+    import subprocess
+
+    css = Path("sidecars/panel/styles.css").read_text()
+    assert ".bar-segment.overhead" in css
+    assert "#78909c" in css
+
+    node_script = """
+    const fs = require('fs');
+    const code = fs.readFileSync('sidecars/panel/app.js', 'utf8');
+
+    const elements = {};
+    function makeEl(id) {
+      let _html = '';
+      return {
+        id,
+        textContent: '',
+        className: '',
+        style: {},
+        hidden: false,
+        attributes: {},
+        listeners: {},
+        children: [],
+        get innerHTML() { return _html; },
+        set innerHTML(val) {
+          _html = val;
+          if (val === '') this.children = [];
+        },
+        appendChild(c) { this.children.push(c); },
+        removeChild(c) { this.children = this.children.filter(x => x !== c); },
+        setAttribute(k, v) { this.attributes[k] = v; },
+        getAttribute(k) { return this.attributes[k]; },
+        classList: {
+          classes: new Set(),
+          add(c) { this.classes.add(c); },
+          remove(c) { this.classes.delete(c); },
+          toggle(c, force) {
+            if (force === undefined) {
+              if (this.classes.has(c)) this.classes.delete(c);
+              else this.classes.add(c);
+            } else if (force) {
+              this.classes.add(c);
+            } else {
+              this.classes.delete(c);
+            }
+          },
+          contains(c) { return this.classes.has(c); }
+        },
+        addEventListener(evt, fn) { this.listeners[evt] = fn; },
+        dispatchEvent(evt) { if (this.listeners[evt]) this.listeners[evt](); }
+      };
+    }
+
+    const ids = [
+      'status-badge', 'model-badge', 'cost-badge', 'quota-badge',
+      'inspect-banner', 'inspect-banner-label', 'btn-reset-inspect',
+      'fleet-card', 'fleet-title', 'fleet-count-badge', 'fleet-summary-strip', 'fleet-total-cost', 'fleet-total-tokens', 'fleet-shielding', 'fleet-node-list',
+      'global-card', 'global-convs', 'global-tokens', 'global-cost', 'global-quota', 'global-compactions', 'global-pruned',
+      'compaction-banner', 'compaction-count', 'compaction-pruned', 'compaction-window',
+      'quota-card', 'quota-title', 'quota-session-impact', 'quota-tab-gemini', 'quota-tab-3p',
+      'quota-weekly-pct', 'quota-weekly-reset', 'quota-weekly-bar', 'quota-weekly-sub',
+      'quota-5h-pct', 'quota-5h-reset', 'quota-5h-bar', 'quota-5h-sub',
+      'capacity-card', 'capacity-pct', 'capacity-sub', 'capacity-bar', 'category-list',
+      'top-steps-card', 'top-steps-list', 'steps-range',
+      'actions-card', 'btn-audit', 'btn-plan', 'btn-compact', 'toast'
+    ];
+    for (const id of ids) {
+      elements[id] = makeEl(id);
+    }
+
+    const mockDocument = {
+      getElementById: (id) => elements[id],
+      createElement: (tag) => makeEl(tag),
+      addEventListener: () => {},
+      readyState: 'complete',
+      hidden: false
+    };
+
+    const mockWindow = {
+      sidecar: {
+        conversationId: 'conv-cat-colors',
+        fetch: async () => ({
+          ok: true,
+          json: async () => ({
+            cid: 'conv-cat-colors',
+            model_name: 'Gemini 4 Neon (High)',
+            billed_cost: 0.5,
+            pct: 9.4,
+            active_tokens: 48000,
+            max_tokens: 512000,
+            system_overhead_tokens: 34700,
+            weekly_quota_pct: 0.1,
+            categories: [
+              { category: 'System: Instructions & Tools', tokens: 34700, share: 72.3 },
+              { category: 'System: Background Tool Hooks', tokens: 2000, share: 4.2 },
+              { category: 'Tool Output: File Contents (`read_file`)', tokens: 5000, share: 10.4 }
+            ],
+            top_steps: []
+          })
+        })
+      }
+    };
+
+    const fn = new Function('window', 'document', 'fetch', code);
+    fn(mockWindow, mockDocument, mockWindow.sidecar.fetch);
+
+    setTimeout(() => {
+      const segments = elements['capacity-bar'].children.map(seg => ({
+        className: seg.className,
+        backgroundColor: seg.style.backgroundColor,
+        title: seg.title
+      }));
+      console.log(JSON.stringify({ segments, categoryListHtml: elements['category-list'].innerHTML }));
+      process.exit(0);
+    }, 50);
+    """
+
+    res = subprocess.run(
+        ["node", "-e", node_script], capture_output=True, text=True, cwd=Path.cwd()
+    )
+    assert res.returncode == 0, f"Node DOM execution failed: {res.stderr}"
+    data = json.loads(res.stdout)
+
+    segments = data["segments"]
+    assert len(segments) == 3
+    assert segments[0]["className"] == "bar-segment overhead"
+    assert segments[0]["backgroundColor"] == "#78909c"
+    assert segments[1]["className"] == "bar-segment system"
+    assert segments[1]["backgroundColor"] == "#f9ab00"
+    assert segments[2]["className"] == "bar-segment tools"
+    assert segments[2]["backgroundColor"] == "#12b5cb"
+
+
+
 
 
 

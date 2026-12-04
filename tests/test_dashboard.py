@@ -8942,6 +8942,83 @@ def test_api_routes_tolerate_unmigrated_legacy_db(tmp_path: Path, monkeypatch):
         assert {"cache_read_tokens", "cache_savings_cost"}.issubset(step_cols_d)
 
 
+def test_session_details_fleet_uses_post_checkpoint_native_active_tokens(tmp_path: Path):
+    """Verifies query_session_details computes fleet node active_tokens/context_pct from post-checkpoint PLANNER_RESPONSE native tokens while preserving cumulative total_tokens."""
+    db_file = tmp_path / "test_fleet_active_cap.db"
+    init_db(db_file)
+
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_role, subagent_type
+            ) VALUES (
+                'root-cap', 'Root Coordinator', 'test-proj', 'Gemini 4 Neon (High)',
+                '2026-12-04T10:00:00Z', '2026-12-04T10:10:00Z',
+                5, 300000, 1.50, 260000, 3000,
+                NULL, 'root-cap', 0, 'Root Coordinator', 'self'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index
+            ) VALUES (
+                'child-cap', 'Child Worker', 'test-proj', 'Gemini 4 Hydrogen (High)',
+                '2026-12-04T10:02:00Z', '2026-12-04T10:08:00Z',
+                2, 150000, 0.50, 120000, 1000,
+                'root-cap', 'root-cap', 1, 'Worker', 'subagent', 3
+            )
+            """
+        )
+        conn.executemany(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, created_at, source, step_type,
+                category, activity, tool_or_source, est_tokens, thinking_tokens,
+                phase, model_name, billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                # root-cap: pre-checkpoint planner + CHECKPOINT with outlier billed_input + post-checkpoint planner + post-PR generic + ephemeral
+                ("root-cap", 1, "2026-12-04T10:00:00Z", "assistant", "PLANNER_RESPONSE", "Agent Reasoning", "Plan", "Planner", 5000, 0, "execution", "Gemini 4 Neon (High)", 0.80, 200000, 2000, 0),
+                ("root-cap", 2, "2026-12-04T10:01:00Z", "system", "CHECKPOINT", "Context Summaries", "Checkpoint", "System", 6000, 0, "execution", "Gemini 4 Neon (High)", 0.0, 250000, 0, 0),
+                ("root-cap", 3, "2026-12-04T10:02:00Z", "assistant", "PLANNER_RESPONSE", "Agent Reasoning", "Plan", "Planner", 2000, 0, "execution", "Gemini 4 Neon (High)", 0.70, 60000, 1000, 40000),
+                ("root-cap", 4, "2026-12-04T10:03:00Z", "tool", "GENERIC", "Tool Output", "Read", "read_file", 4000, 0, "execution", "Gemini 4 Neon (High)", 0.0, 0, 0, 0),
+                ("root-cap", 5, "2026-12-04T10:04:00Z", "system", "EPHEMERAL_MESSAGE", "System: Ephemeral", "Inject", "System", 500, 0, "execution", "Gemini 4 Neon (High)", 0.0, 0, 0, 0),
+                # child-cap: pre-checkpoint planner + fresh CHECKPOINT (no post-checkpoint planner yet -> falls back to post-CP SUM(est_tokens)=3500)
+                ("child-cap", 4, "2026-12-04T10:03:00Z", "assistant", "PLANNER_RESPONSE", "Agent Reasoning", "Plan", "Planner", 2000, 0, "execution", "Gemini 4 Hydrogen (High)", 0.50, 120000, 1000, 0),
+                ("child-cap", 5, "2026-12-04T10:04:00Z", "system", "CHECKPOINT", "Context Summaries", "Checkpoint", "System", 3500, 0, "execution", "Gemini 4 Hydrogen (High)", 0.0, 0, 0, 0),
+            ],
+        )
+        conn.commit()
+
+        with patch(
+            "context_monitor.quota.discover_language_server_credentials",
+            return_value=(None, None),
+        ):
+            result = api_routes.query_session_details(conn, "root-cap")
+
+    assert result is not None
+    root_node = next(n for n in result["fleet_nodes"] if n["id"] == "root-cap")
+    assert root_node["active_tokens"] == 65000
+    assert root_node["max_tokens"] == 512000
+    assert root_node["context_pct"] == 12.7
+    assert root_node["total_tokens"] == 300000
+
+    child_node = next(n for n in result["fleet_nodes"] if n["id"] == "child-cap")
+    assert child_node["active_tokens"] == 3500
+    assert child_node["max_tokens"] == 512000
+    assert child_node["context_pct"] == 0.7
+    assert child_node["total_tokens"] == 150000
+
+
+
 
 
 

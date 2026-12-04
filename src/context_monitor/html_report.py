@@ -10,6 +10,7 @@ from __future__ import annotations
 import html
 from typing import Any
 
+from context_monitor.pricing import get_model_context_limit
 from context_monitor.velocity import (
     DEFAULT_PEAK_CONTEXT_TPM,
     compute_active_velocity,
@@ -41,7 +42,11 @@ def generate_html_report(
     host semantic tokens, static charts, and prompt actions).
     """
     active_model = analysis.get("latest_model", model_name)
-    active_max = analysis.get("latest_max_tokens", max_tokens) or 1_000_000
+    active_max = (
+        analysis.get("latest_max_tokens")
+        or max_tokens
+        or get_model_context_limit(active_model)
+    )
     active_tokens = analysis.get(
         "active_context_tokens", analysis.get("total_tokens", 0)
     )
@@ -74,7 +79,15 @@ def generate_html_report(
 
     for cat_name, chars in cat_stats.items():
         c_lower = cat_name.lower()
-        if "tool" in c_lower:
+        if (
+            "instruction" in c_lower
+            or "overhead" in c_lower
+            or "system" in c_lower
+            or "ephemeral" in c_lower
+        ):
+            color, prev_c = bucket_colors["System & Other"]
+            bucket_colors["System & Other"] = (color, prev_c + chars)
+        elif "tool" in c_lower:
             color, prev_c = bucket_colors["Tools & Results"]
             bucket_colors["Tools & Results"] = (color, prev_c + chars)
         elif "think" in c_lower:

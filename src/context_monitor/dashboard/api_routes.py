@@ -60,6 +60,86 @@ def _clean_arg_str(val: Any) -> str:
     return s
 
 
+def _compute_node_active_tokens(
+    cur: sqlite3.Cursor, node_id: str, fallback_total_tokens: int
+) -> int:
+    """Computes active context tokens for a fleet node from the latest post-checkpoint
+    PLANNER_RESPONSE (billed_input_tokens + billed_output_tokens + post-PR non-ephemeral
+    est_tokens), falling back to post-checkpoint SUM(est_tokens) or fallback_total_tokens.
+    """
+    fallback = int(fallback_total_tokens or 0)
+    if not node_id:
+        return fallback
+
+    has_checkpoint = False
+    since_step = 0
+    try:
+        cp_row = cur.execute(
+            """
+            SELECT MAX(step_index)
+            FROM steps
+            WHERE conversation_id = ? AND step_type = 'CHECKPOINT'
+            """,
+            (node_id,),
+        ).fetchone()
+        if cp_row is not None and cp_row[0] is not None:
+            has_checkpoint = True
+            since_step = int(cp_row[0])
+    except sqlite3.OperationalError:
+        return fallback
+
+    planner_min_step = since_step + 1 if has_checkpoint else 0
+
+    try:
+        pr_row = cur.execute(
+            """
+            SELECT step_index, billed_input_tokens, billed_output_tokens
+            FROM steps
+            WHERE conversation_id = ?
+              AND step_type = 'PLANNER_RESPONSE'
+              AND step_index >= ?
+              AND billed_input_tokens > 0
+            ORDER BY step_index DESC
+            LIMIT 1
+            """,
+            (node_id, planner_min_step),
+        ).fetchone()
+        if pr_row is not None:
+            pr_step_index = int(pr_row[0])
+            billed_in = int(pr_row[1] or 0)
+            billed_out = int(pr_row[2] or 0)
+            post_row = cur.execute(
+                """
+                SELECT COALESCE(SUM(est_tokens), 0)
+                FROM steps
+                WHERE conversation_id = ?
+                  AND step_index > ?
+                  AND COALESCE(step_type, '') != 'EPHEMERAL_MESSAGE'
+                """,
+                (node_id, pr_step_index),
+            ).fetchone()
+            post_est = int(post_row[0] or 0) if post_row is not None else 0
+            return billed_in + billed_out + post_est
+    except sqlite3.OperationalError:
+        pass
+
+    try:
+        est_row = cur.execute(
+            """
+            SELECT SUM(est_tokens)
+            FROM steps
+            WHERE conversation_id = ? AND step_index >= ?
+            """,
+            (node_id, since_step),
+        ).fetchone()
+        if est_row is not None and est_row[0] is not None:
+            return int(est_row[0])
+    except sqlite3.OperationalError:
+        pass
+
+    return fallback
+
+
 class QuotaPercentages(NamedTuple):
     weekly_quota_pct: float
     five_hour_quota_pct: float
@@ -2802,9 +2882,12 @@ def query_session_details(conn, cid, tz=None):
         )
 
         max_tokens = get_model_context_limit(node_model)
-        active_tokens = n.get("total_tokens") or 0
+        total_node_tokens = n.get("total_tokens") or 0
+        active_tokens = _compute_node_active_tokens(cur, node_id, total_node_tokens)
         context_pct = (
-            round((active_tokens / max_tokens) * 100, 1) if max_tokens else 0.0
+            min(100.0, round((active_tokens / max_tokens) * 100, 1))
+            if max_tokens
+            else 0.0
         )
         cost_share_pct = (
             round((node_cost / total_swarm_cost * 100), 1)
@@ -2817,7 +2900,7 @@ def query_session_details(conn, cid, tz=None):
             else 0.0
         )
         node_vel = compute_active_velocity(
-            est_tokens=active_tokens,
+            est_tokens=total_node_tokens,
             billed_tokens=node_active_tokens,
             active_agent_seconds=n.get("active_agent_seconds") or 0.0,
             active_pairing_seconds=n.get("active_pairing_seconds") or 0.0,
@@ -2832,7 +2915,7 @@ def query_session_details(conn, cid, tz=None):
             "depth": n.get("depth") or 0,
             "steps": n["total_steps"] or 0,
             "tokens": node_active_tokens,
-            "total_tokens": active_tokens,
+            "total_tokens": total_node_tokens,
             "cost": node_cost,
             "model_name": node_model,
             "compaction_count": n.get("compaction_count") or 0,

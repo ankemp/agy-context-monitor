@@ -198,11 +198,12 @@ function toast(message, isError = false) {
 
 function getCategoryColor(category) {
   const cat = (category || '').toLowerCase();
+  if (cat.includes('instruction') || cat.includes('overhead')) return { cssClass: 'overhead', color: '#78909c' };
   if (cat.includes('reasoning') || cat.includes('planner')) return { cssClass: 'reasoning', color: '#1a73e8' };
-  if (cat.includes('file') || cat.includes('tool')) return { cssClass: 'tools', color: '#12b5cb' };
   if (cat.includes('summary') || cat.includes('checkpoint')) return { cssClass: 'summary', color: '#a142f4' };
   if (cat.includes('user')) return { cssClass: 'user', color: '#34a853' };
   if (cat.includes('system') || cat.includes('ephemeral')) return { cssClass: 'system', color: '#f9ab00' };
+  if (cat.includes('file') || cat.includes('tool')) return { cssClass: 'tools', color: '#12b5cb' };
   return { cssClass: 'other', color: '#9aa0a6' };
 }
 

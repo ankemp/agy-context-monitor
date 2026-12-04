@@ -2233,6 +2233,203 @@ def test_sidecar_recursive_fleet_resolution_with_null_root_id_and_grandchild(tmp
     assert data["fpBefore"] != data["fpAfter"]
 
 
+def test_sidecar_active_capacity_uses_native_planner_tokens_and_overhead(tmp_path):
+    """Verifies active capacity uses post-checkpoint PLANNER_RESPONSE native tokens + post-PR est_tokens and exposes system overhead."""
+    db_path = tmp_path / "test_native_active_cap.db"
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.executescript("""
+    CREATE TABLE conversations (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        project TEXT,
+        model_name TEXT,
+        created_at TEXT,
+        updated_at TEXT,
+        total_steps INTEGER DEFAULT 0,
+        total_tokens INTEGER DEFAULT 0,
+        billed_cost REAL DEFAULT 0.0,
+        billed_input_tokens INTEGER DEFAULT 0,
+        billed_output_tokens INTEGER DEFAULT 0,
+        parent_id TEXT,
+        root_id TEXT,
+        depth INTEGER DEFAULT 0,
+        subagent_role TEXT,
+        subagent_type TEXT,
+        compaction_count INTEGER DEFAULT 0,
+        pruned_tokens INTEGER DEFAULT 0
+    );
+
+    CREATE TABLE steps (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id TEXT NOT NULL,
+        step_index INTEGER NOT NULL,
+        created_at TEXT,
+        step_type TEXT,
+        category TEXT,
+        activity TEXT,
+        tool_or_source TEXT,
+        est_tokens INTEGER DEFAULT 0,
+        billed_cost REAL DEFAULT 0.0,
+        billed_input_tokens INTEGER DEFAULT 0,
+        billed_output_tokens INTEGER DEFAULT 0,
+        cache_read_tokens INTEGER DEFAULT 0,
+        detail TEXT
+    );
+
+    INSERT INTO conversations (
+        id, title, project, model_name, created_at, updated_at,
+        total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens
+    ) VALUES (
+        'conv-native-cap', 'Native Capacity Test', 'proj-test', 'Gemini 4 Neon (High)',
+        '2026-12-04T10:00:00Z', '2026-12-04T10:05:00Z',
+        5, 90000, 0.25, 42000, 1000
+    );
+
+    INSERT INTO steps (
+        conversation_id, step_index, created_at, step_type, category,
+        activity, tool_or_source, est_tokens, billed_cost,
+        billed_input_tokens, billed_output_tokens, cache_read_tokens, detail
+    ) VALUES
+        ('conv-native-cap', 1, '2026-12-04T10:00:00Z', 'USER_INPUT', 'User Requests', 'Prompt', 'User', 1000, 0.0, 0, 0, 0, 'Initial'),
+        ('conv-native-cap', 2, '2026-12-04T10:01:00Z', 'CHECKPOINT', 'Context Summaries', 'Checkpoint', 'System', 6000, 0.0, 550000, 0, 0, 'Compacted'),
+        ('conv-native-cap', 3, '2026-12-04T10:02:00Z', 'PLANNER_RESPONSE', 'Agent Reasoning & Text', 'Reasoning', 'Planner', 2000, 0.25, 42000, 1000, 30000, 'Plan'),
+        ('conv-native-cap', 4, '2026-12-04T10:03:00Z', 'GENERIC', 'Tool Output: File Contents (`read_file`)', 'Read', 'read_file', 5000, 0.0, 0, 0, 0, 'Read file'),
+        ('conv-native-cap', 5, '2026-12-04T10:04:00Z', 'EPHEMERAL_MESSAGE', 'System: Ephemeral Injections', 'Inject', 'System', 300, 0.0, 0, 0, 0, 'Ephemeral');
+    """)
+    conn.commit()
+    conn.close()
+
+    worktree_root = Path(__file__).resolve().parents[1]
+    query_mjs_uri = (worktree_root / "sidecars" / "panel" / "query.mjs").as_uri()
+    node_code = f"""
+    import {{ openDatabase, computeActiveContextFromDb, getSessionData }} from '{query_mjs_uri}';
+    const db = openDatabase('{db_path}');
+    const ctx = computeActiveContextFromDb(db, 'conv-native-cap', 90000);
+    const session = getSessionData(db, 'conv-native-cap');
+    console.log(JSON.stringify({{ ctx, session }}));
+    """
+
+    res = subprocess.run(
+        ["node", "--input-type=module", "-e", node_code],
+        capture_output=True,
+        text=True,
+        cwd=worktree_root,
+    )
+    assert res.returncode == 0, f"Node script failed: {res.stderr}\nStdout: {res.stdout}"
+    data = json.loads(res.stdout)
+    ctx = data["ctx"]
+    session = data["session"]
+
+    assert ctx["sinceStep"] == 2
+    assert ctx["hasCheckpoint"] is True
+    assert ctx["activeTokens"] == 48000
+    assert ctx["conversationEst"] == 13300
+    assert ctx["usedNativeTelemetry"] is True
+
+    assert session["max_tokens"] == 512000
+    assert session["active_tokens"] == 48000
+    assert session["pct"] == 9.4
+    assert session["system_overhead_tokens"] == 34700
+
+    assert session["categories"][0]["category"] == "System: Instructions & Tools"
+    assert session["categories"][0]["tokens"] == 34700
+    assert session["categories"][0]["share"] == 72.3
+
+    node = next(n for n in session["fleet"]["nodes"] if n["id"] == "conv-native-cap")
+    assert node["active_tokens"] == 48000
+    assert node["max_tokens"] == 512000
+    assert node["context_pct"] == 9.4
+
+
+def test_sidecar_active_capacity_post_checkpoint_before_planner_and_negative_overhead_clamp(tmp_path):
+    """Verifies post-checkpoint fallback before next PLANNER_RESPONSE and non-negative system overhead clamp."""
+    db_path = tmp_path / "test_cap_edge_cases.db"
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.executescript("""
+    CREATE TABLE conversations (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        project TEXT,
+        model_name TEXT,
+        created_at TEXT,
+        updated_at TEXT,
+        total_steps INTEGER DEFAULT 0,
+        total_tokens INTEGER DEFAULT 0,
+        billed_cost REAL DEFAULT 0.0
+    );
+
+    CREATE TABLE steps (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id TEXT NOT NULL,
+        step_index INTEGER NOT NULL,
+        created_at TEXT,
+        step_type TEXT,
+        category TEXT,
+        activity TEXT,
+        tool_or_source TEXT,
+        est_tokens INTEGER DEFAULT 0,
+        billed_cost REAL DEFAULT 0.0,
+        billed_input_tokens INTEGER DEFAULT 0,
+        billed_output_tokens INTEGER DEFAULT 0,
+        detail TEXT
+    );
+
+    INSERT INTO conversations VALUES
+        ('conv-fresh-cp', 'Fresh Checkpoint', 'p', 'Gemini 4 Neon (High)', '2026-12-04T10:00:00Z', '2026-12-04T10:02:00Z', 2, 500000, 1.0),
+        ('conv-neg-overhead', 'Legacy High Est', 'p', 'Gemini 4 Neon (High)', '2026-12-04T10:00:00Z', '2026-12-04T10:02:00Z', 2, 18000, 0.1);
+
+    -- Case A: Fresh CHECKPOINT at step 10 after pre-checkpoint PLANNER_RESPONSE at step 9
+    INSERT INTO steps (
+        conversation_id, step_index, created_at, step_type, category,
+        activity, tool_or_source, est_tokens, billed_cost, billed_input_tokens, billed_output_tokens, detail
+    ) VALUES
+        ('conv-fresh-cp', 9, '2026-12-04T10:00:00Z', 'PLANNER_RESPONSE', 'Agent Reasoning & Text', 'Plan', 'Planner', 2000, 1.0, 480000, 1000, 'Pre-compaction'),
+        ('conv-fresh-cp', 10, '2026-12-04T10:01:00Z', 'CHECKPOINT', 'Context Summaries', 'Checkpoint', 'System', 4000, 0.0, 0, 0, 'Fresh summary');
+
+    -- Case B: PLANNER_RESPONSE native tokens (12000) < SUM(est_tokens) (18000) -> overhead clamps to 0
+    INSERT INTO steps (
+        conversation_id, step_index, created_at, step_type, category,
+        activity, tool_or_source, est_tokens, billed_cost, billed_input_tokens, billed_output_tokens, detail
+    ) VALUES
+        ('conv-neg-overhead', 1, '2026-12-04T10:00:00Z', 'USER_INPUT', 'User Requests', 'Prompt', 'User', 15000, 0.0, 0, 0, 'Large prompt'),
+        ('conv-neg-overhead', 2, '2026-12-04T10:01:00Z', 'PLANNER_RESPONSE', 'Agent Reasoning & Text', 'Plan', 'Planner', 3000, 0.1, 11000, 1000, 'Reply');
+    """)
+    conn.commit()
+    conn.close()
+
+    worktree_root = Path(__file__).resolve().parents[1]
+    query_mjs_uri = (worktree_root / "sidecars" / "panel" / "query.mjs").as_uri()
+    node_code = f"""
+    import {{ openDatabase, getSessionData }} from '{query_mjs_uri}';
+    const db = openDatabase('{db_path}');
+    const freshCp = getSessionData(db, 'conv-fresh-cp');
+    const negOverhead = getSessionData(db, 'conv-neg-overhead');
+    console.log(JSON.stringify({{ freshCp, negOverhead }}));
+    """
+
+    res = subprocess.run(
+        ["node", "--input-type=module", "-e", node_code],
+        capture_output=True,
+        text=True,
+        cwd=worktree_root,
+    )
+    assert res.returncode == 0, f"Node script failed: {res.stderr}\nStdout: {res.stdout}"
+    data = json.loads(res.stdout)
+
+    fresh_cp = data["freshCp"]
+    assert fresh_cp["active_tokens"] == 4000
+    assert fresh_cp["system_overhead_tokens"] == 0
+    assert all(c["category"] != "System: Instructions & Tools" for c in fresh_cp["categories"])
+
+    neg_overhead = data["negOverhead"]
+    assert neg_overhead["active_tokens"] == 12000
+    assert neg_overhead["system_overhead_tokens"] == 0
+    assert all(c["category"] != "System: Instructions & Tools" for c in neg_overhead["categories"])
+
+
+
 
 
 
