@@ -18,6 +18,19 @@ const CAPACITY_FLOORS = {
   'claude-5h': 35.0,
 };
 
+const MIN_USED_FRACTION = 0.05;
+const MAX_EMA_UPWARD_RATIO = 3.0;
+
+function getDefaultBucketCapacity(bucketId) {
+  const bid = String(bucketId || '').trim().toLowerCase().replace(/_/g, '-');
+  if (Object.hasOwn(DEFAULT_CAPACITIES, bid)) {
+    return DEFAULT_CAPACITIES[bid];
+  }
+  const is5h = bid.includes('5h');
+  const is3p = bid.includes('3p') || bid.includes('claude') || bid.includes('gpt');
+  return is3p ? (is5h ? 70.0 : 200.0) : (is5h ? 236.7 : 672.0);
+}
+
 const IDLE_REMAINING_THRESHOLD = 0.99;
 const MIN_REMAINING_JUMP = 0.05;
 const FULL_RESET_REMAINING_FLOOR = 0.90;
@@ -246,10 +259,11 @@ export function parseQuotaPayload(rawPayload, existingByBucket = new Map(), nowI
 
       const resetTime = String(b.resetTime || b.reset_time || '');
       const existing = existingByBucket.get(bucketId);
-      const existingCap = existing && Number(existing.calibrated_capacity) > 0
-        ? Number(existing.calibrated_capacity)
+      const rawExistingCap = existing ? Number(existing.calibrated_capacity) : 0;
+      const existingCap = Number.isFinite(rawExistingCap) && rawExistingCap > 0
+        ? rawExistingCap
         : 0;
-      const calibratedCapacity = existingCap || DEFAULT_CAPACITIES[bucketId] || (bucketId.includes('3p') ? 200.0 : 672.0);
+      const calibratedCapacity = existingCap || getDefaultBucketCapacity(bucketId);
 
       rows.push({
         bucket_id: bucketId,
@@ -327,10 +341,16 @@ export function calibrateCapacity(
     ? 0
     : Number(existingCap);
   const validExisting = Number.isFinite(rawExisting) && rawExisting > 0 ? rawExisting : 0;
-  const rawFallback = validExisting || Number(fallbackCapacity) || 672.0;
-  const fallbackVal = Math.round(
-    Math.max(minCap, Number.isFinite(rawFallback) ? rawFallback : 672.0) * 100,
-  ) / 100;
+  const rawFallbackInput = (
+    fallbackCapacity === null || fallbackCapacity === undefined || fallbackCapacity === '' || typeof fallbackCapacity === 'boolean'
+  )
+    ? NaN
+    : Number(fallbackCapacity);
+  const validFallbackInput = Number.isFinite(rawFallbackInput) && rawFallbackInput > 0
+    ? rawFallbackInput
+    : getDefaultBucketCapacity(bucketId);
+  const baseFallback = validExisting || validFallbackInput;
+  const fallbackVal = Math.round(Math.max(minCap, baseFallback) * 100) / 100;
 
   if (!db) {
     return fallbackVal;
@@ -386,7 +406,7 @@ export function calibrateCapacity(
   }
   const remVal = Number(remainingFraction);
   const usedFraction = 1.0 - remVal;
-  if (!Number.isFinite(remVal) || !Number.isFinite(usedFraction) || usedFraction < 0.01) {
+  if (!Number.isFinite(remVal) || !Number.isFinite(usedFraction) || usedFraction < (MIN_USED_FRACTION - 1e-9)) {
     return fallbackVal;
   }
 
@@ -432,9 +452,14 @@ export function calibrateCapacity(
     return fallbackVal;
   }
 
-  let calibrated = validExisting > 0
-    ? (0.80 * Math.max(minCap, validExisting) + 0.20 * rawCalibrated)
-    : rawCalibrated;
+  let calibrated;
+  if (validExisting > 0) {
+    const priorClamped = Math.max(minCap, validExisting);
+    const rawForEma = Math.min(rawCalibrated, priorClamped * MAX_EMA_UPWARD_RATIO);
+    calibrated = 0.80 * priorClamped + 0.20 * rawForEma;
+  } else {
+    calibrated = rawCalibrated;
+  }
 
   calibrated = Math.max(minCap, calibrated);
   return Math.round(calibrated * 100) / 100;
@@ -484,21 +509,31 @@ function readExistingQuotaRows(targetDbPath) {
   }
 }
 
-function recordQuotaResetEventsInTx(db, rows, fallbackNowIso) {
+function readLiveQuotaByBucketInTx(db) {
+  try {
+    const liveRows = db.prepare(
+      'SELECT bucket_id, group_name, window, remaining_fraction, reset_time, calibrated_capacity, fetched_at FROM quota_state'
+    ).all();
+    return new Map(liveRows.map((row) => [row.bucket_id, row]));
+  } catch {
+    return new Map();
+  }
+}
+
+function recordQuotaResetEventsInTx(db, rows, fallbackNowIso, liveByBucket = null) {
   const hasResetTable = Boolean(
     db.prepare(
       "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quota_reset_events' LIMIT 1"
     ).get()
   );
   if (!hasResetTable) {
-    return;
+    return 0;
   }
 
   // Re-read live quota_state inside BEGIN IMMEDIATE so concurrent writers cannot double-detect resets.
-  const liveRows = db.prepare(
-    'SELECT bucket_id, group_name, window, remaining_fraction, reset_time, calibrated_capacity, fetched_at FROM quota_state'
-  ).all();
-  const liveByBucket = new Map(liveRows.map((row) => [row.bucket_id, row]));
+  const resolvedLiveByBucket = liveByBucket instanceof Map
+    ? liveByBucket
+    : readLiveQuotaByBucketInTx(db);
 
   const dedupStmt = db.prepare(`
     SELECT 1 FROM quota_reset_events
@@ -525,11 +560,12 @@ function recordQuotaResetEventsInTx(db, rows, fallbackNowIso) {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
+  let insertedEvents = 0;
   for (const r of rows) {
     if (!r || typeof r !== 'object' || !r.bucket_id) {
       continue;
     }
-    const oldRow = liveByBucket.get(r.bucket_id) || null;
+    const oldRow = resolvedLiveByBucket.get(r.bucket_id) || null;
     const event = detectQuotaResetEvent(
       oldRow,
       r,
@@ -562,7 +598,9 @@ function recordQuotaResetEventsInTx(db, rows, fallbackNowIso) {
       event.new_reset_time,
       event.source,
     );
+    insertedEvents += 1;
   }
+  return insertedEvents;
 }
 
 function upsertQuotaStateInTx(db, rows, fallbackNowIso) {
@@ -594,10 +632,17 @@ function upsertQuotaStateInTx(db, rows, fallbackNowIso) {
   }
 }
 
-export function writeQuotaRows(targetDbPath, rows) {
+export function writeQuotaRows(targetDbPath, rows, options = {}) {
   if (!targetDbPath || !existsSync(targetDbPath) || !Array.isArray(rows) || !rows.length) {
     return false;
   }
+  const {
+    calibrate = false,
+    nowMs = Date.now(),
+    skipUnchanged = false,
+    preFetchByBucket = null,
+  } = options || {};
+
   let db = null;
   try {
     db = new DatabaseSync(targetDbPath);
@@ -606,7 +651,40 @@ export function writeQuotaRows(targetDbPath, rows) {
     db.exec('BEGIN IMMEDIATE;');
     try {
       const fallbackNowIso = new Date().toISOString();
-      recordQuotaResetEventsInTx(db, rows, fallbackNowIso);
+      const liveByBucket = readLiveQuotaByBucketInTx(db);
+      const insertedEvents = recordQuotaResetEventsInTx(db, rows, fallbackNowIso, liveByBucket);
+
+      if (calibrate) {
+        const calNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+        for (const row of rows) {
+          if (!row || typeof row !== 'object' || !row.bucket_id) {
+            continue;
+          }
+          const rawExisting = Number(liveByBucket.get(row.bucket_id)?.calibrated_capacity);
+          const existingCap = Number.isFinite(rawExisting) && rawExisting > 0 ? rawExisting : 0;
+          row.calibrated_capacity = calibrateCapacity(
+            db,
+            row.bucket_id,
+            row.remaining_fraction,
+            row.reset_time,
+            getDefaultBucketCapacity(row.bucket_id),
+            existingCap,
+            calNowMs,
+          );
+        }
+      }
+
+      if (skipUnchanged) {
+        const changedVsLive = hasQuotaRowsChanged(rows, liveByBucket);
+        const changedVsPreFetch = preFetchByBucket instanceof Map
+          ? hasQuotaRowsChanged(rows, preFetchByBucket)
+          : false;
+        if (insertedEvents === 0 && !changedVsLive && !changedVsPreFetch) {
+          db.exec('ROLLBACK;');
+          return false;
+        }
+      }
+
       upsertQuotaStateInTx(db, rows, fallbackNowIso);
       db.exec('COMMIT;');
       return true;
@@ -696,43 +774,15 @@ export function createLsQuotaSyncer(options = {}) {
           return false;
         }
 
-        if (existsSync(targetDbPath)) {
-          let calDb = null;
-          try {
-            calDb = new DatabaseSync(targetDbPath, { readOnly: true });
-            const calNowMs = Date.now();
-            for (const row of rows) {
-              const fallbackCap = DEFAULT_CAPACITIES[row.bucket_id] || (
-                row.bucket_id.includes('3p') || row.bucket_id.includes('claude')
-                  ? (row.bucket_id.includes('5h') ? 70.0 : 200.0)
-                  : (row.bucket_id.includes('5h') ? 236.7 : 672.0)
-              );
-              const existingCap = Number(existingByBucket.get(row.bucket_id)?.calibrated_capacity) || 0;
-              row.calibrated_capacity = calibrateCapacity(
-                calDb,
-                row.bucket_id,
-                row.remaining_fraction,
-                row.reset_time,
-                fallbackCap,
-                existingCap,
-                calNowMs,
-              );
-            }
-          } catch {
-            // Preserve parsed fallback capacities if read-only calibration DB access fails
-          } finally {
-            try { calDb?.close(); } catch {}
-          }
-        }
-
         lastHadError = false;
-        if (!hasQuotaRowsChanged(rows, existingByBucket)) {
-          return false;
-        }
-
-        const wrote = writeQuotaRows(targetDbPath, rows);
+        const wrote = writeQuotaRows(targetDbPath, rows, {
+          calibrate: true,
+          nowMs: Date.now(),
+          skipUnchanged: true,
+          preFetchByBucket: existingByBucket,
+        });
         if (wrote && typeof onWrite === 'function') {
-          onWrite();
+          onWrite(rows);
         }
         return wrote;
       } catch {

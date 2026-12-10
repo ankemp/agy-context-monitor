@@ -868,3 +868,113 @@ def test_sidecar_wal_lock_contention_and_rollback_atomicity(tmp_path: Path):
         state = get_quota_state(conn, "gemini-weekly")
         assert state[0]["remaining_fraction"] == pytest.approx(0.45)
 
+
+def test_sidecar_sync_calibrates_inside_tx_after_reset_events_and_guards_outliers(
+    tmp_path: Path,
+):
+    now = datetime.now(timezone.utc)
+    reset_iso = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    step_iso = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    old_fetch = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _seed_db(name: str, old_rem: float, old_cap: float, spent: float) -> Path:
+        db_file = tmp_path / name
+        init_db(db_file)
+        with get_db_connection(db_file) as conn:
+            upsert_quota_state(
+                conn,
+                [
+                    {
+                        "bucket_id": "gemini-weekly",
+                        "group_name": "Gemini",
+                        "window": "weekly",
+                        "remaining_fraction": old_rem,
+                        "reset_time": reset_iso,
+                        "calibrated_capacity": old_cap,
+                        "fetched_at": old_fetch,
+                    }
+                ],
+            )
+            conn.execute(
+                "INSERT INTO conversations (id, model_name, created_at, billed_cost) VALUES ('c1', 'Gemini 4 Carbon', ?, ?)",
+                (step_iso, spent),
+            )
+            conn.execute(
+                "INSERT INTO steps (conversation_id, step_index, model_name, created_at, billed_cost) VALUES ('c1', 0, 'Gemini 4 Carbon', ?, ?)",
+                (step_iso, spent),
+            )
+            conn.commit()
+        return db_file
+
+    db_topup = _seed_db("topup.db", 0.50, 672.0, 336.0)
+    db_early = _seed_db("early.db", 0.20, 1000.0, 800.0)
+    db_idle = _seed_db("idle.db", 0.50, 672.0, 336.0)
+
+    script = f"""
+import {{ DatabaseSync }} from 'node:sqlite';
+import {{ calibrateCapacity, createLsQuotaSyncer }} from './sidecars/panel/ls_quota.mjs';
+
+const resetIso = {json.dumps(reset_iso)};
+const env = {{ AGY_HTTP_PORT: '9999', AGY_CSRF_TOKEN: 'tok' }};
+
+async function runSync(dbPath, newRem) {{
+  const syncer = createLsQuotaSyncer({{
+    dbPath,
+    env,
+    fetchImpl: async () => ({{
+      ok: true,
+      json: async () => ({{
+        groups: [{{
+          displayName: 'Gemini',
+          buckets: [{{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: newRem, resetTime: resetIso }}],
+        }}],
+      }}),
+    }}),
+  }});
+  const wrote = await syncer.syncIfNeeded({{ force: true }});
+  const db = new DatabaseSync(dbPath, {{ readOnly: true }});
+  const qs = db.prepare("SELECT remaining_fraction, calibrated_capacity, fetched_at FROM quota_state WHERE bucket_id = 'gemini-weekly'").get();
+  const evs = db.prepare("SELECT event_type FROM quota_reset_events ORDER BY id ASC").all();
+  db.close();
+  return {{ wrote, qs, evs }};
+}}
+
+const topup = await runSync({json.dumps(str(db_topup))}, 0.85);
+const early = await runSync({json.dumps(str(db_early))}, 0.95);
+const idle = await runSync({json.dumps(str(db_idle))}, 0.50);
+
+const memDb = new DatabaseSync(':memory:');
+memDb.exec("CREATE TABLE steps (model_name TEXT, created_at TEXT, billed_cost REAL);");
+memDb.prepare("INSERT INTO steps VALUES ('Gemini 4 Carbon', ?, 100.0)").run({json.dumps(step_iso)});
+const nowMs = Date.now();
+const fbZero = calibrateCapacity(memDb, '3p-5h', 1.0, resetIso, 0, 0, nowMs);
+const fbNan = calibrateCapacity(memDb, '3p-5h', 1.0, resetIso, Number.NaN, 0, nowMs);
+const fbGpt = calibrateCapacity(memDb, 'GPT-Weekly', 1.0, resetIso, 0, 0, nowMs);
+const smallUsed = calibrateCapacity(memDb, 'gemini-weekly', 0.99, resetIso, 672.0, 672.0, nowMs);
+
+memDb.exec("DELETE FROM steps;");
+memDb.prepare("INSERT INTO steps VALUES ('Gemini 4 Carbon', ?, 1000.0)").run({json.dumps(step_iso)});
+const spikeClamped = calibrateCapacity(memDb, 'gemini-weekly', 0.90, resetIso, 672.0, 672.0, nowMs);
+memDb.close();
+
+console.log(JSON.stringify({{ topup, early, idle, fbZero, fbNan, fbGpt, smallUsed, spikeClamped }}));
+"""
+    res = _run_node(script)
+    assert res["topup"]["wrote"] is True
+    assert res["topup"]["qs"]["calibrated_capacity"] == 672.0
+    assert [e["event_type"] for e in res["topup"]["evs"]] == ["top_up"]
+
+    assert res["early"]["wrote"] is True
+    assert res["early"]["qs"]["calibrated_capacity"] == 1000.0
+    assert [e["event_type"] for e in res["early"]["evs"]] == ["early_reset"]
+
+    assert res["idle"]["wrote"] is False
+    assert res["idle"]["qs"]["fetched_at"] == old_fetch
+
+    assert res["fbZero"] == 70.0
+    assert res["fbNan"] == 70.0
+    assert res["fbGpt"] == 200.0
+    assert res["smallUsed"] == 672.0
+    assert res["spikeClamped"] == 940.8
+
+
