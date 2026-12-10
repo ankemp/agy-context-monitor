@@ -2667,6 +2667,233 @@ def test_sidecar_ls_quota_sync_calibrates_floating_capacity(tmp_path):
     assert json.loads(top_up_res.stdout)["afterTopUp"] == 1160.0
 
 
+def test_sidecar_global_data_sums_steps_across_window_boundary(tmp_path):
+    """Verifies getGlobalData aggregates weekly Gemini (incl. NULL model) and 3P costs from steps
+    using idx_steps_created_cost/idx_steps_created, even for older conversations, and falls back
+    cleanly on legacy steps schemas lacking created_at/model_name."""
+    from datetime import datetime, timedelta, timezone
+    from context_monitor.db import get_db_connection, init_db, upsert_quota_state
+
+    now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    reset_dt = now + timedelta(days=3)
+    window_start = reset_dt - timedelta(days=7)
+    old_conv_ts = (window_start - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    old_step_ts = (window_start - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recent_step_ts = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reset_iso = reset_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    fetched_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    db_path = tmp_path / "test_global_steps_window.db"
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.90,
+                    "reset_time": reset_iso,
+                    "calibrated_capacity": 600.0,
+                    "fetched_at": fetched_iso,
+                },
+                {
+                    "bucket_id": "3p-weekly",
+                    "group_name": "Claude and GPT models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.90,
+                    "reset_time": reset_iso,
+                    "calibrated_capacity": 200.0,
+                    "fetched_at": fetched_iso,
+                },
+            ],
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "conv-long-lived",
+                "Long-lived session",
+                "proj-a",
+                "Gemini 4 Neon (High)",
+                old_conv_ts,
+                recent_step_ts,
+                4,
+                4000,
+                100.0,
+            ),
+        )
+        conn.executemany(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, created_at, step_type, model_name, billed_cost
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("conv-long-lived", 1, old_step_ts, "PLANNER_RESPONSE", "Gemini 4 Neon (High)", 60.0),
+                ("conv-long-lived", 2, recent_step_ts, "PLANNER_RESPONSE", "Gemini 4 Neon (High)", 25.0),
+                ("conv-long-lived", 3, recent_step_ts, "USER_INPUT", None, 5.0),
+                ("conv-long-lived", 4, recent_step_ts, "PLANNER_RESPONSE", "Claude Opus 5.5 (High)", 10.0),
+            ],
+        )
+        conn.commit()
+
+    # Legacy DB whose steps table lacks created_at and model_name
+    legacy_db_path = tmp_path / "test_global_legacy_steps.db"
+    legacy_conn = sqlite3.connect(legacy_db_path)
+    legacy_conn.executescript(
+        f"""
+        CREATE TABLE conversations (
+            id TEXT PRIMARY KEY, title TEXT, project TEXT, model_name TEXT,
+            created_at TEXT, updated_at TEXT, total_steps INTEGER DEFAULT 0,
+            total_tokens INTEGER DEFAULT 0, billed_cost REAL DEFAULT 0.0
+        );
+        CREATE TABLE steps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL,
+            step_index INTEGER NOT NULL,
+            billed_cost REAL DEFAULT 0.0
+        );
+        CREATE TABLE quota_state (
+            bucket_id TEXT PRIMARY KEY, group_name TEXT NOT NULL, window TEXT NOT NULL,
+            remaining_fraction REAL NOT NULL, reset_time TEXT NOT NULL,
+            calibrated_capacity REAL NOT NULL, fetched_at TEXT NOT NULL
+        );
+        INSERT INTO quota_state VALUES
+            ('gemini-weekly', 'Gemini Models', 'weekly', 0.90, '{reset_iso}', 600.0, '{fetched_iso}'),
+            ('3p-weekly', 'Claude and GPT models', 'weekly', 0.90, '{reset_iso}', 200.0, '{fetched_iso}');
+        INSERT INTO conversations VALUES
+            ('c-gem', 'Gem', 'p', 'Gemini 4 Neon (High)', '{recent_step_ts}', '{recent_step_ts}', 1, 1000, 30.0),
+            ('c-haiku', 'Haiku', 'p', 'Claude 3.5 Haiku', '{recent_step_ts}', '{recent_step_ts}', 1, 1000, 10.0),
+            ('c-old', 'Old', 'p', 'Gemini 4 Neon (High)', '{old_conv_ts}', '{old_conv_ts}', 1, 1000, 50.0);
+        INSERT INTO steps VALUES (1, 'c-gem', 1, 30.0);
+        """
+    )
+    legacy_conn.commit()
+    legacy_conn.close()
+
+    # Single-bucket (gemini-weekly only), no-window, and empty-steps fallback DBs
+    def _clone_db(dest_path):
+        with get_db_connection(db_path) as src:
+            dst = sqlite3.connect(dest_path)
+            src.backup(dst)
+            dst.close()
+        return sqlite3.connect(dest_path)
+
+    single_bucket_db_path = tmp_path / "test_global_single_bucket.db"
+    sb_conn = _clone_db(single_bucket_db_path)
+    sb_conn.execute("DELETE FROM quota_state WHERE bucket_id = '3p-weekly'")
+    sb_conn.commit()
+    sb_conn.close()
+
+    no_window_db_path = tmp_path / "test_global_no_window.db"
+    nw_conn = _clone_db(no_window_db_path)
+    nw_conn.execute("DELETE FROM quota_state")
+    nw_conn.commit()
+    nw_conn.close()
+
+    empty_steps_db_path = tmp_path / "test_global_empty_steps.db"
+    es_conn = _clone_db(empty_steps_db_path)
+    es_conn.execute("DELETE FROM steps")
+    es_conn.execute(
+        """
+        INSERT INTO conversations (
+            id, title, project, model_name, created_at, updated_at,
+            total_steps, total_tokens, billed_cost
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("conv-inwin-fallback", "Fallback Conv", "proj-a", "Gemini 4 Neon (High)", recent_step_ts, recent_step_ts, 1, 1000, 12.0),
+    )
+    es_conn.commit()
+    es_conn.close()
+
+    worktree_root = Path(__file__).resolve().parents[1]
+    query_mjs_uri = (worktree_root / "sidecars" / "panel" / "query.mjs").as_uri()
+    now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    node_code = f"""
+    import {{ openDatabase, getGlobalData }} from '{query_mjs_uri}';
+
+    const db = openDatabase({json.dumps(db_path.as_posix())});
+    const plans = [];
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = function(sql) {{
+      if (sql.includes('FROM steps') && sql.includes('billed_cost') && sql.includes('created_at >= ?')) {{
+        const planRows = origPrepare('EXPLAIN QUERY PLAN ' + sql).all();
+        plans.push({{ sql, planRows }});
+      }}
+      return origPrepare(sql);
+    }};
+
+    const now = new Date({json.dumps(now_iso)});
+    const globalData = getGlobalData(db, now);
+
+    const legacyDb = openDatabase({json.dumps(legacy_db_path.as_posix())});
+    const legacyData = getGlobalData(legacyDb, now);
+
+    const singleBucketDb = openDatabase({json.dumps(single_bucket_db_path.as_posix())});
+    const singleBucketData = getGlobalData(singleBucketDb, now);
+    singleBucketDb.close();
+
+    const noWindowDb = openDatabase({json.dumps(no_window_db_path.as_posix())});
+    const noWindowData = getGlobalData(noWindowDb, now);
+    noWindowDb.close();
+
+    const emptyStepsDb = openDatabase({json.dumps(empty_steps_db_path.as_posix())});
+    const emptyStepsData = getGlobalData(emptyStepsDb, now);
+    emptyStepsDb.close();
+
+    console.log(JSON.stringify({{ globalData, legacyData, singleBucketData, noWindowData, emptyStepsData, plans }}));
+    """
+
+    res = subprocess.run(
+        ["node", "--input-type=module", "-e", node_code],
+        capture_output=True,
+        text=True,
+        cwd=worktree_root,
+    )
+    assert res.returncode == 0, f"Node script failed: {res.stderr}\nStdout: {res.stdout}"
+    data = json.loads(res.stdout)
+
+    g = data["globalData"]
+    assert abs(g["total_cost"] - 100.0) < 0.01
+    assert abs(g["weekly_cost"] - 40.0) < 0.01
+    # Gemini weekly = ($25 + $5 NULL-model) / $600 = 5.0%
+    assert abs(g["quota"]["buckets"]["gemini-weekly"]["session_impact_pct"] - 5.0) < 0.01
+    # 3P weekly = $10 / $200 = 5.0%
+    assert abs(g["quota"]["buckets"]["3p-weekly"]["session_impact_pct"] - 5.0) < 0.01
+
+    plans = data["plans"]
+    assert len(plans) >= 1, "Expected step-level weekly cost query on steps table"
+    for p in plans:
+        details = [r["detail"] for r in p["planRows"]]
+        assert any(
+            ("idx_steps_created_cost" in d or "idx_steps_created" in d) and "SEARCH" in d
+            for d in details
+        ), f"Expected SEARCH using idx_steps_created_cost/idx_steps_created, got: {details}"
+
+    leg = data["legacyData"]
+    assert abs(leg["weekly_cost"] - 40.0) < 0.01
+    assert abs(leg["quota"]["buckets"]["gemini-weekly"]["session_impact_pct"] - 5.0) < 0.01
+    assert abs(leg["quota"]["buckets"]["3p-weekly"]["session_impact_pct"] - 5.0) < 0.01
+
+    sb = data["singleBucketData"]
+    assert abs(sb["weekly_cost"] - 40.0) < 0.01
+    assert abs(sb["quota"]["buckets"]["gemini-weekly"]["session_impact_pct"] - 5.0) < 0.01
+
+    nw = data["noWindowData"]
+    assert abs(nw["weekly_cost"] - 100.0) < 0.01
+
+    es = data["emptyStepsData"]
+    assert abs(es["weekly_cost"] - 12.0) < 0.01
+
+
+
 
 
 

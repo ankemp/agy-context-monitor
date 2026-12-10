@@ -1731,52 +1731,100 @@ export function getGlobalData(db, now = null) {
   const gStart = geminiWindowStart || defaultWindowStart;
   const pStart = threePWindowStart || defaultWindowStart;
 
+  const is3pSql = "(LOWER(model_name) LIKE '%claude%' OR LOWER(model_name) LIKE '%sonnet%' OR LOWER(model_name) LIKE '%opus%' OR LOWER(model_name) LIKE '%haiku%' OR LOWER(model_name) LIKE '%gpt%' OR LOWER(model_name) LIKE '%o1%' OR LOWER(model_name) LIKE '%o3%')";
+
   try {
-    let breakdown;
-    if (gStart && pStart) {
-      breakdown = db.prepare(`
-        SELECT
-          COALESCE(SUM(CASE
-            WHEN (LOWER(model_name) LIKE '%claude%'
-              OR LOWER(model_name) LIKE '%sonnet%'
-              OR LOWER(model_name) LIKE '%opus%'
-              OR LOWER(model_name) LIKE '%gpt%'
-              OR LOWER(model_name) LIKE '%o1%'
-              OR LOWER(model_name) LIKE '%o3%')
-              AND datetime(created_at) >= datetime(?)
-            THEN billed_cost ELSE 0 END), 0.0) as cost_3p,
-          COALESCE(SUM(CASE
-            WHEN NOT (LOWER(model_name) LIKE '%claude%'
-              OR LOWER(model_name) LIKE '%sonnet%'
-              OR LOWER(model_name) LIKE '%opus%'
-              OR LOWER(model_name) LIKE '%gpt%'
-              OR LOWER(model_name) LIKE '%o1%'
-              OR LOWER(model_name) LIKE '%o3%')
-              AND datetime(created_at) >= datetime(?)
-            THEN billed_cost ELSE 0 END), 0.0) as cost_gemini
-        FROM conversations
-      `).get(pStart, gStart);
-    } else {
-      breakdown = db.prepare(`
-        SELECT
-          COALESCE(SUM(CASE
-            WHEN LOWER(model_name) LIKE '%claude%'
-              OR LOWER(model_name) LIKE '%sonnet%'
-              OR LOWER(model_name) LIKE '%opus%'
-              OR LOWER(model_name) LIKE '%gpt%'
-              OR LOWER(model_name) LIKE '%o1%'
-              OR LOWER(model_name) LIKE '%o3%'
-            THEN billed_cost ELSE 0 END), 0.0) as cost_3p,
-          COALESCE(SUM(CASE
-            WHEN NOT (LOWER(model_name) LIKE '%claude%'
-              OR LOWER(model_name) LIKE '%sonnet%'
-              OR LOWER(model_name) LIKE '%opus%'
-              OR LOWER(model_name) LIKE '%gpt%'
-              OR LOWER(model_name) LIKE '%o1%'
-              OR LOWER(model_name) LIKE '%o3%')
-            THEN billed_cost ELSE 0 END), 0.0) as cost_gemini
-        FROM conversations
+    let hasStepsWithTs = false;
+    try {
+      const probe = db.prepare(`
+        SELECT 1 FROM steps
+        WHERE created_at IS NOT NULL AND (model_name IS NOT NULL OR billed_cost > 0)
+        LIMIT 1
       `).get();
+      hasStepsWithTs = Boolean(probe);
+    } catch {
+      hasStepsWithTs = false;
+    }
+
+    let breakdown = null;
+    if (hasStepsWithTs) {
+      try {
+        if (gStart || pStart) {
+          const minStartIso = (gStart && pStart)
+            ? (gStart < pStart ? gStart : pStart)
+            : (gStart || pStart);
+          const idxStart = minStartIso.slice(0, 10);
+          const idxEnd = effectiveNow.toISOString().slice(0, 19) + 'z';
+          const gStartNorm = gStart ? gStart.slice(0, 19) : '';
+          const pStartNorm = pStart ? pStart.slice(0, 19) : '';
+
+          const pTimeCond = pStartNorm ? " AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?" : '';
+          const gTimeCond = gStartNorm ? " AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?" : '';
+          const params = [];
+          if (pStartNorm) params.push(pStartNorm);
+          if (gStartNorm) params.push(gStartNorm);
+          params.push(idxStart, idxEnd);
+
+          breakdown = db.prepare(`
+            SELECT
+              COALESCE(SUM(CASE
+                WHEN (model_name IS NOT NULL AND ${is3pSql})${pTimeCond}
+                THEN billed_cost ELSE 0 END), 0.0) as cost_3p,
+              COALESCE(SUM(CASE
+                WHEN (model_name IS NULL OR NOT ${is3pSql})${gTimeCond}
+                THEN billed_cost ELSE 0 END), 0.0) as cost_gemini
+            FROM steps
+            WHERE created_at IS NOT NULL AND created_at != ''
+              AND created_at >= ?
+              AND created_at <= ?
+          `).get(...params);
+        } else {
+          breakdown = db.prepare(`
+            SELECT
+              COALESCE(SUM(CASE
+                WHEN (model_name IS NOT NULL AND ${is3pSql})
+                THEN billed_cost ELSE 0 END), 0.0) as cost_3p,
+              COALESCE(SUM(CASE
+                WHEN (model_name IS NULL OR NOT ${is3pSql})
+                THEN billed_cost ELSE 0 END), 0.0) as cost_gemini
+            FROM steps
+          `).get();
+        }
+      } catch {
+        breakdown = null;
+      }
+    }
+
+    if (!breakdown) {
+      if (gStart || pStart) {
+        const pTimeCond = pStart ? ' AND datetime(created_at) >= datetime(?)' : '';
+        const gTimeCond = gStart ? ' AND datetime(created_at) >= datetime(?)' : '';
+        const params = [];
+        if (pStart) params.push(pStart);
+        if (gStart) params.push(gStart);
+
+        breakdown = db.prepare(`
+          SELECT
+            COALESCE(SUM(CASE
+              WHEN (model_name IS NOT NULL AND ${is3pSql})${pTimeCond}
+              THEN billed_cost ELSE 0 END), 0.0) as cost_3p,
+            COALESCE(SUM(CASE
+              WHEN (model_name IS NULL OR NOT ${is3pSql})${gTimeCond}
+              THEN billed_cost ELSE 0 END), 0.0) as cost_gemini
+          FROM conversations
+        `).get(...params);
+      } else {
+        breakdown = db.prepare(`
+          SELECT
+            COALESCE(SUM(CASE
+              WHEN (model_name IS NOT NULL AND ${is3pSql})
+              THEN billed_cost ELSE 0 END), 0.0) as cost_3p,
+            COALESCE(SUM(CASE
+              WHEN (model_name IS NULL OR NOT ${is3pSql})
+              THEN billed_cost ELSE 0 END), 0.0) as cost_gemini
+          FROM conversations
+        `).get();
+      }
     }
 
     if (breakdown) {

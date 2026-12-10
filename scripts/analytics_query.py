@@ -25,6 +25,7 @@ Usage:
 import os
 import sys
 import json
+import sqlite3
 import argparse
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -185,22 +186,69 @@ def _get_weekly_project_costs(
 
     weekly_cost_by_proj = {}
     if window_start:
+        is_3p_step = (
+            "(LOWER(COALESCE(s.model_name, '')) LIKE '%claude%' "
+            "OR LOWER(COALESCE(s.model_name, '')) LIKE '%sonnet%' "
+            "OR LOWER(COALESCE(s.model_name, '')) LIKE '%opus%' "
+            "OR LOWER(COALESCE(s.model_name, '')) LIKE '%haiku%' "
+            "OR LOWER(COALESCE(s.model_name, '')) LIKE '%gpt%' "
+            "OR LOWER(COALESCE(s.model_name, '')) LIKE '%o1%' "
+            "OR LOWER(COALESCE(s.model_name, '')) LIKE '%o3%')"
+        )
+        is_3p_conv = is_3p_step.replace("s.model_name", "model_name")
+        used_steps = False
         try:
-            w_rows = cur.execute(
-                """
-                SELECT 
-                    COALESCE(NULLIF(project, ''), '(unassigned)') as project_name,
-                    SUM(billed_cost) as weekly_cost
-                FROM conversations
-                WHERE datetime(created_at) >= datetime(?)
-                GROUP BY project_name
-            """,
-                (window_start,),
-            ).fetchall()
-            for wr in w_rows:
-                weekly_cost_by_proj[wr["project_name"]] = wr["weekly_cost"] or 0.0
-        except Exception:
-            pass
+            has_steps = (
+                cur.execute(
+                    "SELECT 1 FROM steps WHERE created_at IS NOT NULL LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            if has_steps:
+                w_rows = cur.execute(
+                    f"""
+                    SELECT
+                        COALESCE(NULLIF(c.project, ''), '(unassigned)') as project_name,
+                        SUM(COALESCE(s.billed_cost, 0.0)) as weekly_cost
+                    FROM steps s
+                    JOIN conversations c ON c.id = s.conversation_id
+                    WHERE s.created_at IS NOT NULL
+                      AND s.created_at != ''
+                      AND s.created_at >= ?
+                      AND substr(replace(s.created_at, ' ', 'T'), 1, 19) >= ?
+                      AND NOT {is_3p_step}
+                    GROUP BY project_name
+                    """,
+                    (window_start[:10], window_start[:19]),
+                ).fetchall()
+                for wr in w_rows:
+                    proj_name = wr["project_name"] if hasattr(wr, "keys") else wr[0]
+                    wk_cost = (wr["weekly_cost"] if hasattr(wr, "keys") else wr[1]) or 0.0
+                    weekly_cost_by_proj[proj_name] = wk_cost
+                used_steps = True
+        except sqlite3.OperationalError:
+            used_steps = False
+
+        if not used_steps:
+            try:
+                w_rows = cur.execute(
+                    f"""
+                    SELECT
+                        COALESCE(NULLIF(project, ''), '(unassigned)') as project_name,
+                        SUM(billed_cost) as weekly_cost
+                    FROM conversations
+                    WHERE datetime(created_at) >= datetime(?)
+                      AND NOT {is_3p_conv}
+                    GROUP BY project_name
+                    """,
+                    (window_start,),
+                ).fetchall()
+                for wr in w_rows:
+                    proj_name = wr["project_name"] if hasattr(wr, "keys") else wr[0]
+                    wk_cost = (wr["weekly_cost"] if hasattr(wr, "keys") else wr[1]) or 0.0
+                    weekly_cost_by_proj[proj_name] = wk_cost
+            except Exception:
+                pass
 
     return weekly_cost_by_proj, weekly_capacity, window_start
 

@@ -387,6 +387,26 @@ def test_project_weekly_quota_summary_and_report(
                 )
                 """
             )
+            # Align steps with conversation billed_cost for step-level weekly aggregation
+            conn.execute(
+                "UPDATE steps SET billed_cost = CASE step_index WHEN 1 THEN 1.0 WHEN 2 THEN 2.0 ELSE 4.0 END WHERE conversation_id = 'test-conv-root'"
+            )
+            conn.executemany(
+                """
+                INSERT INTO steps (
+                    conversation_id, step_index, created_at, source, step_type,
+                    category, activity, tool_or_source, est_tokens, thinking_tokens,
+                    phase, model_name, billed_cost, billed_input_tokens, billed_output_tokens
+                ) VALUES (?, 1, ?, 'assistant', 'PLANNER_RESPONSE',
+                          'Agent Reasoning & Text', 'Reasoning', 'Planner', 5000, 500,
+                          'execution', ?, ?, 4000, 1000)
+                """,
+                [
+                    ("test-conv-sub", "2026-10-14T10:05:00Z", "Gemini 3.8 Flash (High)", 3.50),
+                    ("conv-legacy-old", "2026-09-01T10:00:00Z", "Gemini 3.8 Flash", 50.00),
+                    ("conv-legacy-new", "2026-10-14 05:00:00", "Gemini 3.8 Flash", 3.50),
+                ],
+            )
             conn.commit()
 
             # 1. Test print_summary
@@ -997,3 +1017,110 @@ def test_generate_analytics_report_creates_parent_directory_and_empty_db(
     assert "0.0 tok/min" in content
     assert "0.0 tok/hr" in content
     assert not EMOJI_PATTERN.search(content)
+
+
+def test_weekly_project_costs_uses_steps_and_excludes_3p(tmp_path: Path):
+    """Verifies _get_weekly_project_costs aggregates Gemini-bucket steps across window boundaries,
+    excludes 3P models, and falls back cleanly on legacy steps schemas."""
+    import sqlite3
+    from datetime import timedelta
+
+    now = datetime.now(timezone.utc)
+    reset_dt = now + timedelta(days=3)
+    window_start = reset_dt - timedelta(days=7)
+    old_ts = (window_start - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recent_ts = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reset_iso = reset_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    gw = {"reset_time": reset_iso, "calibrated_capacity": 700.0}
+
+    db_file = tmp_path / "test_weekly_proj_steps.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "conv-alpha-old",
+                "Long-running alpha",
+                "alpha",
+                "Gemini 4 Neon (High)",
+                old_ts,
+                recent_ts,
+                3,
+                3000,
+                169.0,
+            ),
+        )
+        conn.executemany(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, created_at, step_type, model_name, billed_cost
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("conv-alpha-old", 1, old_ts, "PLANNER_RESPONSE", "Gemini 4 Neon (High)", 99.0),
+                ("conv-alpha-old", 2, recent_ts, "PLANNER_RESPONSE", "Gemini 4 Neon (High)", 15.0),
+                ("conv-alpha-old", 3, recent_ts, "USER_INPUT", None, 5.0),
+                ("conv-alpha-old", 4, recent_ts, "PLANNER_RESPONSE", "Claude Opus 5.5 (High)", 50.0),
+            ],
+        )
+        conn.commit()
+        cur = conn.cursor()
+        weekly_cost_by_proj, cap, w_start = analytics_query._get_weekly_project_costs(cur, gw)
+        assert cap == 700.0
+        assert w_start is not None
+        assert abs(weekly_cost_by_proj["alpha"] - 20.0) < 1e-6
+
+        # Verify empty steps falls back cleanly to Gemini-filtered conversations
+        conn.execute("DELETE FROM steps")
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "conv-alpha-gem-fb", "Recent gem", "alpha", "Gemini 4 Neon (High)",
+                recent_ts, recent_ts, 1, 1000, 15.0,
+                "conv-alpha-3p-fb", "Recent 3p", "alpha", "Claude 3.5 Haiku",
+                recent_ts, recent_ts, 1, 1000, 25.0,
+            ),
+        )
+        conn.commit()
+        fallback_by_proj, _, _ = analytics_query._get_weekly_project_costs(cur, gw)
+        assert abs(fallback_by_proj["alpha"] - 15.0) < 1e-6
+
+    # Legacy DB whose steps table lacks created_at and model_name columns
+    legacy_db = tmp_path / "test_weekly_proj_legacy.db"
+    lconn = sqlite3.connect(legacy_db)
+    lconn.row_factory = sqlite3.Row
+    lconn.executescript(
+        f"""
+        CREATE TABLE conversations (
+            id TEXT PRIMARY KEY, title TEXT, project TEXT, model_name TEXT,
+            created_at TEXT, updated_at TEXT, billed_cost REAL DEFAULT 0.0
+        );
+        CREATE TABLE steps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL,
+            step_index INTEGER NOT NULL,
+            billed_cost REAL DEFAULT 0.0
+        );
+        INSERT INTO conversations VALUES
+            ('c1', 'Alpha Gem', 'alpha', 'Gemini 4 Neon (High)', '{recent_ts}', '{recent_ts}', 20.0),
+            ('c2', 'Alpha 3P', 'alpha', 'Claude Opus 5.5 (High)', '{recent_ts}', '{recent_ts}', 50.0),
+            ('c3', 'Alpha Old', 'alpha', 'Gemini 4 Neon (High)', '{old_ts}', '{old_ts}', 99.0);
+        INSERT INTO steps VALUES (1, 'c1', 1, 20.0);
+        """
+    )
+    lconn.commit()
+    lcur = lconn.cursor()
+    leg_by_proj, _, _ = analytics_query._get_weekly_project_costs(lcur, gw)
+    lconn.close()
+    assert abs(leg_by_proj["alpha"] - 20.0) < 1e-6
+
