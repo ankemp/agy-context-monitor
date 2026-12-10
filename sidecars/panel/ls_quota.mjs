@@ -7,7 +7,16 @@
 
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_CAPACITIES, getDefaultDbPath } from './query.mjs';
+import { DEFAULT_CAPACITIES, getDefaultDbPath, getModelQuotaPrefix } from './query.mjs';
+
+const CAPACITY_FLOORS = {
+  'gemini-weekly': 350.0,
+  'gemini-5h': 100.0,
+  '3p-weekly': 100.0,
+  '3p-5h': 35.0,
+  'claude-weekly': 100.0,
+  'claude-5h': 35.0,
+};
 
 const IDLE_REMAINING_THRESHOLD = 0.99;
 const MIN_REMAINING_JUMP = 0.05;
@@ -281,6 +290,156 @@ export function needsQuotaSync(existingRows, ttlMs = 60_000, nowMs = Date.now())
   return false;
 }
 
+export function getCapacityFloor(bucketId) {
+  const bid = String(bucketId || '').trim().toLowerCase().replace(/_/g, '-');
+  if (Object.hasOwn(CAPACITY_FLOORS, bid)) {
+    return CAPACITY_FLOORS[bid];
+  }
+  const is5h = bid.includes('5h');
+  const is3p = bid.includes('3p') || bid.includes('claude') || bid.includes('gpt');
+  if (is3p) {
+    return is5h ? 35.0 : 100.0;
+  }
+  return is5h ? 100.0 : 350.0;
+}
+
+/**
+ * Calibrates window compute capacity against steps recorded in SQLite using
+ * floor-only floating bounds and 80/20 EMA smoothing, matching Python's quota.py.
+ */
+export function calibrateCapacity(
+  db,
+  bucketId,
+  remainingFraction,
+  resetTime,
+  fallbackCapacity,
+  existingCap = 0,
+  nowMs = Date.now(),
+) {
+  const bid = String(bucketId || '').trim().toLowerCase().replace(/_/g, '-');
+  const is5h = bid.includes('5h');
+  const is3p = bid.includes('3p') || bid.includes('claude') || bid.includes('gpt');
+  const minCap = getCapacityFloor(bucketId);
+
+  const rawExisting = (
+    existingCap === null || existingCap === undefined || existingCap === '' || typeof existingCap === 'boolean'
+  )
+    ? 0
+    : Number(existingCap);
+  const validExisting = Number.isFinite(rawExisting) && rawExisting > 0 ? rawExisting : 0;
+  const rawFallback = validExisting || Number(fallbackCapacity) || 672.0;
+  const fallbackVal = Math.round(
+    Math.max(minCap, Number.isFinite(rawFallback) ? rawFallback : 672.0) * 100,
+  ) / 100;
+
+  if (!db) {
+    return fallbackVal;
+  }
+
+  const resetMs = parseUtcMs(resetTime);
+  if (!Number.isFinite(resetMs)) {
+    return fallbackVal;
+  }
+
+  const effectiveNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const windowMs = is5h ? 5 * 3600e3 : 7 * 86400e3;
+  let startMs = Math.max(resetMs - windowMs, effectiveNowMs - windowMs);
+  const startIsoInitial = new Date(startMs).toISOString();
+
+  try {
+    const ev = db.prepare(`
+      SELECT event_type, reset_at
+      FROM quota_reset_events
+      WHERE bucket_id = ?
+        AND (
+          (julianday(reset_at) IS NOT NULL AND julianday(?) IS NOT NULL AND julianday(reset_at) >= julianday(?))
+          OR ((julianday(reset_at) IS NULL OR julianday(?) IS NULL) AND reset_at >= ?)
+        )
+      ORDER BY COALESCE(julianday(reset_at), 0.0) DESC, id DESC
+      LIMIT 1
+    `).get(bucketId, startIsoInitial, startIsoInitial, startIsoInitial, startIsoInitial);
+
+    if (ev) {
+      if (ev.event_type === 'top_up') {
+        return fallbackVal;
+      }
+      if (ev.event_type === 'early_reset' || ev.event_type === 'scheduled') {
+        const resetAtMs = parseUtcMs(ev.reset_at);
+        if (Number.isFinite(resetAtMs)) {
+          startMs = Math.max(startMs, resetAtMs);
+        }
+      }
+    }
+  } catch {
+    // Legacy DB without quota_reset_events table
+  }
+
+  const endMs = resetMs > startMs ? Math.min(resetMs, effectiveNowMs) : effectiveNowMs;
+
+  if (
+    remainingFraction === null
+    || remainingFraction === undefined
+    || remainingFraction === ''
+    || typeof remainingFraction === 'boolean'
+  ) {
+    return fallbackVal;
+  }
+  const remVal = Number(remainingFraction);
+  const usedFraction = 1.0 - remVal;
+  if (!Number.isFinite(remVal) || !Number.isFinite(usedFraction) || usedFraction < 0.01) {
+    return fallbackVal;
+  }
+
+  const startIso = new Date(startMs).toISOString();
+  const endIso = new Date(endMs).toISOString();
+  const idxStart = startIso.slice(0, 10);
+  const endBound = endIso.slice(0, 19) + 'z';
+  const startNorm = startIso.slice(0, 19);
+  const endNorm = endIso.slice(0, 19);
+
+  let totalBilledCost = 0.0;
+  try {
+    const stepRows = db.prepare(`
+      SELECT model_name, SUM(billed_cost) AS total_cost
+      FROM steps
+      WHERE created_at >= ? AND created_at <= ?
+        AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
+        AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
+      GROUP BY model_name
+    `).all(idxStart, endBound, startNorm, endNorm);
+
+    for (const row of stepRows) {
+      const mName = row.model_name || '';
+      const cost = Number(row.total_cost || 0.0);
+      if (!Number.isFinite(cost)) {
+        continue;
+      }
+      const rowIs3p = getModelQuotaPrefix(mName) === '3p';
+      if (rowIs3p === is3p) {
+        totalBilledCost += cost;
+      }
+    }
+  } catch {
+    return fallbackVal;
+  }
+
+  if (!Number.isFinite(totalBilledCost) || totalBilledCost < 0.50) {
+    return fallbackVal;
+  }
+
+  const rawCalibrated = totalBilledCost / usedFraction;
+  if (!Number.isFinite(rawCalibrated) || rawCalibrated <= 0) {
+    return fallbackVal;
+  }
+
+  let calibrated = validExisting > 0
+    ? (0.80 * Math.max(minCap, validExisting) + 0.20 * rawCalibrated)
+    : rawCalibrated;
+
+  calibrated = Math.max(minCap, calibrated);
+  return Math.round(calibrated * 100) / 100;
+}
+
 export function hasQuotaRowsChanged(newRows, existingByBucket) {
   if (!Array.isArray(newRows) || newRows.length === 0) {
     return false;
@@ -297,6 +456,11 @@ export function hasQuotaRowsChanged(newRows, existingByBucket) {
       return true;
     }
     if (String(row.reset_time || '').trim() !== String(oldRow.reset_time || '').trim()) {
+      return true;
+    }
+    const newCap = Number(row.calibrated_capacity ?? 0.0);
+    const oldCap = Number(oldRow.calibrated_capacity ?? 0.0);
+    if (!Number.isFinite(newCap) || !Number.isFinite(oldCap) || Math.abs(newCap - oldCap) > 0.01) {
       return true;
     }
   }
@@ -530,6 +694,35 @@ export function createLsQuotaSyncer(options = {}) {
         if (!rows.length) {
           lastHadError = true;
           return false;
+        }
+
+        if (existsSync(targetDbPath)) {
+          let calDb = null;
+          try {
+            calDb = new DatabaseSync(targetDbPath, { readOnly: true });
+            const calNowMs = Date.now();
+            for (const row of rows) {
+              const fallbackCap = DEFAULT_CAPACITIES[row.bucket_id] || (
+                row.bucket_id.includes('3p') || row.bucket_id.includes('claude')
+                  ? (row.bucket_id.includes('5h') ? 70.0 : 200.0)
+                  : (row.bucket_id.includes('5h') ? 236.7 : 672.0)
+              );
+              const existingCap = Number(existingByBucket.get(row.bucket_id)?.calibrated_capacity) || 0;
+              row.calibrated_capacity = calibrateCapacity(
+                calDb,
+                row.bucket_id,
+                row.remaining_fraction,
+                row.reset_time,
+                fallbackCap,
+                existingCap,
+                calNowMs,
+              );
+            }
+          } catch {
+            // Preserve parsed fallback capacities if read-only calibration DB access fails
+          } finally {
+            try { calDb?.close(); } catch {}
+          }
         }
 
         lastHadError = false;

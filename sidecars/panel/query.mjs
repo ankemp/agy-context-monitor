@@ -469,6 +469,7 @@ export function getModelQuotaPrefix(modelName) {
   const is3p = lower.includes('claude')
     || lower.includes('sonnet')
     || lower.includes('opus')
+    || lower.includes('haiku')
     || lower.includes('gpt')
     || lower.includes('o1')
     || lower.includes('o3');

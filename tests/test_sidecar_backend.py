@@ -2429,6 +2429,244 @@ def test_sidecar_active_capacity_post_checkpoint_before_planner_and_negative_ove
     assert all(c["category"] != "System: Instructions & Tools" for c in neg_overhead["categories"])
 
 
+def test_sidecar_ls_quota_sync_calibrates_floating_capacity(tmp_path):
+    """Tests floating capacity calibration in sidecars/panel/ls_quota.mjs and Haiku 3P routing."""
+    from datetime import datetime, timedelta, timezone
+    from context_monitor.db import (
+        get_db_connection,
+        get_quota_state,
+        init_db,
+        insert_quota_reset_events,
+        upsert_quota_state,
+    )
+
+    db_path = tmp_path / "floating_cal.db"
+    init_db(db_path)
+
+    now = datetime.now(timezone.utc)
+    stale_fetched = (now - timedelta(minutes=15)).isoformat()
+    reset_iso = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    step_ts = (now - timedelta(hours=2)).isoformat()
+
+    with get_db_connection(db_path) as conn:
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.585,
+                    "reset_time": reset_iso,
+                    "calibrated_capacity": 1000.0,
+                    "fetched_at": stale_fetched,
+                },
+                {
+                    "bucket_id": "3p-weekly",
+                    "group_name": "Claude and GPT models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.4057,
+                    "reset_time": reset_iso,
+                    "calibrated_capacity": 265.61,
+                    "fetched_at": stale_fetched,
+                },
+            ],
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, title, created_at) VALUES (?, ?, ?)",
+            ("conv-gem", "Gemini work", step_ts),
+        )
+        conn.execute(
+            "INSERT INTO steps (conversation_id, step_index, created_at, step_type, model_name, billed_cost) VALUES (?, ?, ?, ?, ?, ?)",
+            ("conv-gem", 1, step_ts, "PLANNER_RESPONSE", "Gemini 4 Neon (High)", 747.0),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, title, created_at) VALUES (?, ?, ?)",
+            ("conv-opus", "Opus work", step_ts),
+        )
+        conn.execute(
+            "INSERT INTO steps (conversation_id, step_index, created_at, step_type, model_name, billed_cost) VALUES (?, ?, ?, ?, ?, ?)",
+            ("conv-opus", 1, step_ts, "PLANNER_RESPONSE", "Claude Opus 5.5 (High)", 118.86),
+        )
+        conn.commit()
+
+    # Legacy DB with steps table missing created_at and model_name columns
+    legacy_db_path = tmp_path / "legacy_steps.db"
+    legacy_conn = sqlite3.connect(legacy_db_path)
+    legacy_conn.executescript(
+        """
+        CREATE TABLE quota_state (
+            bucket_id TEXT PRIMARY KEY,
+            group_name TEXT NOT NULL,
+            window TEXT NOT NULL,
+            remaining_fraction REAL NOT NULL,
+            reset_time TEXT NOT NULL,
+            calibrated_capacity REAL NOT NULL,
+            fetched_at TEXT NOT NULL
+        );
+        CREATE TABLE steps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL,
+            billed_cost REAL DEFAULT 0.0
+        );
+        """
+    )
+    legacy_conn.commit()
+    legacy_conn.close()
+
+    worktree_root = Path(__file__).resolve().parents[1]
+    query_mjs_uri = (worktree_root / "sidecars" / "panel" / "query.mjs").as_uri()
+    ls_quota_mjs_uri = (worktree_root / "sidecars" / "panel" / "ls_quota.mjs").as_uri()
+
+    node_code = f"""
+    import {{ DatabaseSync }} from 'node:sqlite';
+    import {{ getModelQuotaPrefix }} from '{query_mjs_uri}';
+    import {{
+      calibrateCapacity,
+      createLsQuotaSyncer,
+      getCapacityFloor,
+    }} from '{ls_quota_mjs_uri}';
+
+    const dbPath = {json.dumps(db_path.as_posix())};
+    const legacyDbPath = {json.dumps(legacy_db_path.as_posix())};
+    const resetIso = {json.dumps(reset_iso)};
+    const nowMs = {int(now.timestamp() * 1000)};
+
+    const haikuPrefix = getModelQuotaPrefix('Claude 3.5 Haiku');
+    const floors = {{
+      geminiWeekly: getCapacityFloor('gemini-weekly'),
+      gemini5h: getCapacityFloor('gemini-5h'),
+      threePWeekly: getCapacityFloor('3p-weekly'),
+      claudeWeekly: getCapacityFloor('claude-weekly'),
+      threeP5h: getCapacityFloor('3p-5h'),
+      claude5h: getCapacityFloor('claude-5h'),
+    }};
+
+    const syncer = createLsQuotaSyncer({{
+      dbPath,
+      env: {{
+        ANTIGRAVITY_LS_ADDRESS: 'localhost:60090',
+        ANTIGRAVITY_CSRF_TOKEN: 'test-token',
+      }},
+      fetchImpl: async () => ({{
+        ok: true,
+        json: async () => ({{
+          response: {{
+            groups: [
+              {{
+                displayName: 'Gemini Models',
+                buckets: [{{
+                  bucketId: 'gemini-weekly',
+                  window: 'weekly',
+                  remainingFraction: 0.585,
+                  resetTime: resetIso,
+                }}],
+              }},
+              {{
+                displayName: 'Claude and GPT models',
+                buckets: [{{
+                  bucketId: '3p-weekly',
+                  window: 'weekly',
+                  remainingFraction: 0.4057,
+                  resetTime: resetIso,
+                }}],
+              }},
+            ],
+          }},
+        }}),
+      }}),
+    }});
+
+    const wrote = await syncer.syncIfNeeded({{ force: true }});
+
+    const db = new DatabaseSync(dbPath, {{ readOnly: true }});
+    const guardNan = calibrateCapacity(db, 'gemini-weekly', Number.NaN, resetIso, 672.0, 1160.0, nowMs);
+    const guardInf = calibrateCapacity(db, 'gemini-weekly', Number.POSITIVE_INFINITY, resetIso, 672.0, 1160.0, nowMs);
+    const guardIdle = calibrateCapacity(db, 'gemini-weekly', 0.995, resetIso, 672.0, 1160.0, nowMs);
+    db.close();
+
+    const legacyDb = new DatabaseSync(legacyDbPath, {{ readOnly: true }});
+    const guardLegacy = calibrateCapacity(legacyDb, 'gemini-weekly', 0.585, resetIso, 672.0, 888.0, nowMs);
+    legacyDb.close();
+
+    console.log(JSON.stringify({{
+      haikuPrefix,
+      floors,
+      wrote,
+      guardNan,
+      guardInf,
+      guardIdle,
+      guardLegacy,
+    }}));
+    """
+
+    res = subprocess.run(
+        ["node", "--input-type=module", "-e", node_code],
+        capture_output=True,
+        text=True,
+        cwd=worktree_root,
+    )
+    assert res.returncode == 0, f"Node script failed: {res.stderr}\nStdout: {res.stdout}"
+    data = json.loads(res.stdout)
+
+    assert data["haikuPrefix"] == "3p"
+    assert data["floors"] == {
+        "geminiWeekly": 350.0,
+        "gemini5h": 100.0,
+        "threePWeekly": 100.0,
+        "claudeWeekly": 100.0,
+        "threeP5h": 35.0,
+        "claude5h": 35.0,
+    }
+    assert data["wrote"] is True
+    assert data["guardNan"] == 1160.0
+    assert data["guardInf"] == 1160.0
+    assert data["guardIdle"] == 1160.0
+    assert data["guardLegacy"] == 888.0
+
+    with get_db_connection(db_path) as conn:
+        state = {r["bucket_id"]: r for r in get_quota_state(conn)}
+        assert state["gemini-weekly"]["calibrated_capacity"] == 1160.0
+        assert state["3p-weekly"]["calibrated_capacity"] == 252.49
+
+        # Insert a top_up event inside the current window and verify calibrateCapacity returns existingCap unchanged
+        insert_quota_reset_events(
+            conn,
+            {
+                "bucket_id": "gemini-weekly",
+                "group_name": "Gemini Models",
+                "window": "weekly",
+                "event_type": "top_up",
+                "reset_at": (now - timedelta(hours=1)).isoformat(),
+                "detected_at": (now - timedelta(hours=1)).isoformat(),
+                "old_remaining_fraction": 0.30,
+                "new_remaining_fraction": 0.585,
+                "delta_fraction": 0.285,
+                "old_reset_time": reset_iso,
+                "new_reset_time": reset_iso,
+                "source": "sidecar",
+            },
+        )
+        conn.commit()
+
+    top_up_node = f"""
+    import {{ DatabaseSync }} from 'node:sqlite';
+    import {{ calibrateCapacity }} from '{ls_quota_mjs_uri}';
+    const db = new DatabaseSync({json.dumps(db_path.as_posix())}, {{ readOnly: true }});
+    const afterTopUp = calibrateCapacity(db, 'gemini-weekly', 0.585, {json.dumps(reset_iso)}, 672.0, 1160.0, {int(now.timestamp() * 1000)});
+    db.close();
+    console.log(JSON.stringify({{ afterTopUp }}));
+    """
+    top_up_res = subprocess.run(
+        ["node", "--input-type=module", "-e", top_up_node],
+        capture_output=True,
+        text=True,
+        cwd=worktree_root,
+    )
+    assert top_up_res.returncode == 0, f"Node script failed: {top_up_res.stderr}\nStdout: {top_up_res.stdout}"
+    assert json.loads(top_up_res.stdout)["afterTopUp"] == 1160.0
+
+
 
 
 
