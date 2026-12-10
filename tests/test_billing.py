@@ -1222,12 +1222,19 @@ def test_calculate_step_cost_breakdown_intro_post_intro_and_uncached_models():
     assert cached_post == 100_000
     assert savings_post == pytest.approx(0.38, rel=1e-6)
 
-    # Non-cached pricing model (Claude): clamps cached_tok to running_ctx, savings is 0.0
+    # Cached 3P model (Claude Sonnet): clamps cached_tok to running_ctx, $0.30/M cached -> $2.70/M savings
     _, _, _, cached_claude, savings_claude = calculate_step_cost_breakdown(
         50_000, 0, 1_000, "Claude Sonnet 4.6", cached_tokens=80_000, created_at="2026-12-02T10:00:00Z"
     )
     assert cached_claude == 50_000
-    assert savings_claude == 0.0
+    assert savings_claude == pytest.approx(0.135, rel=1e-6)
+
+    # Non-cached pricing model (Gemini 3.8 Flash): clamps cached_tok to running_ctx, savings is 0.0
+    _, _, _, cached_flash, savings_flash = calculate_step_cost_breakdown(
+        50_000, 0, 1_000, "Gemini 3.8 Flash (High)", cached_tokens=80_000, created_at="2026-12-02T10:00:00Z"
+    )
+    assert cached_flash == 50_000
+    assert savings_flash == 0.0
 
 
 def test_recompute_step_costs_emits_cache_fields_and_is_idempotent():
@@ -1277,18 +1284,20 @@ def test_recompute_step_costs_emits_cache_fields_and_is_idempotent():
     assert first["cache_read_tokens"] == 181_000
     assert first["cache_savings_cost"] == pytest.approx(0.6878, rel=1e-6)
 
-    # Non-cached pricing model (Claude) fallback steps emit 0 cached tokens & $0 savings
+    # Cached 3P pricing model (Claude Sonnet) fallback steps apply 300s implicit KV cache & $2.70/M savings
     fallback_claude = [
         {"step_type": "USER_INPUT", "est_tokens": 5_000, "created_at": "2026-12-02T10:00:00Z"},
         {"step_type": "PLANNER_RESPONSE", "est_tokens": 500, "created_at": "2026-12-02T10:00:10Z"},
         {"step_type": "PLANNER_RESPONSE", "est_tokens": 500, "created_at": "2026-12-02T10:00:20Z"},
     ]
     res_claude = recompute_step_costs(fallback_claude, "Claude Sonnet 4.6")
-    assert res_claude["cache_read_tokens"] == 0
-    assert res_claude["cache_savings_cost"] == 0.0
-    assert all(s["cache_read_tokens"] == 0 and s["cache_savings_cost"] == 0.0 for s in fallback_claude)
+    assert res_claude["cache_read_tokens"] == 5_500
+    assert res_claude["cache_savings_cost"] == pytest.approx(0.01485, rel=1e-6)
+    assert fallback_claude[1]["cache_read_tokens"] == 0
+    assert fallback_claude[2]["cache_read_tokens"] == 5_500
+    assert fallback_claude[2]["cache_savings_cost"] == pytest.approx(0.01485, rel=1e-6)
 
-    # Non-cached pricing model (Claude) with native telemetry still preserves clamped cache_read_tokens and $0 savings
+    # Cached 3P pricing model (Claude Sonnet) with native telemetry computes $2.70/M savings
     native_claude = [
         {
             "step_type": "PLANNER_RESPONSE",
@@ -1301,9 +1310,34 @@ def test_recompute_step_costs_emits_cache_fields_and_is_idempotent():
     ]
     res_native_claude = recompute_step_costs(native_claude, "Claude Sonnet 4.6")
     assert res_native_claude["cache_read_tokens"] == 40_000
-    assert res_native_claude["cache_savings_cost"] == 0.0
+    assert res_native_claude["cache_savings_cost"] == pytest.approx(0.108, rel=1e-6)
     assert native_claude[0]["cache_read_tokens"] == 40_000
-    assert native_claude[0]["cache_savings_cost"] == 0.0
+    assert native_claude[0]["cache_savings_cost"] == pytest.approx(0.108, rel=1e-6)
+
+    # Non-cached pricing model (Gemini 3.8 Flash) fallback & native telemetry emit $0 savings
+    fallback_flash = [
+        {"step_type": "USER_INPUT", "est_tokens": 5_000, "created_at": "2026-12-02T10:00:00Z"},
+        {"step_type": "PLANNER_RESPONSE", "est_tokens": 500, "created_at": "2026-12-02T10:00:10Z"},
+        {"step_type": "PLANNER_RESPONSE", "est_tokens": 500, "created_at": "2026-12-02T10:00:20Z"},
+    ]
+    res_flash = recompute_step_costs(fallback_flash, "Gemini 3.8 Flash (High)")
+    assert res_flash["cache_read_tokens"] == 0
+    assert res_flash["cache_savings_cost"] == 0.0
+    assert all(s["cache_read_tokens"] == 0 and s["cache_savings_cost"] == 0.0 for s in fallback_flash)
+
+    native_flash = [
+        {
+            "step_type": "PLANNER_RESPONSE",
+            "est_tokens": 500,
+            "input_tokens": 10_000,
+            "cache_read_tokens": 40_000,
+            "output_tokens": 500,
+            "created_at": "2026-12-02T10:00:10Z",
+        },
+    ]
+    res_native_flash = recompute_step_costs(native_flash, "Gemini 3.8 Flash (High)")
+    assert res_native_flash["cache_read_tokens"] == 40_000
+    assert res_native_flash["cache_savings_cost"] == 0.0
 
 
 def test_calculate_step_cost_breakdown_returns_named_tuple():
@@ -1340,7 +1374,7 @@ def test_extract_active_model_and_transition_chain_limits():
     assert extract_active_model("Gemini 4 Neon (High) → … → ") == "Gemini 4 Neon (High)"
     assert extract_active_model("") == ""
 
-    assert get_pricing_key("Gemini 4 Neon (High) → Claude Opus 5.5 (High)") == "claude"
+    assert get_pricing_key("Gemini 4 Neon (High) → Claude Opus 5.5 (High)") == "claude-opus"
     assert get_model_context_limit("Gemini 4 Neon (High) → Claude Opus 5.5 (High)") == 200_000
     assert get_pricing_key("Claude Opus 5.5 (High) → Gemini 4 Neon (High)") == "neon"
     assert get_model_context_limit("Claude Opus 5.5 (High) → Gemini 4 Neon (High)") == 512_000
@@ -1365,12 +1399,95 @@ def test_is_cacheable_model():
     assert is_cacheable_model("Orchestrator") is True
     assert is_cacheable_model("Gemini 3.8 Flash (High) -> Gemini 4 Hydrogen (High)") is True
 
+    assert is_cacheable_model("Claude Opus 5.5 (High)") is True
+    assert is_cacheable_model("Claude Sonnet 4.6") is True
+    assert is_cacheable_model("Claude 3.5 Haiku") is True
+    assert is_cacheable_model("GPT-4o") is True
+    assert is_cacheable_model("Gemini 4 Neon (High) → Claude Opus 5.5 (High)") is True
+
     assert is_cacheable_model("Gemini 3.8 Flash (High)") is False
     assert is_cacheable_model("Gemini Flash") is False
     assert is_cacheable_model("Gemini 3.1 Pro (High)") is False
-    assert is_cacheable_model("Claude Opus 5.5 (High)") is False
-    assert is_cacheable_model("GPT-4o") is False
-    assert is_cacheable_model("Gemini 4 Neon (High) → Claude Opus 5.5 (High)") is False
+
+
+def test_3p_opus_and_cached_pricing():
+    import context_monitor.pricing as pricing_mod
+    from context_monitor.pricing import (
+        CACHED_INPUT_PRICING,
+        MODEL_CONTEXT_LIMITS,
+        PRICING,
+        calculate_step_cost_breakdown,
+        get_model_context_limit,
+        get_pricing_key,
+        is_3p_pricing_key,
+        recompute_step_costs,
+    )
+
+    assert "is_3p_pricing_key" in pricing_mod.__all__
+    assert PRICING["claude-opus"] == (15.00, 15.00, 75.00)
+    assert PRICING["claude"] == (3.00, 3.00, 15.00)
+    assert PRICING["gpt"] == (2.50, 2.50, 10.00)
+
+    assert CACHED_INPUT_PRICING["claude"] == pytest.approx(0.30)
+    assert CACHED_INPUT_PRICING["claude-opus"] == pytest.approx(1.50)
+    assert CACHED_INPUT_PRICING["gpt"] == pytest.approx(1.25)
+    assert MODEL_CONTEXT_LIMITS["claude-opus"] == 200_000
+
+    for opus_name in ("Claude Opus 5.5 (High)", "claude-opus-4-6", "Opus 4.5"):
+        assert get_pricing_key(opus_name) == "claude-opus"
+        assert get_model_context_limit(opus_name) == 200_000
+
+    for claude_name in ("Claude Sonnet 4.6", "Claude 3.5 Haiku", "Haiku 4.5", "Claude 3.7"):
+        assert get_pricing_key(claude_name) == "claude"
+        assert get_model_context_limit(claude_name) == 200_000
+
+    assert get_pricing_key("GPT-4o") == "gpt"
+    assert get_pricing_key("o3") == "gpt"
+
+    assert is_3p_pricing_key("claude") is True
+    assert is_3p_pricing_key("claude-opus") is True
+    assert is_3p_pricing_key("claude-haiku") is True
+    assert is_3p_pricing_key("gpt") is True
+    assert is_3p_pricing_key("carbon") is False
+    assert is_3p_pricing_key("neon") is False
+    assert is_3p_pricing_key("flash") is False
+    assert is_3p_pricing_key("") is False
+
+    # Opus: 20k uncached ($15/M = 0.30) + 80k cached ($1.50/M = 0.12) + 2k out ($75/M = 0.15) = 0.57
+    opus_res = calculate_step_cost_breakdown(
+        100_000, 0, 2_000, "Claude Opus 5.5 (High)", cached_tokens=80_000
+    )
+    assert opus_res.billed_cost == pytest.approx(0.57, rel=1e-6)
+    assert opus_res.cache_read_tokens == 80_000
+    assert opus_res.cache_savings_cost == pytest.approx(1.08, rel=1e-6)
+
+    # Sonnet: 20k uncached ($3/M = 0.06) + 80k cached ($0.30/M = 0.024) + 2k out ($15/M = 0.03) = 0.114
+    sonnet_res = calculate_step_cost_breakdown(
+        100_000, 0, 2_000, "Claude Sonnet 4.6", cached_tokens=80_000
+    )
+    assert sonnet_res.billed_cost == pytest.approx(0.114, rel=1e-6)
+    assert sonnet_res.cache_savings_cost == pytest.approx(0.216, rel=1e-6)
+
+    # GPT: 20k uncached ($2.50/M = 0.05) + 80k cached ($1.25/M = 0.10) + 2k out ($10/M = 0.02) = 0.17
+    gpt_res = calculate_step_cost_breakdown(
+        100_000, 0, 2_000, "GPT-4o", cached_tokens=80_000
+    )
+    assert gpt_res.billed_cost == pytest.approx(0.17, rel=1e-6)
+    assert gpt_res.cache_savings_cost == pytest.approx(0.10, rel=1e-6)
+
+    # Implicit KV cache warm hit on Opus across turns within 300s
+    opus_steps = [
+        {"step_type": "USER_INPUT", "est_tokens": 10_000, "created_at": "2026-12-02T10:00:00Z"},
+        {"step_type": "PLANNER_RESPONSE", "est_tokens": 1_000, "created_at": "2026-12-02T10:00:10Z"},
+        {"step_type": "PLANNER_RESPONSE", "est_tokens": 1_000, "created_at": "2026-12-02T10:00:20Z"},
+    ]
+    opus_summary = recompute_step_costs(opus_steps, "Claude Opus 5.5 (High)")
+    # Step 1 (cold): 10k * 15/M (0.15) + 1k * 75/M (0.075) = 0.225
+    # Step 2 (warm, 11k cached): 11k * 1.50/M (0.0165) + 1k * 75/M (0.075) = 0.0915
+    assert opus_steps[1]["billed_cost"] == pytest.approx(0.225, rel=1e-6)
+    assert opus_steps[2]["billed_cost"] == pytest.approx(0.0915, rel=1e-6)
+    assert opus_summary["cache_read_tokens"] == 11_000
+    assert opus_summary["cache_savings_cost"] == pytest.approx(0.1485, rel=1e-6)
 
 
 

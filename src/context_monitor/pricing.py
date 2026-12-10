@@ -31,6 +31,7 @@ __all__ = [
     "get_model_context_limit",
     "get_model_family",
     "get_pricing_key",
+    "is_3p_pricing_key",
     "is_cacheable_model",
     "is_legacy_model",
     "normalize_native_model_name",
@@ -92,16 +93,21 @@ PRICING: dict[str, tuple[float, float, float]] = {
     "hydrogen": (1.50, 1.50, 7.50),  # Gemini 4 Hydrogen ($1.50/M in, $7.50/M out flat)
     "pro": (1.25, 2.50, 10.00),      # Gemini Pro / 3.1 Pro / 2.5 Pro
     "flash": (0.075, 0.15, 0.60),    # Gemini Flash / 3.6 / 3.7 / 3.8 Flash
-    "claude": (3.00, 3.00, 15.00),   # Claude 3.5 / 3.7 Sonnet / Opus
+    "claude": (3.00, 3.00, 15.00),   # Claude Sonnet / Haiku
+    "claude-opus": (15.00, 15.00, 75.00),  # Claude Opus
     "gpt": (2.50, 2.50, 10.00),      # GPT-4o / o1 / o3
 }
 
-# Implicit prompt cache-read rates per 1,000,000 tokens (Gemini 4 family: 95% discount)
+# Implicit prompt cache-read rates per 1,000,000 tokens
+# (Gemini 4 family: 95% discount; Claude family: 90% discount; GPT family: 50% discount)
 CACHED_INPUT_PRICING: dict[str, float] = {
     "carbon": 0.10,
     "argon": 0.10,
     "neon": 0.15,
     "hydrogen": 0.075,
+    "claude": 0.30,
+    "claude-opus": 1.50,
+    "gpt": 1.25,
 }
 
 # Scheduled rate increase for Gemini 4 Carbon & Argon effective December 1, 2026
@@ -126,6 +132,7 @@ MODEL_CONTEXT_LIMITS: dict[str, int] = {
     "flash": 1_000_000,
     "pro": 2_000_000,
     "claude": 200_000,
+    "claude-opus": 200_000,
     "gpt": 128_000,
 }
 
@@ -155,7 +162,9 @@ def get_pricing_key(model_name: str) -> str:
         return "argon"
     if "carbon" in m or "orchestrator" in m:
         return "carbon"
-    if "claude" in m or "sonnet" in m or "opus" in m:
+    if "opus" in m:
+        return "claude-opus"
+    if "claude" in m or "sonnet" in m or "haiku" in m:
         return "claude"
     if "gpt" in m or "o1" in m or "o3" in m:
         return "gpt"
@@ -169,6 +178,12 @@ def get_pricing_key(model_name: str) -> str:
 def is_cacheable_model(model_name: str) -> bool:
     """Returns True if the model's pricing family supports prompt caching."""
     return get_pricing_key(model_name) in CACHED_INPUT_PRICING
+
+
+def is_3p_pricing_key(pricing_key: str) -> bool:
+    """Returns True if the pricing key represents a third-party (3P) model family."""
+    k = (pricing_key or "").strip().lower()
+    return k == "gpt" or k.startswith("claude")
 
 
 def get_effective_rates(
