@@ -191,7 +191,7 @@ def get_gemini_5h_capacity() -> float:
 def get_3p_weekly_capacity() -> float:
     """Returns the default 3P (Claude/GPT) weekly capacity in compute units (USD)."""
     return _parse_positive_float(
-        get_settings().get("default_3p_weekly_capacity"),
+        get_settings().get("default_weekly_capacity_3p"),
         DEFAULT_3P_WEEKLY_CAPACITY,
     )
 
