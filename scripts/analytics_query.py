@@ -160,11 +160,15 @@ def _get_weekly_project_costs(
 
     gw_reset = gw.get("reset_time") or ""
     window_start = None
+    window_end = None
     if gw_reset:
         try:
             r_dt = datetime.fromisoformat(gw_reset.replace("Z", "+00:00"))
-            if r_dt.tzinfo is None:
-                r_dt = r_dt.replace(tzinfo=timezone.utc)
+            r_dt = (
+                r_dt.replace(tzinfo=timezone.utc)
+                if r_dt.tzinfo is None
+                else r_dt.astimezone(timezone.utc)
+            )
             now_utc = datetime.now(timezone.utc)
             anchor_dt = r_dt
             if r_dt <= now_utc:
@@ -175,32 +179,49 @@ def _get_weekly_project_costs(
                     max_dt = datetime.fromisoformat(
                         str(max_row[0]).replace(" ", "T").replace("Z", "+00:00")
                     )
-                    if max_dt.tzinfo is None:
-                        max_dt = max_dt.replace(tzinfo=timezone.utc)
+                    max_dt = (
+                        max_dt.replace(tzinfo=timezone.utc)
+                        if max_dt.tzinfo is None
+                        else max_dt.astimezone(timezone.utc)
+                    )
                     if max_dt > r_dt:
                         anchor_dt = max(now_utc, max_dt)
             w_start_dt = anchor_dt - timedelta(days=7)
             window_start = w_start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            window_end = max(now_utc, anchor_dt).strftime("%Y-%m-%dT%H:%M:%SZ")
         except Exception:
             window_start = None
+            window_end = None
 
-    weekly_cost_by_proj = {}
-    if window_start:
-        is_3p_step = (
-            "(LOWER(COALESCE(s.model_name, '')) LIKE '%claude%' "
-            "OR LOWER(COALESCE(s.model_name, '')) LIKE '%sonnet%' "
-            "OR LOWER(COALESCE(s.model_name, '')) LIKE '%opus%' "
-            "OR LOWER(COALESCE(s.model_name, '')) LIKE '%haiku%' "
-            "OR LOWER(COALESCE(s.model_name, '')) LIKE '%gpt%' "
-            "OR LOWER(COALESCE(s.model_name, '')) LIKE '%o1%' "
-            "OR LOWER(COALESCE(s.model_name, '')) LIKE '%o3%')"
-        )
-        is_3p_conv = is_3p_step.replace("s.model_name", "model_name")
+    def _collect_project_costs(rows) -> dict[str, float]:
+        collected: dict[str, float] = {}
+        for wr in rows:
+            proj_name = wr["project_name"] if hasattr(wr, "keys") else wr[0]
+            wk_cost = (wr["weekly_cost"] if hasattr(wr, "keys") else wr[1]) or 0.0
+            collected[proj_name] = wk_cost
+        return collected
+
+    weekly_cost_by_proj: dict[str, float] = {}
+    if window_start and window_end:
+        def _build_is_3p_sql(col_expr: str) -> str:
+            return (
+                f"(LOWER({col_expr}) LIKE '%claude%' "
+                f"OR LOWER({col_expr}) LIKE '%sonnet%' "
+                f"OR LOWER({col_expr}) LIKE '%opus%' "
+                f"OR LOWER({col_expr}) LIKE '%haiku%' "
+                f"OR LOWER({col_expr}) LIKE '%gpt%' "
+                f"OR LOWER({col_expr}) LIKE '%o1%' "
+                f"OR LOWER({col_expr}) LIKE '%o3%')"
+            )
+
+        step_model_expr = "COALESCE(NULLIF(s.model_name, ''), c.model_name, '')"
+        is_3p_step = _build_is_3p_sql(step_model_expr)
+        is_3p_conv = _build_is_3p_sql("COALESCE(model_name, '')")
         used_steps = False
         try:
             has_steps = (
                 cur.execute(
-                    "SELECT 1 FROM steps WHERE created_at IS NOT NULL LIMIT 1"
+                    "SELECT 1 FROM steps WHERE created_at IS NOT NULL AND created_at != '' LIMIT 1"
                 ).fetchone()
                 is not None
             )
@@ -215,16 +236,20 @@ def _get_weekly_project_costs(
                     WHERE s.created_at IS NOT NULL
                       AND s.created_at != ''
                       AND s.created_at >= ?
+                      AND s.created_at <= ?
                       AND substr(replace(s.created_at, ' ', 'T'), 1, 19) >= ?
+                      AND substr(replace(s.created_at, ' ', 'T'), 1, 19) <= ?
                       AND NOT {is_3p_step}
                     GROUP BY project_name
                     """,
-                    (window_start[:10], window_start[:19]),
+                    (
+                        window_start[:10],
+                        window_end[:19] + "z",
+                        window_start[:19],
+                        window_end[:19],
+                    ),
                 ).fetchall()
-                for wr in w_rows:
-                    proj_name = wr["project_name"] if hasattr(wr, "keys") else wr[0]
-                    wk_cost = (wr["weekly_cost"] if hasattr(wr, "keys") else wr[1]) or 0.0
-                    weekly_cost_by_proj[proj_name] = wk_cost
+                weekly_cost_by_proj = _collect_project_costs(w_rows)
                 used_steps = True
         except sqlite3.OperationalError:
             used_steps = False
@@ -243,10 +268,7 @@ def _get_weekly_project_costs(
                     """,
                     (window_start,),
                 ).fetchall()
-                for wr in w_rows:
-                    proj_name = wr["project_name"] if hasattr(wr, "keys") else wr[0]
-                    wk_cost = (wr["weekly_cost"] if hasattr(wr, "keys") else wr[1]) or 0.0
-                    weekly_cost_by_proj[proj_name] = wk_cost
+                weekly_cost_by_proj = _collect_project_costs(w_rows)
             except Exception:
                 pass
 

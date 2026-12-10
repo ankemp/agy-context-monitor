@@ -5,11 +5,11 @@ import { DatabaseSync } from 'node:sqlite';
 
 const MODEL_LIMIT_RULES = [
   { match: ['carbon', 'argon', 'hydrogen', 'neon', 'orchestrator', 'gemini-4', 'gemini 4'], limit: 512000 },
+  { match: ['claude', 'sonnet', 'opus', 'haiku'], limit: 200000 },
+  { match: ['gpt', 'o1', 'o3'], limit: 128000 },
   { match: ['flash'], limit: 1000000 },
   { match: ['pro'], limit: 2000000 },
-  { match: ['gemini'], limit: 1000000 },
-  { match: ['claude', 'sonnet', 'opus'], limit: 200000 },
-  { match: ['gpt', 'o1', 'o3'], limit: 128000 }
+  { match: ['gemini'], limit: 1000000 }
 ];
 
 export const DEFAULT_CAPACITIES = {
@@ -464,6 +464,10 @@ export function getModelContextLimit(modelName) {
   return 1000000;
 }
 
+function buildIs3pSql(colExpr = 'model_name') {
+  return `(LOWER(${colExpr}) LIKE '%claude%' OR LOWER(${colExpr}) LIKE '%sonnet%' OR LOWER(${colExpr}) LIKE '%opus%' OR LOWER(${colExpr}) LIKE '%haiku%' OR LOWER(${colExpr}) LIKE '%gpt%' OR LOWER(${colExpr}) LIKE '%o1%' OR LOWER(${colExpr}) LIKE '%o3%')`;
+}
+
 export function getModelQuotaPrefix(modelName) {
   const lower = extractActiveModel(modelName).toLowerCase();
   const is3p = lower.includes('claude')
@@ -593,9 +597,14 @@ export function getQuotaSummary(db, modelName = 'Gemini 3.7 Flash', sessionCost 
           const idxStart = is5h ? startWin.slice(0, 13) : startWin.slice(0, 10);
           const idxEnd = endWin + 'z';
 
+          const is3pModelSql = buildIs3pSql('model_name');
           const filterClause = is3p
-            ? `AND (model_name IS NOT NULL AND (LOWER(model_name) LIKE '%claude%' OR LOWER(model_name) LIKE '%sonnet%' OR LOWER(model_name) LIKE '%opus%' OR LOWER(model_name) LIKE '%gpt%' OR LOWER(model_name) LIKE '%o1%' OR LOWER(model_name) LIKE '%o3%'))`
-            : `AND (model_name IS NULL OR NOT (LOWER(model_name) LIKE '%claude%' OR LOWER(model_name) LIKE '%sonnet%' OR LOWER(model_name) LIKE '%opus%' OR LOWER(model_name) LIKE '%gpt%' OR LOWER(model_name) LIKE '%o1%' OR LOWER(model_name) LIKE '%o3%'))`;
+            ? `AND (model_name IS NOT NULL AND ${is3pModelSql})`
+            : `AND (model_name IS NULL OR NOT ${is3pModelSql})`;
+          const is3pConvSql = buildIs3pSql('c.model_name');
+          const rollupFilter = is3p
+            ? `AND (c.model_name IS NOT NULL AND ${is3pConvSql})`
+            : `AND (c.model_name IS NULL OR NOT ${is3pConvSql})`;
 
           let tokRow = null;
           if (db) {
@@ -603,9 +612,6 @@ export function getQuotaSummary(db, modelName = 'Gemini 3.7 Flash', sessionCost 
             try {
               const startHourKey = startWin.slice(0, 13);
               const endHourKey = endWin.slice(0, 13);
-              const rollupFilter = is3p
-                ? `AND (c.model_name IS NOT NULL AND (LOWER(c.model_name) LIKE '%claude%' OR LOWER(c.model_name) LIKE '%sonnet%' OR LOWER(c.model_name) LIKE '%opus%' OR LOWER(c.model_name) LIKE '%gpt%' OR LOWER(c.model_name) LIKE '%o1%' OR LOWER(c.model_name) LIKE '%o3%'))`
-                : `AND (c.model_name IS NULL OR NOT (LOWER(c.model_name) LIKE '%claude%' OR LOWER(c.model_name) LIKE '%sonnet%' OR LOWER(c.model_name) LIKE '%opus%' OR LOWER(c.model_name) LIKE '%gpt%' OR LOWER(c.model_name) LIKE '%o1%' OR LOWER(c.model_name) LIKE '%o3%'))`;
               const rollupRow = db.prepare(`
                 SELECT COALESCE(SUM(r.billed_tokens), 0) AS b_tok, COUNT(*) AS cnt
                 FROM hourly_step_rollups r
@@ -679,9 +685,6 @@ export function getQuotaSummary(db, modelName = 'Gemini 3.7 Flash', sessionCost 
               try {
                 const startHourKey = startWin.slice(0, 13);
                 const endHourKey = endWin.slice(0, 13);
-                const rollupFilter = is3p
-                  ? `AND (c.model_name IS NOT NULL AND (LOWER(c.model_name) LIKE '%claude%' OR LOWER(c.model_name) LIKE '%sonnet%' OR LOWER(c.model_name) LIKE '%opus%' OR LOWER(c.model_name) LIKE '%gpt%' OR LOWER(c.model_name) LIKE '%o1%' OR LOWER(c.model_name) LIKE '%o3%'))`
-                  : `AND (c.model_name IS NULL OR NOT (LOWER(c.model_name) LIKE '%claude%' OR LOWER(c.model_name) LIKE '%sonnet%' OR LOWER(c.model_name) LIKE '%opus%' OR LOWER(c.model_name) LIKE '%gpt%' OR LOWER(c.model_name) LIKE '%o1%' OR LOWER(c.model_name) LIKE '%o3%'))`;
                 const rCost = db.prepare(`
                   SELECT COALESCE(SUM(r.billed_cost), 0) AS b_cost, COUNT(*) AS cnt
                   FROM hourly_step_rollups r
@@ -1731,14 +1734,14 @@ export function getGlobalData(db, now = null) {
   const gStart = geminiWindowStart || defaultWindowStart;
   const pStart = threePWindowStart || defaultWindowStart;
 
-  const is3pSql = "(LOWER(model_name) LIKE '%claude%' OR LOWER(model_name) LIKE '%sonnet%' OR LOWER(model_name) LIKE '%opus%' OR LOWER(model_name) LIKE '%haiku%' OR LOWER(model_name) LIKE '%gpt%' OR LOWER(model_name) LIKE '%o1%' OR LOWER(model_name) LIKE '%o3%')";
+  const is3pSql = buildIs3pSql('model_name');
 
   try {
     let hasStepsWithTs = false;
     try {
       const probe = db.prepare(`
         SELECT 1 FROM steps
-        WHERE created_at IS NOT NULL AND (model_name IS NOT NULL OR billed_cost > 0)
+        WHERE created_at IS NOT NULL AND created_at != '' AND (model_name IS NOT NULL OR billed_cost > 0)
         LIMIT 1
       `).get();
       hasStepsWithTs = Boolean(probe);
@@ -1755,6 +1758,7 @@ export function getGlobalData(db, now = null) {
             : (gStart || pStart);
           const idxStart = minStartIso.slice(0, 10);
           const idxEnd = effectiveNow.toISOString().slice(0, 19) + 'z';
+          const idxEndNorm = effectiveNow.toISOString().slice(0, 19);
           const gStartNorm = gStart ? gStart.slice(0, 19) : '';
           const pStartNorm = pStart ? pStart.slice(0, 19) : '';
 
@@ -1763,7 +1767,7 @@ export function getGlobalData(db, now = null) {
           const params = [];
           if (pStartNorm) params.push(pStartNorm);
           if (gStartNorm) params.push(gStartNorm);
-          params.push(idxStart, idxEnd);
+          params.push(idxStart, idxEnd, idxEndNorm);
 
           breakdown = db.prepare(`
             SELECT
@@ -1777,6 +1781,7 @@ export function getGlobalData(db, now = null) {
             WHERE created_at IS NOT NULL AND created_at != ''
               AND created_at >= ?
               AND created_at <= ?
+              AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
           `).get(...params);
         } else {
           breakdown = db.prepare(`

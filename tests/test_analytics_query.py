@@ -1124,3 +1124,54 @@ def test_weekly_project_costs_uses_steps_and_excludes_3p(tmp_path: Path):
     lconn.close()
     assert abs(leg_by_proj["alpha"] - 20.0) < 1e-6
 
+
+def test_weekly_project_costs_guards_empty_ts_null_3p_model_and_malformed_ts(
+    tmp_path: Path,
+):
+    from datetime import timedelta
+
+    now = datetime.now(timezone.utc)
+    reset_iso = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    step_iso = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    gw = {"reset_time": reset_iso, "calibrated_capacity": 700.0}
+
+    db_empty = tmp_path / "empty_ts.db"
+    init_db(db_empty)
+    with get_db_connection(db_empty) as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, project, model_name, created_at, billed_cost) VALUES ('c1', 'alpha', 'Gemini 4 Carbon', ?, 42.0)",
+            (step_iso,),
+        )
+        conn.execute(
+            "INSERT INTO steps (conversation_id, step_index, model_name, created_at, billed_cost) VALUES ('c1', 0, 'Gemini 4 Carbon', '', 42.0)"
+        )
+        conn.commit()
+        costs, _, _ = analytics_query._get_weekly_project_costs(conn.cursor(), gw)
+        assert costs == {"alpha": 42.0}
+
+    db_edge = tmp_path / "edge_ts.db"
+    init_db(db_edge)
+    with get_db_connection(db_edge) as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, project, model_name, created_at, billed_cost) VALUES ('c1', 'beta', 'Claude Opus 5.5 (High)', ?, 50.0)",
+            (step_iso,),
+        )
+        conn.execute(
+            "INSERT INTO steps (conversation_id, step_index, model_name, created_at, billed_cost) VALUES ('c1', 0, NULL, ?, 50.0)",
+            (step_iso,),
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, project, model_name, created_at, billed_cost) VALUES ('c2', 'gamma', 'Gemini 4 Carbon', ?, 89.5)",
+            (step_iso,),
+        )
+        conn.execute(
+            "INSERT INTO steps (conversation_id, step_index, model_name, created_at, billed_cost) VALUES ('c2', 0, 'Gemini 4 Carbon', 'unknown', 77.0)"
+        )
+        conn.execute(
+            "INSERT INTO steps (conversation_id, step_index, model_name, created_at, billed_cost) VALUES ('c2', 1, 'Gemini 4 Carbon', ?, 12.5)",
+            (step_iso,),
+        )
+        conn.commit()
+        costs, _, _ = analytics_query._get_weekly_project_costs(conn.cursor(), gw)
+        assert costs == {"gamma": 12.5}
+

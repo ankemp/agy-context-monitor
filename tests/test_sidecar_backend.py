@@ -2893,10 +2893,164 @@ def test_sidecar_global_data_sums_steps_across_window_boundary(tmp_path):
     assert abs(es["weekly_cost"] - 12.0) < 0.01
 
 
+def test_sidecar_haiku_parity_and_global_data_timestamp_guards(tmp_path: Path):
+    """Verifies MODEL_LIMIT_RULES parity for Haiku/o1-pro, getQuotaSummary Haiku 3P routing,
+    empty created_at fallback to conversations, and space-separated future-step exclusion."""
+    from datetime import datetime, timedelta, timezone
+    from context_monitor.db import get_db_connection, init_db, upsert_quota_state
 
+    now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    reset_dt = now + timedelta(days=3)
+    step_iso = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reset_iso = reset_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    fetched_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    def _seed_quota(conn):
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.90,
+                    "reset_time": reset_iso,
+                    "calibrated_capacity": 672.0,
+                    "fetched_at": fetched_iso,
+                },
+                {
+                    "bucket_id": "3p-weekly",
+                    "group_name": "Claude and GPT models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.90,
+                    "reset_time": reset_iso,
+                    "calibrated_capacity": 200.0,
+                    "fetched_at": fetched_iso,
+                },
+            ],
+        )
 
+    # 1. Haiku 4.5 steps routing in getQuotaSummary (plus hourly_step_rollups DB)
+    haiku_db = tmp_path / "haiku_steps.db"
+    init_db(haiku_db)
+    with get_db_connection(haiku_db) as conn:
+        _seed_quota(conn)
+        conn.execute(
+            "INSERT INTO conversations (id, model_name, created_at, billed_cost) VALUES ('c-haiku', 'Haiku 4.5', ?, 20.0)",
+            (step_iso,),
+        )
+        conn.execute(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, created_at, step_type, model_name,
+                billed_input_tokens, billed_output_tokens, billed_cost
+            ) VALUES ('c-haiku', 1, ?, 'PLANNER_RESPONSE', 'Haiku 4.5', 50000, 0, 20.0)
+            """,
+            (step_iso,),
+        )
+        conn.commit()
 
+    haiku_rollup_db = tmp_path / "haiku_rollup.db"
+    init_db(haiku_rollup_db)
+    with get_db_connection(haiku_rollup_db) as conn:
+        _seed_quota(conn)
+        conn.execute(
+            "INSERT INTO conversations (id, model_name, created_at, billed_cost) VALUES ('c-haiku-r', 'Haiku 4.5', ?, 20.0)",
+            (step_iso,),
+        )
+        conn.execute(
+            "INSERT INTO hourly_step_rollups (hour_key, conversation_id, step_count, est_tokens, billed_tokens, billed_cost) VALUES (?, 'c-haiku-r', 1, 50000, 50000, 20.0)",
+            (step_iso[:13],),
+        )
+        conn.commit()
 
+    # 2. Empty created_at steps fallback to conversations
+    empty_ts_db = tmp_path / "empty_ts.db"
+    init_db(empty_ts_db)
+    with get_db_connection(empty_ts_db) as conn:
+        _seed_quota(conn)
+        conn.execute(
+            "INSERT INTO conversations (id, model_name, created_at, billed_cost) VALUES ('c-emp', 'Gemini 4 Carbon', ?, 42.0)",
+            (step_iso,),
+        )
+        conn.execute(
+            "INSERT INTO steps (conversation_id, step_index, created_at, step_type, model_name, billed_cost) VALUES ('c-emp', 1, '', 'PLANNER_RESPONSE', 'Gemini 4 Carbon', 42.0)"
+        )
+        conn.commit()
 
+    # 3. Space-separated same-day future step vs valid past step
+    future_ts_db = tmp_path / "future_ts.db"
+    init_db(future_ts_db)
+    with get_db_connection(future_ts_db) as conn:
+        _seed_quota(conn)
+        conn.execute(
+            "INSERT INTO conversations (id, model_name, created_at, billed_cost) VALUES ('c-fut', 'Gemini 4 Carbon', '2026-12-10 11:00:00', 109.0)"
+        )
+        conn.executemany(
+            "INSERT INTO steps (conversation_id, step_index, created_at, step_type, model_name, billed_cost) VALUES (?, ?, ?, 'PLANNER_RESPONSE', 'Gemini 4 Carbon', ?)",
+            [
+                ("c-fut", 1, "2026-12-10 11:00:00", 10.0),
+                ("c-fut", 2, "2026-12-10 23:59:59", 99.0),
+            ],
+        )
+        conn.commit()
+
+    worktree_root = Path(__file__).resolve().parents[1]
+    query_mjs_uri = (worktree_root / "sidecars" / "panel" / "query.mjs").as_uri()
+
+    node_code = f"""
+    import {{ openDatabase, getModelContextLimit, getQuotaSummary, getGlobalData }} from '{query_mjs_uri}';
+
+    const now = new Date({json.dumps(now_iso)});
+    const haikuLimit = getModelContextLimit('Haiku 4.5');
+    const o1ProLimit = getModelContextLimit('o1-pro');
+
+    const haikuDb = openDatabase({json.dumps(haiku_db.as_posix())});
+    const qHaiku = getQuotaSummary(haikuDb, 'Haiku 4.5', 0, null, now);
+    const qGem = getQuotaSummary(haikuDb, 'Gemini 4 Carbon', 0, null, now);
+    haikuDb.close();
+
+    const rollupDb = openDatabase({json.dumps(haiku_rollup_db.as_posix())});
+    const qHaikuRollup = getQuotaSummary(rollupDb, 'Haiku 4.5', 0, null, now);
+    const qGemRollup = getQuotaSummary(rollupDb, 'Gemini 4 Carbon', 0, null, now);
+    rollupDb.close();
+
+    const emptyTsDb = openDatabase({json.dumps(empty_ts_db.as_posix())});
+    const gEmptyTs = getGlobalData(emptyTsDb, now);
+    emptyTsDb.close();
+
+    const futureTsDb = openDatabase({json.dumps(future_ts_db.as_posix())});
+    const gFutureTs = getGlobalData(futureTsDb, now);
+    futureTsDb.close();
+
+    console.log(JSON.stringify({{
+      haikuLimit,
+      o1ProLimit,
+      qHaikuTph: qHaiku.weekly_billed_tph,
+      qGemTph: qGem.weekly_billed_tph,
+      qHaikuRollupTph: qHaikuRollup.weekly_billed_tph,
+      qGemRollupTph: qGemRollup.weekly_billed_tph,
+      emptyTsWeeklyCost: gEmptyTs.weekly_cost,
+      futureTsWeeklyCost: gFutureTs.weekly_cost,
+    }}));
+    """
+
+    res = subprocess.run(
+        ["node", "--input-type=module", "-e", node_code],
+        capture_output=True,
+        text=True,
+        cwd=worktree_root,
+    )
+    assert res.returncode == 0, f"Node script failed: {res.stderr}\nStdout: {res.stdout}"
+    data = json.loads(res.stdout)
+
+    assert data["haikuLimit"] == 200000
+    assert data["o1ProLimit"] == 128000
+    assert data["qHaikuTph"] > 0
+    assert data["qGemTph"] == 0
+    assert data["qHaikuRollupTph"] > 0
+    assert data["qGemRollupTph"] == 0
+    assert abs(data["emptyTsWeeklyCost"] - 42.0) < 1e-6
+    assert abs(data["futureTsWeeklyCost"] - 10.0) < 1e-6
 
