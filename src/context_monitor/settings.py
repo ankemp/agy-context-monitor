@@ -6,6 +6,7 @@ Default configuration file: ~/.gemini/antigravity/context_monitor_settings.json
 """
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -87,6 +88,40 @@ def get_settings() -> dict[str, Any]:
     return settings
 
 
+def _parse_positive_float(val: Any, default: float) -> float:
+    """Parses val as a finite positive float, returning default if invalid."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (ValueError, TypeError, OverflowError):
+        return default
+    if not math.isfinite(num) or num <= 0:
+        return default
+    return num
+
+
+def _parse_positive_int(val: Any, default: int) -> int:
+    """Parses val as a positive integer, returning default if invalid."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, str):
+        try:
+            num = int(val.strip())
+        except ValueError:
+            return default
+    else:
+        try:
+            if isinstance(val, float) and not math.isfinite(val):
+                return default
+            num = int(val)
+        except (ValueError, TypeError, OverflowError):
+            return default
+    if num <= 0:
+        return default
+    return num
+
+
 def _apply_env_overrides(settings: dict[str, Any]) -> None:
     """Applies environment variable overrides to active settings dictionary."""
 
@@ -96,95 +131,92 @@ def _apply_env_overrides(settings: dict[str, Any]) -> None:
                 return os.environ[k]
         return None
 
-    val = _get_env(
-        "AGY_GEMINI_WEEKLY_CAPACITY", "CONTEXT_MONITOR_GEMINI_WEEKLY_CAPACITY"
+    float_overrides = (
+        (
+            "default_weekly_capacity_gemini",
+            ("AGY_GEMINI_WEEKLY_CAPACITY", "CONTEXT_MONITOR_GEMINI_WEEKLY_CAPACITY"),
+        ),
+        (
+            "default_5h_capacity_gemini",
+            ("AGY_GEMINI_5H_CAPACITY", "CONTEXT_MONITOR_GEMINI_5H_CAPACITY"),
+        ),
+        (
+            "default_weekly_capacity_3p",
+            ("AGY_3P_WEEKLY_CAPACITY", "CONTEXT_MONITOR_3P_WEEKLY_CAPACITY"),
+        ),
+        (
+            "default_5h_capacity_3p",
+            ("AGY_3P_5H_CAPACITY", "CONTEXT_MONITOR_3P_5H_CAPACITY"),
+        ),
+        (
+            "quota_request_timeout_seconds",
+            (
+                "AGY_QUOTA_REQUEST_TIMEOUT_SECONDS",
+                "CONTEXT_MONITOR_QUOTA_REQUEST_TIMEOUT_SECONDS",
+            ),
+        ),
     )
-    if val is not None:
-        try:
-            settings["default_weekly_capacity_gemini"] = float(val)
-        except ValueError:
-            pass
-
-    val = _get_env("AGY_GEMINI_5H_CAPACITY", "CONTEXT_MONITOR_GEMINI_5H_CAPACITY")
-    if val is not None:
-        try:
-            settings["default_5h_capacity_gemini"] = float(val)
-        except ValueError:
-            pass
-
-    val = _get_env("AGY_3P_WEEKLY_CAPACITY", "CONTEXT_MONITOR_3P_WEEKLY_CAPACITY")
-    if val is not None:
-        try:
-            settings["default_weekly_capacity_3p"] = float(val)
-        except ValueError:
-            pass
-
-    val = _get_env("AGY_3P_5H_CAPACITY", "CONTEXT_MONITOR_3P_5H_CAPACITY")
-    if val is not None:
-        try:
-            settings["default_5h_capacity_3p"] = float(val)
-        except ValueError:
-            pass
+    for setting_key, env_keys in float_overrides:
+        val = _get_env(*env_keys)
+        if val is not None:
+            parsed = _parse_positive_float(val, -1.0)
+            if parsed > 0:
+                settings[setting_key] = parsed
 
     val = _get_env(
         "AGY_QUOTA_CACHE_TTL_SECONDS", "CONTEXT_MONITOR_QUOTA_CACHE_TTL_SECONDS"
     )
     if val is not None:
-        try:
-            settings["quota_cache_ttl_seconds"] = int(val)
-        except ValueError:
-            pass
-
-    val = _get_env(
-        "AGY_QUOTA_REQUEST_TIMEOUT_SECONDS",
-        "CONTEXT_MONITOR_QUOTA_REQUEST_TIMEOUT_SECONDS",
-    )
-    if val is not None:
-        try:
-            settings["quota_request_timeout_seconds"] = float(val)
-        except ValueError:
-            pass
+        parsed_int = _parse_positive_int(val, -1)
+        if parsed_int > 0:
+            settings["quota_cache_ttl_seconds"] = parsed_int
 
 
 def get_gemini_weekly_capacity() -> float:
     """Returns the calibrated/default Gemini weekly capacity in compute units (USD)."""
-    return float(
-        get_settings().get(
-            "default_weekly_capacity_gemini", DEFAULT_GEMINI_WEEKLY_CAPACITY
-        )
+    return _parse_positive_float(
+        get_settings().get("default_weekly_capacity_gemini"),
+        DEFAULT_GEMINI_WEEKLY_CAPACITY,
     )
 
 
 def get_gemini_5h_capacity() -> float:
     """Returns the calibrated/default Gemini 5-hour rolling capacity in compute units (USD)."""
-    return float(
-        get_settings().get("default_5h_capacity_gemini", DEFAULT_GEMINI_5H_CAPACITY)
+    return _parse_positive_float(
+        get_settings().get("default_5h_capacity_gemini"),
+        DEFAULT_GEMINI_5H_CAPACITY,
     )
 
 
 def get_3p_weekly_capacity() -> float:
     """Returns the default 3P (Claude/GPT) weekly capacity in compute units (USD)."""
-    return float(
-        get_settings().get("default_weekly_capacity_3p", DEFAULT_3P_WEEKLY_CAPACITY)
+    return _parse_positive_float(
+        get_settings().get("default_3p_weekly_capacity"),
+        DEFAULT_3P_WEEKLY_CAPACITY,
     )
 
 
 def get_3p_5h_capacity() -> float:
     """Returns the default 3P (Claude/GPT) 5-hour rolling capacity in compute units (USD)."""
-    return float(get_settings().get("default_5h_capacity_3p", DEFAULT_3P_5H_CAPACITY))
+    return _parse_positive_float(
+        get_settings().get("default_5h_capacity_3p"),
+        DEFAULT_3P_5H_CAPACITY,
+    )
 
 
 def get_quota_cache_ttl() -> int:
     """Returns the TTL in seconds for the SQLite quota state cache."""
-    return int(get_settings().get("quota_cache_ttl_seconds", QUOTA_CACHE_TTL_SECONDS))
+    return _parse_positive_int(
+        get_settings().get("quota_cache_ttl_seconds"),
+        QUOTA_CACHE_TTL_SECONDS,
+    )
 
 
 def get_quota_request_timeout() -> float:
     """Returns the HTTP request timeout in seconds for Language Server quota RPC calls."""
-    return float(
-        get_settings().get(
-            "quota_request_timeout_seconds", QUOTA_REQUEST_TIMEOUT_SECONDS
-        )
+    return _parse_positive_float(
+        get_settings().get("quota_request_timeout_seconds"),
+        QUOTA_REQUEST_TIMEOUT_SECONDS,
     )
 
 

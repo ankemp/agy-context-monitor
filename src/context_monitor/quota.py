@@ -61,6 +61,8 @@ __all__ = [
     "is_reset_expired",
     "QuotaStateList",
     "CAPACITY_BOUNDS",
+    "MIN_USED_FRACTION",
+    "MAX_EMA_UPWARD_RATIO",
     "get_capacity_bounds",
     "MIN_PROFILE_STEPS",
     "LAPLACE_ALPHA",
@@ -417,6 +419,9 @@ fetch_live_quota_from_ls = fetch_raw_quota_summary
 
 
 # Clamping bounds for dynamically calibrated subscription capacities (min_usd, max_usd)
+MIN_USED_FRACTION: float = 0.05
+MAX_EMA_UPWARD_RATIO: float = 3.0
+
 CAPACITY_BOUNDS: dict[str, tuple[float, float]] = {
     "gemini-weekly": (350.0, math.inf),
     "gemini-5h": (100.0, math.inf),
@@ -652,12 +657,14 @@ def calibrate_capacity(
         raw_calibrated = sum(billed_cost) / (1 - remaining_fraction)
 
     Stabilization safeguards:
-    - If used_fraction < 0.01 or sum(billed_cost) < 0.50:
+    - If used_fraction < MIN_USED_FRACTION (0.05) or sum(billed_cost) < 0.50:
       returns existing persisted calibrated_capacity if > 0 else fallback_capacity
       (clamped to bucket bounds).
     - Applies Exponential Moving Average (EMA) smoothing when a valid prior
-      persisted_capacity > 0 exists (unless ignore_prior=True):
-          calibrated = 0.80 * persisted_capacity + 0.20 * raw_calibrated
+      persisted_capacity > 0 exists (unless ignore_prior=True), clamping upward
+      single-tick outliers to MAX_EMA_UPWARD_RATIO (3.0) * prior_clamped:
+          raw_for_ema = min(raw_calibrated, prior_clamped * MAX_EMA_UPWARD_RATIO)
+          calibrated = 0.80 * prior_clamped + 0.20 * raw_for_ema
       Otherwise uses raw_calibrated directly for initial/re-anchored calibration.
     - Applies floor-only sanity clamping (floating freely above) based on bucket family:
       * Gemini Weekly: [350.00, inf)
@@ -689,12 +696,16 @@ def calibrate_capacity(
         persisted_capacity = 0.0
 
     raw_fallback = persisted_capacity if persisted_capacity > 0 else fallback_capacity
-    try:
-        fallback_float = float(raw_fallback) if raw_fallback is not None else 672.0
-        if math.isnan(fallback_float) or math.isinf(fallback_float):
-            fallback_float = 672.0
-    except (ValueError, TypeError):
-        fallback_float = 672.0
+    fallback_float: float | None = None
+    if raw_fallback is not None and not isinstance(raw_fallback, bool):
+        try:
+            candidate = float(raw_fallback)
+            if math.isfinite(candidate) and candidate > 0:
+                fallback_float = candidate
+        except (ValueError, TypeError, OverflowError):
+            fallback_float = None
+    if fallback_float is None:
+        fallback_float = _get_default_capacity(bucket_id)
 
     fallback_val = round(max(min_cap, min(max_cap, fallback_float)), 2)
 
@@ -733,7 +744,7 @@ def calibrate_capacity(
         rem_val = 1.0
 
     used_fraction = 1.0 - rem_val
-    if used_fraction < 0.01:
+    if used_fraction < (MIN_USED_FRACTION - 1e-9):
         return fallback_val
 
     is_3p = "3p" in bid or "claude" in bid or "gpt" in bid
@@ -747,7 +758,8 @@ def calibrate_capacity(
 
     if persisted_capacity > 0 and not ignore_prior:
         prior_clamped = max(min_cap, min(max_cap, persisted_capacity))
-        calibrated = 0.80 * prior_clamped + 0.20 * raw_calibrated
+        raw_for_ema = min(raw_calibrated, prior_clamped * MAX_EMA_UPWARD_RATIO)
+        calibrated = 0.80 * prior_clamped + 0.20 * raw_for_ema
     else:
         calibrated = raw_calibrated
 
@@ -772,7 +784,11 @@ def _quota_rows_differ(
         try:
             new_rem = float(new_r.get("remaining_fraction", 0.0))
             old_rem = float(old_r.get("remaining_fraction", 0.0))
-            if abs(new_rem - old_rem) > 1e-4:
+            if (
+                not math.isfinite(new_rem)
+                or not math.isfinite(old_rem)
+                or abs(new_rem - old_rem) > 1e-4
+            ):
                 return True
         except (ValueError, TypeError):
             return True
@@ -785,7 +801,11 @@ def _quota_rows_differ(
         try:
             new_cap = float(new_r.get("calibrated_capacity", 0.0))
             old_cap = float(old_r.get("calibrated_capacity", 0.0))
-            if abs(new_cap - old_cap) > 1e-2:
+            if (
+                not math.isfinite(new_cap)
+                or not math.isfinite(old_cap)
+                or abs(new_cap - old_cap) > 1e-2
+            ):
                 return True
         except (ValueError, TypeError):
             return True
@@ -1383,7 +1403,10 @@ def calculate_quota_pacing(
             idx_end = end_iso + "z"
             b_tok = 0
             e_tok = 0
-            is_3p_bucket = bucket_id is not None and any(k in bucket_id for k in ("3p", "claude", "gpt"))
+            bid_lower = (bucket_id or "").lower()
+            is_3p_bucket = bucket_id is not None and any(
+                k in bid_lower for k in ("3p", "claude", "gpt")
+            )
             try:
                 cur = db_conn.execute(
                     """
@@ -1428,6 +1451,7 @@ def calculate_quota_pacing(
                             "(LOWER(c.model_name) LIKE '%claude%'"
                             " OR LOWER(c.model_name) LIKE '%sonnet%'"
                             " OR LOWER(c.model_name) LIKE '%opus%'"
+                            " OR LOWER(c.model_name) LIKE '%haiku%'"
                             " OR LOWER(c.model_name) LIKE '%gpt%'"
                             " OR LOWER(c.model_name) LIKE '%o1%'"
                             " OR LOWER(c.model_name) LIKE '%o3%')"

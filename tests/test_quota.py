@@ -3072,3 +3072,101 @@ def test_calculate_quota_pacing_3p_rollup_filter_includes_sonnet_opus_o1_o3(tmp_
         assert pacing_gem["billed_tph"] == 18.75
         assert pacing_gem["est_tph"] == 6.25
 
+
+def test_calibration_spike_guards_fallback_and_rollup_haiku(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from context_monitor.quota import (
+        _quota_rows_differ,
+        calculate_quota_pacing,
+        calibrate_capacity,
+    )
+    from context_monitor.settings import get_3p_5h_capacity
+
+    monkeypatch.setenv("AGY_SETTINGS_PATH", str(tmp_path / "missing_settings.json"))
+    for bad_val in ("inf", "nan", "-5", "0", "not-a-number"):
+        monkeypatch.setenv("AGY_3P_5H_CAPACITY", bad_val)
+        assert get_3p_5h_capacity() == 70.0
+    monkeypatch.delenv("AGY_3P_5H_CAPACITY", raising=False)
+
+    now = datetime.now(timezone.utc)
+    reset_iso = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    step_iso = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    db_file = tmp_path / "quota_guards.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        assert calibrate_capacity(conn, "3p-5h", 1.0, reset_iso, math.inf) == 70.0
+        assert calibrate_capacity(conn, "3p-5h", 1.0, reset_iso, 0.0) == 70.0
+
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini",
+                    "window": "weekly",
+                    "remaining_fraction": 0.99,
+                    "reset_time": reset_iso,
+                    "calibrated_capacity": 672.0,
+                    "fetched_at": step_iso,
+                }
+            ],
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, model_name, created_at, billed_cost) VALUES ('c1', 'Gemini 4 Carbon', ?, 100.0)",
+            (step_iso,),
+        )
+        conn.execute(
+            "INSERT INTO steps (conversation_id, step_index, model_name, created_at, billed_cost) VALUES ('c1', 0, 'Gemini 4 Carbon', ?, 100.0)",
+            (step_iso,),
+        )
+        conn.commit()
+
+        assert calibrate_capacity(conn, "gemini-weekly", 0.99, reset_iso, 672.0) == 672.0
+
+        conn.execute("UPDATE steps SET billed_cost = 1000.0 WHERE conversation_id = 'c1'")
+        conn.commit()
+        assert calibrate_capacity(conn, "gemini-weekly", 0.90, reset_iso, 672.0) == 940.8
+        assert (
+            calibrate_capacity(
+                conn, "gemini-weekly", 0.90, reset_iso, 672.0, ignore_prior=True
+            )
+            == 10000.0
+        )
+
+    old_row = {
+        "bucket_id": "gemini-weekly",
+        "remaining_fraction": 0.5,
+        "reset_time": reset_iso,
+        "calibrated_capacity": float("nan"),
+    }
+    new_row = {
+        "bucket_id": "gemini-weekly",
+        "remaining_fraction": 0.5,
+        "reset_time": reset_iso,
+        "calibrated_capacity": 672.0,
+    }
+    assert _quota_rows_differ([new_row], [old_row], {"gemini-weekly": old_row}) is True
+
+    rollup_db = tmp_path / "rollup_haiku.db"
+    init_db(rollup_db)
+    with get_db_connection(rollup_db) as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, model_name, created_at, billed_cost) VALUES ('ch', 'Haiku 4.5', ?, 10.0)",
+            (step_iso,),
+        )
+        conn.execute(
+            "INSERT INTO hourly_step_rollups (hour_key, conversation_id, step_count, est_tokens, billed_tokens, billed_cost) VALUES (?, 'ch', 5, 50000, 50000, 10.0)",
+            (step_iso[:13] + ":00:00Z",),
+        )
+        conn.commit()
+        p3 = calculate_quota_pacing(
+            0.5, reset_iso, window_hours=168.0, conn=conn, bucket_id="3P-Weekly", now=now
+        )
+        pg = calculate_quota_pacing(
+            0.5, reset_iso, window_hours=168.0, conn=conn, bucket_id="Gemini-Weekly", now=now
+        )
+        assert p3["billed_tph"] > 0.0
+        assert pg["billed_tph"] == 0.0
+
