@@ -42,6 +42,8 @@ from context_monitor.pricing import (  # noqa: E402
     extract_model_switch,
     extract_native_step_tokens,
     get_model_context_limit,
+    get_pricing_key,
+    is_3p_pricing_key,
     recompute_step_costs,
     resolve_subagent_model,
 )
@@ -1413,11 +1415,11 @@ def _sync_to_sqlite_body(
                 ).fetchone()
 
                 last_step_row = cur.execute(
-                    "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? AND step_index = ?",
+                    "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0), COALESCE(billed_cost, 0.0), COALESCE(cache_savings_cost, 0.0) FROM steps WHERE conversation_id = ? AND step_index = ?",
                     (cid, prev_max_step),
                 ).fetchone()
                 first_step_row = cur.execute(
-                    "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? ORDER BY step_index ASC LIMIT 1",
+                    "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0), COALESCE(billed_cost, 0.0), COALESCE(cache_savings_cost, 0.0) FROM steps WHERE conversation_id = ? ORDER BY step_index ASC LIMIT 1",
                     (cid,),
                 ).fetchone()
 
@@ -1438,47 +1440,47 @@ def _sync_to_sqlite_body(
                 fallback_step_model = (
                     analysis.get("latest_model", model_name) or ""
                 )
-                steps_match = True
-                if (
-                    not last_step_row
-                    or curr_steps_le[-1]["step_index"] != last_step_row[0]
-                    or curr_steps_le[-1]["est_tokens"] != last_step_row[1]
-                    or (
-                        curr_steps_le[-1].get(
-                            "model_name", fallback_step_model
+
+                def _step_row_matches(
+                    step_dict: dict, row: tuple | sqlite3.Row | None
+                ) -> bool:
+                    if not row:
+                        return False
+                    return (
+                        step_dict["step_index"] == row[0]
+                        and int(step_dict.get("est_tokens") or 0)
+                        == int(row[1] or 0)
+                        and (
+                            step_dict.get("model_name", fallback_step_model)
+                            or ""
                         )
-                        or ""
-                    )
-                    != (last_step_row[2] or "")
-                    or int(curr_steps_le[-1].get("cache_read_tokens") or 0)
-                    != int(last_step_row[3] or 0)
-                    or not first_step_row
-                    or curr_steps_le[0]["step_index"] != first_step_row[0]
-                    or curr_steps_le[0]["est_tokens"] != first_step_row[1]
-                    or (
-                        curr_steps_le[0].get(
-                            "model_name", fallback_step_model
+                        == (row[2] or "")
+                        and int(step_dict.get("cache_read_tokens") or 0)
+                        == int(row[3] or 0)
+                        and abs(
+                            float(step_dict.get("billed_cost") or 0.0)
+                            - float(row[4] or 0.0)
                         )
-                        or ""
+                        <= 1e-9
+                        and abs(
+                            float(step_dict.get("cache_savings_cost") or 0.0)
+                            - float(row[5] or 0.0)
+                        )
+                        <= 1e-9
                     )
-                    != (first_step_row[2] or "")
-                    or int(curr_steps_le[0].get("cache_read_tokens") or 0)
-                    != int(first_step_row[3] or 0)
-                ):
-                    steps_match = False
-                elif len(curr_steps_le) > 2:
+
+                steps_match = _step_row_matches(
+                    curr_steps_le[-1], last_step_row
+                ) and _step_row_matches(curr_steps_le[0], first_step_row)
+                if steps_match and len(curr_steps_le) > 2:
                     existing_step_models = cur.execute(
-                        "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0) FROM steps WHERE conversation_id = ? ORDER BY step_index ASC",
+                        "SELECT step_index, est_tokens, model_name, COALESCE(cache_read_tokens, 0), COALESCE(billed_cost, 0.0), COALESCE(cache_savings_cost, 0.0) FROM steps WHERE conversation_id = ? ORDER BY step_index ASC",
                         (cid,),
                     ).fetchall()
-                    if len(existing_step_models) != len(curr_steps_le) or any(
-                        s["step_index"] != r[0]
-                        or int(s.get("est_tokens") or 0) != int(r[1] or 0)
-                        or (
-                            s.get("model_name", fallback_step_model) or ""
-                        )
-                        != (r[2] or "")
-                        or int(s.get("cache_read_tokens") or 0) != int(r[3] or 0)
+                    if len(existing_step_models) != len(
+                        curr_steps_le
+                    ) or not all(
+                        _step_row_matches(s, r)
                         for s, r in zip(curr_steps_le, existing_step_models)
                     ):
                         steps_match = False
@@ -2421,7 +2423,7 @@ def generate_context_usage_report(
         if weekly_capacity <= 0:
             weekly_capacity = (
                 pw_view["capacity"]
-                if ("claude" in active_model.lower() or "gpt" in active_model.lower())
+                if is_3p_pricing_key(get_pricing_key(active_model))
                 else gw_view["capacity"]
             )
         if weekly_capacity <= 0:

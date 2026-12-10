@@ -3211,6 +3211,178 @@ def test_sync_to_sqlite_initializes_new_db_and_skips_init_on_migrated_db(
     }
 
 
+def test_sync_to_sqlite_invalidates_append_only_on_step_cost_or_cache_savings_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verifies append-only fast-path is invalidated when step billed_cost or cache_savings_cost drifts."""
+    monkeypatch.setattr(
+        "context_monitor.quota.discover_language_server_credentials",
+        lambda: (None, None),
+    )
+    db_file = tmp_path / "opus_cost_drift.db"
+    init_db(db_file)
+    convs_dir = tmp_path / "conversations"
+    convs_dir.mkdir()
+    cid = "conv-opus-cost-drift"
+    t_file = tmp_path / f"{cid}.jsonl"
+
+    initial_lines = [
+        {
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "source": "USER",
+            "created_at": "2026-12-10T10:00:00Z",
+            "content": (
+                "<USER_SETTINGS_CHANGE>\n"
+                "The user changed setting `Model Selection` from None to Claude Opus 5.5 (High).\n"
+                "</USER_SETTINGS_CHANGE>\nHello Opus"
+            ),
+        },
+        {
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "created_at": "2026-12-10T10:00:10Z",
+            "content": "First reply",
+            "input_tokens": 20_000,
+            "cache_read_tokens": 80_000,
+            "output_tokens": 1_000,
+        },
+        {
+            "step_index": 3,
+            "type": "USER_INPUT",
+            "source": "USER",
+            "created_at": "2026-12-10T10:00:15Z",
+            "content": "Continue",
+        },
+    ]
+    t_file.write_text(
+        "\n".join(json.dumps(line) for line in initial_lines) + "\n",
+        encoding="utf-8",
+    )
+
+    res1 = analyze_transcript(t_file, cid=cid, conversations_dir=convs_dir)
+    sync_to_sqlite(
+        cid,
+        res1["latest_model"],
+        res1,
+        attach_profile=False,
+        db_path=db_file,
+        conversations_dir=convs_dir,
+    )
+
+    # Simulate pre-patch DB where step_index, est_tokens, model_name, cache_read_tokens
+    # all match, but billed_cost and cache_savings_cost were computed with old rates.
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            "UPDATE steps SET billed_cost = 0.30, cache_savings_cost = 0.0 WHERE conversation_id = ?",
+            (cid,),
+        )
+        conn.execute(
+            "UPDATE conversations SET billed_cost = 0.60, cache_savings_cost = 0.0 WHERE id = ?",
+            (cid,),
+        )
+        conn.commit()
+
+    updated_lines = initial_lines + [
+        {
+            "step_index": 4,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "created_at": "2026-12-10T10:00:20Z",
+            "content": "Second reply",
+            "input_tokens": 20_000,
+            "cache_read_tokens": 85_000,
+            "output_tokens": 1_000,
+        }
+    ]
+    t_file.write_text(
+        "\n".join(json.dumps(line) for line in updated_lines) + "\n",
+        encoding="utf-8",
+    )
+
+    res2 = analyze_transcript(t_file, cid=cid, conversations_dir=convs_dir)
+    sync_to_sqlite(
+        cid,
+        res2["latest_model"],
+        res2,
+        attach_profile=False,
+        db_path=db_file,
+        conversations_dir=convs_dir,
+    )
+
+    with get_db_connection(db_file) as conn:
+        conv_row = conn.execute(
+            "SELECT billed_cost, cache_savings_cost FROM conversations WHERE id = ?",
+            (cid,),
+        ).fetchone()
+        sum_row = conn.execute(
+            "SELECT SUM(billed_cost), SUM(cache_savings_cost) FROM steps WHERE conversation_id = ?",
+            (cid,),
+        ).fetchone()
+        assert abs(float(conv_row[0]) - float(sum_row[0])) < 1e-6
+        assert abs(float(conv_row[1]) - float(sum_row[1])) < 1e-6
+        assert float(sum_row[1]) > 0.0
+
+
+def test_generate_context_usage_report_fallback_routes_bare_3p_and_transition_chains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verifies report weekly capacity fallback routes bare 3P labels and transition chains via pricing key."""
+    monkeypatch.setattr("scripts.ingest.DEFAULT_DB_PATH", tmp_path / "missing.db")
+    monkeypatch.setattr(
+        "scripts.ingest._resolve_quota_and_activity",
+        lambda *args, **kwargs: (None, None),
+    )
+
+    for model_label in ("Opus 4.5", "Haiku 4.5"):
+        analysis = {
+            "latest_model": model_label,
+            "latest_max_tokens": 200_000,
+            "total_tokens": 10_000,
+            "billed_cost": 10.0,
+            "steps": [
+                {
+                    "step_index": 1,
+                    "activity": "Turn",
+                    "tool_or_source": "Model",
+                    "est_tokens": 10_000,
+                    "characters": 40_000,
+                    "billed_cost": 10.0,
+                    "detail": "reply",
+                }
+            ],
+        }
+        report = generate_context_usage_report("cid-3p", model_label, 200_000, analysis)
+        assert "| 5.00% |" in report
+        assert "| 1.49% |" not in report
+
+    chain_model = "Claude Opus 5.5 (High) → Gemini 4 Neon (High)"
+    chain_analysis = {
+        "latest_model": chain_model,
+        "latest_max_tokens": 512_000,
+        "total_tokens": 10_000,
+        "billed_cost": 6.72,
+        "steps": [
+            {
+                "step_index": 1,
+                "activity": "Turn",
+                "tool_or_source": "Model",
+                "est_tokens": 10_000,
+                "characters": 40_000,
+                "billed_cost": 6.72,
+                "detail": "reply",
+            }
+        ],
+    }
+    chain_report = generate_context_usage_report(
+        "cid-chain", chain_model, 512_000, chain_analysis
+    )
+    assert "| 1.00% |" in chain_report
+    assert "| 3.36% |" not in chain_report
+
+
+
 
 
 
