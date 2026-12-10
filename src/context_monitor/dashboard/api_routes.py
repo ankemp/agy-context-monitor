@@ -18,6 +18,7 @@ from context_monitor.pricing import (
     get_model_context_limit,
     get_model_family,
     get_pricing_key,
+    is_3p_pricing_key,
     is_cacheable_model,
     is_legacy_model,
 )
@@ -342,7 +343,7 @@ def compute_quota_pcts(
         p5 = caps["3p-5h"]
 
     pkey = get_pricing_key(model_name or "Gemini")
-    is_3p = pkey in ("claude", "gpt")
+    is_3p = is_3p_pricing_key(pkey)
     cap_w = pw if is_3p else gw
     cap_5 = p5 if is_3p else g5
 

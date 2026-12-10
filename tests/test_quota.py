@@ -8,6 +8,7 @@ concurrency-safe capacity calibration, boundary safeguards, and fallback scenari
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -1228,8 +1229,8 @@ def test_calibration_ema_smoothing(tmp_path: Path):
     )
     assert cap_zero_prior == 800.0
 
-    # Legacy out-of-bounds prior capacity ($2000.0) is clamped to upper bound before EMA
-    # Prior clamped: 1000.0, raw: 800.0 -> EMA: 0.80*1000 + 0.20*800 = 800 + 160 = 960.0
+    # Large prior capacity ($2000.0) floats freely without upper clamping before EMA
+    # Prior: 2000.0, raw: 800.0 -> EMA: 0.80*2000 + 0.20*800 = 1600 + 160 = 1760.0
     upsert_quota_state(
         conn2,
         [
@@ -1246,18 +1247,18 @@ def test_calibration_ema_smoothing(tmp_path: Path):
         reset_time=reset_ts,
         fallback_capacity=672.0,
     )
-    assert cap_legacy_prior == 960.0
+    assert cap_legacy_prior == 1760.0
 
     conn.close()
     conn2.close()
 
 
 def test_calibration_clamping(tmp_path: Path):
-    """Verifies that calibrate_capacity clamps capacities within defined bounds for each bucket family:
-    - Gemini Weekly: [350.00, 1000.00]
-    - Gemini 5-Hour: [100.00, 400.00]
-    - 3P Weekly: [100.00, 500.00]
-    - 3P 5-Hour: [35.00, 150.00]
+    """Verifies that calibrate_capacity enforces floor sanity bounds while floating freely above:
+    - Gemini Weekly: [350.00, inf)
+    - Gemini 5-Hour: [100.00, inf)
+    - 3P Weekly: [100.00, inf)
+    - 3P 5-Hour: [35.00, inf)
     """
     db_file = tmp_path / "test_clamp.db"
     init_db(db_file)
@@ -1271,7 +1272,7 @@ def test_calibration_clamping(tmp_path: Path):
         "INSERT INTO conversations (id, title, model_name) VALUES ('c_gemini', 'G', 'Gemini 3.8 Flash'), ('c_3p', '3P', 'Claude 3.7 Sonnet')"
     )
 
-    # 1. Gemini Weekly: bounds [350.0, 1000.0]
+    # 1. Gemini Weekly: bounds [350.0, inf)
     # Lower clamp: cost $10.0 / 0.05 used = $200.0 -> clamped to 350.0
     conn.execute(
         """
@@ -1286,7 +1287,7 @@ def test_calibration_clamping(tmp_path: Path):
     )
     assert cap_gw_low == 350.0
 
-    # Upper clamp: cost $60.0 / 0.05 used = $1200.0 -> clamped to 1000.0
+    # Floating above legacy ceiling: cost $60.0 / 0.05 used = $1200.0
     conn.execute(
         "UPDATE steps SET billed_cost = 60.0 WHERE conversation_id = 'c_gemini' AND step_index = 1"
     )
@@ -1294,9 +1295,9 @@ def test_calibration_clamping(tmp_path: Path):
     cap_gw_high = calibrate_capacity(
         conn, "gemini-weekly", 0.95, reset_weekly, 672.0
     )
-    assert cap_gw_high == 1000.0
+    assert cap_gw_high == 1200.0
 
-    # 2. Gemini 5-Hour: bounds [100.0, 400.0]
+    # 2. Gemini 5-Hour: bounds [100.0, inf)
     # Lower clamp: cost $2.50 / 0.05 = $50.0 -> clamped to 100.0
     conn.execute(
         "UPDATE steps SET billed_cost = 2.50 WHERE conversation_id = 'c_gemini' AND step_index = 1"
@@ -1307,7 +1308,7 @@ def test_calibration_clamping(tmp_path: Path):
     )
     assert cap_g5_low == 100.0
 
-    # Upper clamp: cost $30.0 / 0.05 = $600.0 -> clamped to 400.0
+    # Floating above legacy ceiling: cost $30.0 / 0.05 = $600.0
     conn.execute(
         "UPDATE steps SET billed_cost = 30.0 WHERE conversation_id = 'c_gemini' AND step_index = 1"
     )
@@ -1315,9 +1316,9 @@ def test_calibration_clamping(tmp_path: Path):
     cap_g5_high = calibrate_capacity(
         conn, "gemini-5h", 0.95, reset_5h, 236.7
     )
-    assert cap_g5_high == 400.0
+    assert cap_g5_high == 600.0
 
-    # 3. 3P Weekly: bounds [100.0, 500.0]
+    # 3. 3P Weekly: bounds [100.0, inf)
     # Lower clamp: cost $2.50 / 0.05 = $50.0 -> clamped to 100.0
     conn.execute(
         """
@@ -1332,7 +1333,7 @@ def test_calibration_clamping(tmp_path: Path):
     )
     assert cap_3pw_low == 100.0
 
-    # Upper clamp: cost $40.0 / 0.05 = $800.0 -> clamped to 500.0
+    # Floating above legacy ceiling: cost $40.0 / 0.05 = $800.0
     conn.execute(
         "UPDATE steps SET billed_cost = 40.0 WHERE conversation_id = 'c_3p' AND step_index = 1"
     )
@@ -1340,9 +1341,9 @@ def test_calibration_clamping(tmp_path: Path):
     cap_3pw_high = calibrate_capacity(
         conn, "3p-weekly", 0.95, reset_weekly, 200.0
     )
-    assert cap_3pw_high == 500.0
+    assert cap_3pw_high == 800.0
 
-    # 4. 3P 5-Hour: bounds [35.0, 150.0]
+    # 4. 3P 5-Hour: bounds [35.0, inf)
     # Lower clamp: cost $1.0 / 0.05 = $20.0 -> clamped to 35.0
     conn.execute(
         "UPDATE steps SET billed_cost = 1.0 WHERE conversation_id = 'c_3p' AND step_index = 1"
@@ -1351,18 +1352,17 @@ def test_calibration_clamping(tmp_path: Path):
     cap_3p5_low = calibrate_capacity(conn, "3p-5h", 0.95, reset_5h, 70.0)
     assert cap_3p5_low == 35.0
 
-    # Upper clamp: cost $15.0 / 0.05 = $300.0 -> clamped to 150.0
+    # Floating above legacy ceiling: cost $15.0 / 0.05 = $300.0
     conn.execute(
         "UPDATE steps SET billed_cost = 15.0 WHERE conversation_id = 'c_3p' AND step_index = 1"
     )
     conn.commit()
     cap_3p5_high = calibrate_capacity(conn, "3p-5h", 0.95, reset_5h, 70.0)
-    assert cap_3p5_high == 150.0
+    assert cap_3p5_high == 300.0
 
-    # 5. Combined EMA + Clamping:
+    # 5. Combined EMA + Floating:
     # Prior persisted capacity is $950.0. Raw calibration produces $1500.0.
-    # EMA: 0.80 * 950 + 0.20 * 1500 = 760 + 300 = 1060.0.
-    # Clamped to upper bound of gemini-weekly: 1000.0.
+    # EMA: 0.80 * 950 + 0.20 * 1500 = 760 + 300 = 1060.0 (no upper ceiling clamp).
     upsert_quota_state(
         conn,
         [
@@ -1380,11 +1380,11 @@ def test_calibration_clamping(tmp_path: Path):
     cap_combined = calibrate_capacity(
         conn, "gemini-weekly", 0.95, reset_weekly, 672.0
     )
-    assert cap_combined == 1000.0
+    assert cap_combined == 1060.0
 
     # 6. Fallback clamping safeguards:
     # When used_fraction < 0.01 (fresh reset) or total_billed_cost < 0.50,
-    # out-of-bounds persisted capacity or fallback capacity must still be clamped.
+    # below-floor persisted capacity must still be clamped to floor.
     upsert_quota_state(
         conn,
         [
@@ -1399,15 +1399,15 @@ def test_calibration_clamping(tmp_path: Path):
     )
     assert cap_clamped_fallback == 350.0
 
-    # Out-of-bounds upper fallback capacity
+    # High fallback capacity floats freely above legacy ceiling
     cap_upper_fallback = calibrate_capacity(
         conn,
         "gemini-5h",
         0.50,
         "",
-        2500.0,  # Missing reset_time, fallback 2500.0 clamped to 400.0
+        2500.0,  # Missing reset_time, fallback 2500.0 floats freely
     )
-    assert cap_upper_fallback == 400.0
+    assert cap_upper_fallback == 2500.0
 
     conn.close()
 
@@ -1428,16 +1428,18 @@ def test_calibration_bucket_variants_and_model_isolation(tmp_path: Path):
     )
 
     # Confirm CAPACITY_BOUNDS dictionary and get_capacity_bounds mappings
-    assert CAPACITY_BOUNDS["gemini-weekly"] == (350.0, 1000.0)
-    assert CAPACITY_BOUNDS["gemini-5h"] == (100.0, 400.0)
-    assert CAPACITY_BOUNDS["3p-weekly"] == (100.0, 500.0)
-    assert CAPACITY_BOUNDS["3p-5h"] == (35.0, 150.0)
-    assert get_capacity_bounds("claude-weekly") == (100.0, 500.0)
-    assert get_capacity_bounds("claude-5h") == (35.0, 150.0)
-    assert get_capacity_bounds("3p_weekly") == (100.0, 500.0)
-    assert get_capacity_bounds("3p_5h") == (35.0, 150.0)
-    assert get_capacity_bounds("gemini_weekly") == (350.0, 1000.0)
-    assert get_capacity_bounds("gemini_5h") == (100.0, 400.0)
+    assert CAPACITY_BOUNDS["gemini-weekly"] == (350.0, math.inf)
+    assert CAPACITY_BOUNDS["gemini-5h"] == (100.0, math.inf)
+    assert CAPACITY_BOUNDS["3p-weekly"] == (100.0, math.inf)
+    assert CAPACITY_BOUNDS["3p-5h"] == (35.0, math.inf)
+    assert CAPACITY_BOUNDS["claude-weekly"] == (100.0, math.inf)
+    assert CAPACITY_BOUNDS["claude-5h"] == (35.0, math.inf)
+    assert get_capacity_bounds("claude-weekly") == (100.0, math.inf)
+    assert get_capacity_bounds("claude-5h") == (35.0, math.inf)
+    assert get_capacity_bounds("3p_weekly") == (100.0, math.inf)
+    assert get_capacity_bounds("3p_5h") == (35.0, math.inf)
+    assert get_capacity_bounds("gemini_weekly") == (350.0, math.inf)
+    assert get_capacity_bounds("gemini_5h") == (100.0, math.inf)
 
     # Add Claude step cost $15.00 and Gemini step cost $40.00
     conn.execute(
@@ -1463,6 +1465,84 @@ def test_calibration_bucket_variants_and_model_isolation(tmp_path: Path):
     )
     assert cap_claude == 300.0
 
+    conn.close()
+
+
+def test_calibration_floats_above_legacy_ceiling_and_routes_opus_to_3p(tmp_path):
+    from context_monitor.dashboard.api_routes import compute_quota_pcts
+
+    db_path = tmp_path / "analytics.db"
+    init_db(db_path)
+    conn = get_db_connection(db_path)
+    now = datetime.now(timezone.utc)
+    reset_iso = (now + timedelta(days=3)).isoformat()
+    step_ts = (now - timedelta(hours=2)).isoformat()
+
+    # $747 Gemini spend at 41.5% used -> raw_calibrated = $1,800.00 (above old $1,000 cap)
+    conn.execute(
+        "INSERT INTO conversations (id, title, created_at) VALUES (?, ?, ?)",
+        ("c-gem", "Gemini work", step_ts),
+    )
+    conn.execute(
+        "INSERT INTO steps (conversation_id, step_index, created_at, step_type, model_name, billed_cost) VALUES (?, ?, ?, ?, ?, ?)",
+        ("c-gem", 1, step_ts, "PLANNER_RESPONSE", "Gemini 4 Neon (High)", 747.0),
+    )
+    # $118.86 Claude Opus spend at 59.43% used -> raw_calibrated = $200.00 in 3p-weekly, NOT gemini-weekly
+    conn.execute(
+        "INSERT INTO conversations (id, title, created_at) VALUES (?, ?, ?)",
+        ("c-opus", "Opus work", step_ts),
+    )
+    conn.execute(
+        "INSERT INTO steps (conversation_id, step_index, created_at, step_type, model_name, billed_cost) VALUES (?, ?, ?, ?, ?, ?)",
+        ("c-opus", 1, step_ts, "PLANNER_RESPONSE", "Claude Opus 5.5 (High)", 118.86),
+    )
+    conn.commit()
+
+    gem_cap = calibrate_capacity(
+        conn, "gemini-weekly", 0.585, reset_iso, 672.0, ignore_prior=True
+    )
+    assert gem_cap == 1800.0
+
+    # Subsequent EMA update from prior $1,000.00 moves smoothly upward without clamping
+    conn.execute(
+        "INSERT OR REPLACE INTO quota_state (bucket_id, group_name, window, remaining_fraction, reset_time, calibrated_capacity, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("gemini-weekly", "Gemini Models", "weekly", 0.585, reset_iso, 1000.0, now.isoformat()),
+    )
+    conn.commit()
+    gem_ema = calibrate_capacity(conn, "gemini-weekly", 0.585, reset_iso, 672.0)
+    assert gem_ema == 1160.0  # 0.80 * 1000 + 0.20 * 1800
+
+    # Non-finite / idle remaining_fraction falls back safely without NaN/inf
+    assert calibrate_capacity(conn, "gemini-weekly", float("nan"), reset_iso, 672.0) == 1000.0
+    assert calibrate_capacity(conn, "gemini-weekly", float("inf"), reset_iso, 672.0) == 1000.0
+    assert calibrate_capacity(conn, "gemini-weekly", 0.995, reset_iso, 672.0) == 1000.0
+
+    tp_cap = calibrate_capacity(
+        conn, "3p-weekly", 0.4057, reset_iso, 200.0, ignore_prior=True
+    )
+    assert tp_cap == 200.0
+
+    # Opus routes to 3p bucket in calculate_quota_metrics and compute_quota_pcts
+    quota_rows = [
+        {"bucket_id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.585, "reset_time": reset_iso, "calibrated_capacity": 1800.0},
+        {"bucket_id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.4057, "reset_time": reset_iso, "calibrated_capacity": 200.0},
+    ]
+    metrics = calculate_quota_metrics(
+        billed_cost=20.0,
+        thread_cost=20.0,
+        model_name="Claude Opus 5.5 (High)",
+        quota_state=quota_rows,
+    )
+    assert metrics["bucket_prefix"] == "3p"
+    assert metrics["pricing_key"] == "claude-opus"
+    assert metrics["turn_pct"] == 10.0  # 20 / 200 * 100
+
+    pcts = compute_quota_pcts(
+        billed_cost=20.0,
+        model_name="Claude Opus 5.5 (High)",
+        capacities={"gemini-weekly": 1800.0, "gemini-5h": 400.0, "3p-weekly": 200.0, "3p-5h": 70.0},
+    )
+    assert pcts.weekly_quota_pct == 10.0
     conn.close()
 
 

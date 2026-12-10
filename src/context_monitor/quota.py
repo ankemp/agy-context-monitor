@@ -31,7 +31,7 @@ from context_monitor.db import (
     insert_quota_reset_events,
     upsert_quota_state,
 )
-from context_monitor.pricing import get_pricing_key
+from context_monitor.pricing import get_pricing_key, is_3p_pricing_key
 from context_monitor.settings import (
     get_3p_5h_capacity,
     get_3p_weekly_capacity,
@@ -418,12 +418,12 @@ fetch_live_quota_from_ls = fetch_raw_quota_summary
 
 # Clamping bounds for dynamically calibrated subscription capacities (min_usd, max_usd)
 CAPACITY_BOUNDS: dict[str, tuple[float, float]] = {
-    "gemini-weekly": (350.0, 1000.0),
-    "gemini-5h": (100.0, 400.0),
-    "3p-weekly": (100.0, 500.0),
-    "3p-5h": (35.0, 150.0),
-    "claude-weekly": (100.0, 500.0),
-    "claude-5h": (35.0, 150.0),
+    "gemini-weekly": (350.0, math.inf),
+    "gemini-5h": (100.0, math.inf),
+    "3p-weekly": (100.0, math.inf),
+    "3p-5h": (35.0, math.inf),
+    "claude-weekly": (100.0, math.inf),
+    "claude-5h": (35.0, math.inf),
 }
 
 
@@ -435,8 +435,8 @@ def get_capacity_bounds(bucket_id: str) -> tuple[float, float]:
     is_5h = "5h" in bid
     is_3p = "3p" in bid or "claude" in bid or "gpt" in bid
     if is_3p:
-        return (35.0, 150.0) if is_5h else (100.0, 500.0)
-    return (100.0, 400.0) if is_5h else (350.0, 1000.0)
+        return (35.0, math.inf) if is_5h else (100.0, math.inf)
+    return (100.0, math.inf) if is_5h else (350.0, math.inf)
 
 
 def _sum_window_billed_cost(
@@ -474,9 +474,9 @@ def _sum_window_billed_cost(
             m_name = r[0] or ""
             cost = float(r[1] or 0.0)
             pkey = get_pricing_key(m_name)
-            if is_3p and pkey in ("claude", "gpt"):
+            if is_3p and is_3p_pricing_key(pkey):
                 total_billed_cost += cost
-            elif not is_3p and pkey not in ("claude", "gpt"):
+            elif not is_3p and not is_3p_pricing_key(pkey):
                 total_billed_cost += cost
         return total_billed_cost
     except Exception:
@@ -659,11 +659,11 @@ def calibrate_capacity(
       persisted_capacity > 0 exists (unless ignore_prior=True):
           calibrated = 0.80 * persisted_capacity + 0.20 * raw_calibrated
       Otherwise uses raw_calibrated directly for initial/re-anchored calibration.
-    - Applies boundary clamping based on bucket family:
-      * Gemini Weekly: [350.00, 1000.00]
-      * Gemini 5-Hour: [100.00, 400.00]
-      * 3P Weekly: [100.00, 500.00]
-      * 3P 5-Hour: [35.00, 150.00]
+    - Applies floor-only sanity clamping (floating freely above) based on bucket family:
+      * Gemini Weekly: [350.00, inf)
+      * Gemini 5-Hour: [100.00, inf)
+      * 3P Weekly: [100.00, inf)
+      * 3P 5-Hour: [35.00, inf)
     - Returns round(calibrated, 2).
     """
     bid = (bucket_id or "").strip().lower().replace("_", "-")
@@ -742,6 +742,8 @@ def calibrate_capacity(
         return fallback_val
 
     raw_calibrated = total_billed_cost / used_fraction
+    if not math.isfinite(raw_calibrated) or raw_calibrated <= 0:
+        return fallback_val
 
     if persisted_capacity > 0 and not ignore_prior:
         prior_clamped = max(min_cap, min(max_cap, persisted_capacity))
@@ -1400,7 +1402,7 @@ def calculate_quota_pacing(
                 for row in cur.fetchall():
                     m = row[0] or ""
                     pkey = get_pricing_key(m)
-                    s_is_3p = pkey in ("claude", "gpt")
+                    s_is_3p = is_3p_pricing_key(pkey)
                     if bucket_id is not None:
                         if is_3p_bucket and not s_is_3p:
                             continue
@@ -1636,7 +1638,7 @@ def calculate_quota_metrics(
         }
 
     pkey = get_pricing_key(eff_model)
-    is_3p = pkey in ("claude", "gpt")
+    is_3p = is_3p_pricing_key(pkey)
     prefix = "3p" if is_3p else "gemini"
 
     weekly_key = f"{prefix}-weekly"
