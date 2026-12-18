@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const MODEL_LIMIT_RULES = [
-  { match: ['carbon', 'argon', 'hydrogen', 'neon', 'orchestrator', 'gemini-4', 'gemini 4'], limit: 512000 },
+  { match: ['carbon', 'argon', 'hydrogen', 'helium', 'neon', 'orchestrator', 'gemini-4', 'gemini 4'], limit: 512000 },
   { match: ['claude', 'sonnet', 'opus', 'haiku'], limit: 200000 },
   { match: ['gpt', 'o1', 'o3'], limit: 128000 },
   { match: ['flash'], limit: 1000000 },

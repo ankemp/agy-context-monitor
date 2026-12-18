@@ -391,6 +391,14 @@
       'gemini-4-argon': 'Gemini 4 Argon (Medium)',
       'gemini-4-argon-b': 'Gemini 4 Argon (High)',
       'gemini-4-carbon': 'Gemini 4 Carbon (Medium)',
+      'gemini-4-helium': 'Gemini Helium (High)',
+      'gemini-helium': 'Gemini Helium (High)',
+      'gemini-helium-high': 'Gemini Helium (High)',
+      'gemini-helium-medium': 'Gemini Helium (Medium)',
+      'gemini-helium-low': 'Gemini Helium (Low)',
+      'gemini-helium-xhigh': 'Gemini Helium (XHigh)',
+      'gemini-helium-tiered-high': 'Gemini Helium (High)',
+      'gemini-helium-tiered-xhigh': 'Gemini Helium (XHigh)',
       'gemini-4-hydrogen': 'Gemini 4 Hydrogen (High)',
       'gemini-4-hydrogen-tiered-high': 'Gemini 4 Hydrogen (High)',
       'gemini-4-neon': 'Gemini 4 Neon (High)',
@@ -414,6 +422,8 @@
       'model_placeholder_m533': 'Gemini 4 Neon (Medium)',
       'model_placeholder_m535': 'Gemini 4 Neon (XHigh)',
       'model_placeholder_m537': 'Orchestrator (Neon)',
+      'model_placeholder_m556': 'Gemini Helium (High)',
+      'model_placeholder_m562': 'Gemini Helium (XHigh)',
       'model_placeholder_m667': 'Orchestrator (Carbon)',
       'model_placeholder_m669': 'Gemini Flash'
     };
@@ -441,6 +451,7 @@
       const lower = collapsed.toLowerCase();
       if (lower.includes('orchestrator')) {
         if (lower.includes('neon')) return 'Gemini 4 Neon';
+        if (lower.includes('helium')) return 'Gemini Helium';
         if (lower.includes('hydrogen')) return 'Gemini 4 Hydrogen';
         if (lower.includes('argon') || lower.includes('argo')) return 'Gemini 4 Argon';
         if (lower.includes('carbon') || lower === 'orchestrator') return 'Gemini 4 Carbon';
@@ -462,6 +473,7 @@
         m.includes('gemini 4') ||
         m.includes('gemini-4') ||
         m.includes('neon') ||
+        m.includes('helium') ||
         m.includes('3.8') ||
         m === 'gemini flash'
       ) {
@@ -594,6 +606,9 @@
       const m = String(modelStr || '').toLowerCase();
       if (m.includes('neon')) {
         return 'bg-fuchsia-950/70 text-fuchsia-300 border-fuchsia-500/40';
+      }
+      if (m.includes('helium')) {
+        return 'bg-teal-950/70 text-teal-300 border-teal-500/40';
       }
       if (m.includes('hydrogen')) {
         return 'bg-sky-950/70 text-sky-300 border-sky-500/40';
@@ -1112,7 +1127,7 @@
       }
       const cardApiValue = document.getElementById('cardApiValue');
       if (cardApiValue) {
-        const baseApiTooltip = 'Calculated as the multi-turn cumulative context cost (with implicit KV cache-read discounts on Gemini 4) across Gemini 4 Carbon/Argon ($2-$4/M in, $10-$20/M out), Neon ($3/M in, $15/M out), Hydrogen ($1.50/M in, $7.50/M out), Pro ($1.25-$2.50/M), Flash ($0.075-$0.15/M), and 3P models.';
+        const baseApiTooltip = 'Calculated as the multi-turn cumulative context cost (with implicit KV cache-read discounts on Gemini 4) across Gemini 4 Carbon/Argon ($2-$4/M in, $10-$20/M out), Neon ($3/M in, $15/M out), Hydrogen/Helium ($1.50/M in, $7.50/M out), Pro ($1.25-$2.50/M), Flash ($0.075-$0.15/M), and 3P models.';
         cardApiValue.title = cacheableBilledInTokens > 0
           ? `${baseApiTooltip}\nPrompt Cache Savings: ${cacheHitRate.toFixed(1)}% cached (${formatTokens(cacheableCachedTokens)} / ${formatTokens(cacheableBilledInTokens)} cacheable in) saving $${cacheSavingsStr}.`
           : baseApiTooltip;

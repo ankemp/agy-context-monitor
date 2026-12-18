@@ -960,6 +960,115 @@ def test_neon_pricing_and_context_limits():
     assert steps[3]["billed_cost"] == pytest.approx(0.02265)
 
 
+def test_helium_pricing_and_context_limits():
+    from context_monitor.pricing import (
+        CACHED_INPUT_PRICING,
+        PRICING,
+        calculate_step_cost,
+        get_model_context_limit,
+        get_model_family,
+        get_pricing_key,
+        is_cacheable_model,
+        is_legacy_model,
+        normalize_native_model_name,
+        recompute_step_costs,
+        resolve_subagent_model,
+    )
+
+    assert PRICING["helium"] == PRICING["hydrogen"] == (1.50, 1.50, 7.50)
+    assert CACHED_INPUT_PRICING["helium"] == CACHED_INPUT_PRICING["hydrogen"] == pytest.approx(0.075)
+
+    for name in [
+        "Gemini Helium (High)",
+        "Gemini Helium (Medium)",
+        "Gemini Helium (Low)",
+        "Gemini Helium (XHigh)",
+        "Gemini Helium (Orchestrator)",
+        "Orchestrator (Helium)",
+        "gemini-4-helium",
+        "gemini-helium",
+        "gemini-helium-xhigh",
+        "gemini-helium-tiered-xhigh",
+    ]:
+        assert get_pricing_key(name) == "helium"
+        assert get_model_context_limit(name) == 512_000
+        assert is_cacheable_model(name) is True
+        assert is_legacy_model(name) is False
+        assert get_model_family(name) == "Gemini Helium"
+
+    # Helium: 100k uncached + 200k cached + 10k output (same pricing as Hydrogen)
+    # 100k * 1.50/M (0.15) + 200k * 0.075/M (0.015) + 10k * 7.50/M (0.075) = 0.24
+    cost_he, in_he, out_he = calculate_step_cost(
+        300_000,
+        0,
+        10_000,
+        "Gemini Helium (High)",
+        cached_tokens=200_000,
+        created_at="2026-12-18T10:00:00Z",
+    )
+    cost_h, _, _ = calculate_step_cost(
+        300_000,
+        0,
+        10_000,
+        "Gemini 4 Hydrogen (High)",
+        cached_tokens=200_000,
+        created_at="2026-12-18T10:00:00Z",
+    )
+    assert cost_he == pytest.approx(0.24)
+    assert cost_he == pytest.approx(cost_h)
+    assert in_he == 300_000
+    assert out_he == 10_000
+
+    assert normalize_native_model_name("gemini-4-helium", "", "") == "Gemini Helium (High)"
+    assert (
+        normalize_native_model_name("gemini-4-helium", "", "MODEL_PLACEHOLDER_M556")
+        == "Gemini Helium (High)"
+    )
+    assert (
+        normalize_native_model_name("gemini-helium-tiered-xhigh", "", "MODEL_PLACEHOLDER_M562")
+        == "Gemini Helium (XHigh)"
+    )
+    assert (
+        normalize_native_model_name("gemini-4-helium", "Gemini Helium (Medium)", "")
+        == "Gemini Helium (Medium)"
+    )
+    assert resolve_subagent_model("helium", "Gemini 4 Neon (High)") == "Gemini Helium (High)"
+
+    # Transition chains involving Helium resolve active terminal model and respect cache boundary
+    assert get_pricing_key("Gemini 4 Neon (High) → Gemini Helium (XHigh)") == "helium"
+    assert get_model_context_limit("Gemini 4 Neon (High) → Gemini Helium (XHigh)") == 512_000
+    assert get_pricing_key("Gemini Helium (High) → ... → Gemini 4 Neon (High)") == "neon"
+
+    steps = [
+        {"step_type": "USER_INPUT", "est_tokens": 100_000, "created_at": "2026-12-18T17:00:00Z"},
+        {
+            "step_type": "PLANNER_RESPONSE",
+            "est_tokens": 1_000,
+            "model_name": "Gemini Helium (High)",
+            "created_at": "2026-12-18T17:00:10Z",
+        },
+        {
+            "step_type": "PLANNER_RESPONSE",
+            "est_tokens": 1_000,
+            "model_name": "Gemini Helium (High)",
+            "created_at": "2026-12-18T17:00:40Z",  # 30s later -> cache warm (101k cached)
+        },
+        {
+            "step_type": "PLANNER_RESPONSE",
+            "est_tokens": 1_000,
+            "model_name": "Gemini 4 Hydrogen (High)",
+            "created_at": "2026-12-18T17:00:50Z",  # model switched helium -> hydrogen -> uncached
+        },
+    ]
+    recompute_step_costs(steps, "Gemini Helium (High)")
+    # Step 1 (cold): 100k * 1.50/M (0.15) + 1k * 7.50/M (0.0075) = 0.1575
+    assert steps[1]["billed_cost"] == pytest.approx(0.1575)
+    # Step 2 (warm): 101k * 0.075/M (0.007575) + 1k * 7.50/M (0.0075) = 0.015075
+    assert steps[2]["billed_cost"] == pytest.approx(0.015075)
+    # Step 3 (switched to Hydrogen -> cold): 102k * 1.50/M (0.153) + 1k * 7.50/M (0.0075) = 0.1605
+    assert steps[3]["billed_cost"] == pytest.approx(0.1605)
+
+
 def test_orchestrator_neon_and_hydrogen_pricing_and_cache_boundary():
     from context_monitor.pricing import (
         get_pricing_key,
@@ -1395,6 +1504,7 @@ def test_is_cacheable_model():
     assert is_cacheable_model("Gemini 4 Carbon (Medium)") is True
     assert is_cacheable_model("Gemini 4 Argon (High)") is True
     assert is_cacheable_model("Gemini 4 Neon (High)") is True
+    assert is_cacheable_model("Gemini Helium (High)") is True
     assert is_cacheable_model("Gemini 4 Hydrogen (Medium)") is True
     assert is_cacheable_model("Orchestrator") is True
     assert is_cacheable_model("Gemini 3.8 Flash (High) -> Gemini 4 Hydrogen (High)") is True

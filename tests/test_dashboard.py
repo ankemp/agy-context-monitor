@@ -5597,6 +5597,8 @@ def test_chart_rollup_and_color_helpers():
 
     // 6. getModelFamilyJs & isLegacyModelJs match pricing.py rules and respect API overrides
     assert(api.getModelFamilyJs('Gemini 4 Hydrogen (High)') === 'Gemini 4 Hydrogen', 'Hydrogen High -> Gemini 4 Hydrogen');
+    assert(api.getModelFamilyJs('Gemini Helium (High)') === 'Gemini Helium', 'Helium High -> Gemini Helium');
+    assert(api.getModelFamilyJs('Gemini Helium (XHigh)') === 'Gemini Helium', 'Helium XHigh -> Gemini Helium');
     assert(api.getModelFamilyJs('Gemini 4 Hydrogen (Medium)') === 'Gemini 4 Hydrogen', 'Hydrogen Medium -> Gemini 4 Hydrogen');
     assert(api.getModelFamilyJs('Gemini 3.8 Flash (Tiered)') === 'Gemini 3.8 Flash', '3.8 Flash Tiered -> Gemini 3.8 Flash');
     assert(api.getModelFamilyJs('Gemini 4 Argon (Reasoning)') === 'Gemini 4 Argon', 'Argon Reasoning -> Gemini 4 Argon');
@@ -5607,6 +5609,7 @@ def test_chart_rollup_and_color_helpers():
     assert(api.getModelFamilyJs('Orchestrator (Carbon)', '') === 'Gemini 4 Carbon', 'Empty apiFamily falls back');
 
     assert(api.isLegacyModelJs('Gemini 4 Hydrogen (High)') === false, 'Gemini 4 Hydrogen active');
+    assert(api.isLegacyModelJs('Gemini Helium (High)') === false, 'Gemini Helium active');
     assert(api.isLegacyModelJs('Gemini 4 Carbon (Medium)') === false, 'Gemini 4 Carbon active');
     assert(api.isLegacyModelJs('Orchestrator (Carbon)') === false, 'Orchestrator active');
     assert(api.isLegacyModelJs('Gemini 3.8 Flash (High)') === false, 'Gemini 3.8 Flash active');
@@ -6166,6 +6169,10 @@ def test_orchestrator_model_badges_and_family_js():
         "Orchestrator (Neon)",
         "Orchestrator (Argon)",
         "Orchestrator (Carbon)",
+        "Orchestrator (Helium)",
+        "Gemini Helium (Orchestrator)",
+        "Gemini Helium (High)",
+        "Gemini Helium (XHigh)",
         "Gemini 4 Hydrogen (Orchestrator)",
         "Claude 3.7 Sonnet (Thinking)",
         "Gemini 4 Argon (Reasoning)",
@@ -6219,6 +6226,9 @@ def test_orchestrator_model_badges_and_family_js():
     assert(!api.getModelTierClass('Orchestrator (Neon)').includes('emerald'), 'Orchestrator (Neon) must not fall back to emerald');
     assert(api.getModelTierClass('Orchestrator (Argon)').includes('cyan'), 'Orchestrator (Argon) must be cyan');
     assert(!api.getModelTierClass('Orchestrator (Argon)').includes('emerald'), 'Orchestrator (Argon) must not fall back to emerald');
+    assert(api.getModelTierClass('Gemini Helium (High)').includes('teal'), 'Gemini Helium (High) must be teal');
+    assert(api.getModelTierClass('Gemini Helium (Orchestrator)').includes('teal'), 'Gemini Helium (Orchestrator) must be teal');
+    assert(!api.getModelTierClass('Gemini Helium (Orchestrator)').includes('emerald'), 'Helium Orchestrator must not fall back to emerald');
     assert(api.getModelTierClass('Gemini 4 Hydrogen (Orchestrator)').includes('sky'), 'Gemini 4 Hydrogen (Orchestrator) must be sky');
     assert(!api.getModelTierClass('Gemini 4 Hydrogen (Orchestrator)').includes('emerald'), 'Hydrogen Orchestrator must not fall back to emerald');
     assert(api.getModelTierClass('Orchestrator (Carbon)').includes('emerald'), 'Orchestrator (Carbon) must be emerald');
@@ -6240,6 +6250,9 @@ def test_orchestrator_model_badges_and_family_js():
     assert(api.getModelFamilyJs('Orchestrator (Argon)') === 'Gemini 4 Argon', `Argon orch family: ${api.getModelFamilyJs('Orchestrator (Argon)')}`);
     assert(api.getModelFamilyJs('Orchestrator (Carbon)') === 'Gemini 4 Carbon', `Carbon orch family: ${api.getModelFamilyJs('Orchestrator (Carbon)')}`);
     assert(api.getModelFamilyJs('Orchestrator') === 'Gemini 4 Carbon', `Bare orch family: ${api.getModelFamilyJs('Orchestrator')}`);
+    assert(api.getModelFamilyJs('Gemini Helium (Orchestrator)') === 'Gemini Helium', `Helium orch family: ${api.getModelFamilyJs('Gemini Helium (Orchestrator)')}`);
+    assert(api.getModelFamilyJs('model_placeholder_m556') === 'Gemini Helium', 'Placeholder m556');
+    assert(api.getModelFamilyJs('model_placeholder_m562') === 'Gemini Helium', 'Placeholder m562');
     assert(api.getModelFamilyJs('Gemini 4 Hydrogen (Orchestrator)') === 'Gemini 4 Hydrogen', `Hydrogen orch family: ${api.getModelFamilyJs('Gemini 4 Hydrogen (Orchestrator)')}`);
     assert(api.getModelFamilyJs('gemini-pro-orchestrator-neon') === 'Gemini 4 Neon', 'Raw neon orch ID');
     assert(api.getModelFamilyJs('gemini-pro-orchestrator-argon') === 'Gemini 4 Argon', 'Raw argon orch ID');

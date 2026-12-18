@@ -470,6 +470,9 @@ def test_sidecar_model_detection_and_naive_utc_countdown():
     const carbonPrefix = getModelQuotaPrefix('Gemini 4 Carbon (Medium)');
     const hydrogenLimit = getModelContextLimit('Gemini 4 Hydrogen (High)');
     const hydrogenPrefix = getModelQuotaPrefix('Gemini 4 Hydrogen (High)');
+    const heliumLimit = getModelContextLimit('Gemini Helium (High)');
+    const heliumPrefix = getModelQuotaPrefix('Gemini Helium (High)');
+    const heliumXHighLimit = getModelContextLimit('Gemini Helium (XHigh)');
     const neonLimit = getModelContextLimit('Gemini 4 Neon (High)');
     const neonPrefix = getModelQuotaPrefix('Gemini 4 Neon (High)');
     const orchLimit = getModelContextLimit('gemini-pro-orchestrator');
@@ -481,7 +484,7 @@ def test_sidecar_model_detection_and_naive_utc_countdown():
 
     console.log(JSON.stringify({
       sonnetLimit, sonnetPrefix, opusLimit, opusPrefix, argonLimit, argonPrefix,
-      carbonLimit, carbonPrefix, hydrogenLimit, hydrogenPrefix, neonLimit, neonPrefix,
+      carbonLimit, carbonPrefix, hydrogenLimit, hydrogenPrefix, heliumLimit, heliumPrefix, heliumXHighLimit, neonLimit, neonPrefix,
       orchLimit, orchPrefix, utcZ, naive
     }));
     """
@@ -504,6 +507,9 @@ def test_sidecar_model_detection_and_naive_utc_countdown():
     assert data["carbonPrefix"] == "gemini"
     assert data["hydrogenLimit"] == 512000
     assert data["hydrogenPrefix"] == "gemini"
+    assert data["heliumLimit"] == 512000
+    assert data["heliumPrefix"] == "gemini"
+    assert data["heliumXHighLimit"] == 512000
     assert data["neonLimit"] == 512000
     assert data["neonPrefix"] == "gemini"
     assert data["orchLimit"] == 512000

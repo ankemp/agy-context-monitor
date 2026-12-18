@@ -47,6 +47,14 @@ RAW_MODEL_DISPLAY_MAP: dict[str, str] = {
     "gemini-4-argon": "Gemini 4 Argon (Medium)",
     "gemini-4-argon-b": "Gemini 4 Argon (High)",
     "gemini-4-carbon": "Gemini 4 Carbon (Medium)",
+    "gemini-4-helium": "Gemini Helium (High)",
+    "gemini-helium": "Gemini Helium (High)",
+    "gemini-helium-high": "Gemini Helium (High)",
+    "gemini-helium-medium": "Gemini Helium (Medium)",
+    "gemini-helium-low": "Gemini Helium (Low)",
+    "gemini-helium-xhigh": "Gemini Helium (XHigh)",
+    "gemini-helium-tiered-high": "Gemini Helium (High)",
+    "gemini-helium-tiered-xhigh": "Gemini Helium (XHigh)",
     "gemini-4-hydrogen": "Gemini 4 Hydrogen (High)",
     "gemini-4-hydrogen-tiered-high": "Gemini 4 Hydrogen (High)",
     "gemini-4-neon": "Gemini 4 Neon (High)",
@@ -70,6 +78,8 @@ RAW_MODEL_DISPLAY_MAP: dict[str, str] = {
     "model_placeholder_m533": "Gemini 4 Neon (Medium)",
     "model_placeholder_m535": "Gemini 4 Neon (XHigh)",
     "model_placeholder_m537": "Orchestrator (Neon)",
+    "model_placeholder_m556": "Gemini Helium (High)",
+    "model_placeholder_m562": "Gemini Helium (XHigh)",
     "model_placeholder_m667": "Orchestrator (Carbon)",
     "model_placeholder_m669": "Gemini Flash",
 }
@@ -81,6 +91,7 @@ SUBAGENT_MODEL_TIER_MAP: dict[str, str] = {
     "flash-lite": "Gemini 2.5 Flash Lite",
     "carbon": "Gemini 4 Carbon (Medium)",
     "argon": "Gemini 4 Argon (Medium)",
+    "helium": "Gemini Helium (High)",
     "hydrogen": "Gemini 4 Hydrogen (High)",
     "neon": "Gemini 4 Neon (High)",
 }
@@ -90,6 +101,7 @@ PRICING: dict[str, tuple[float, float, float]] = {
     "carbon": (2.00, 2.00, 10.00),   # Gemini 4 Carbon intro ($2.00/M in, $10.00/M out flat; $4/$20 starting 2026-12-01)
     "argon": (2.00, 2.00, 10.00),    # Gemini 4 Argon intro ($2.00/M in, $10.00/M out flat; $4/$20 starting 2026-12-01)
     "neon": (3.00, 3.00, 15.00),     # Gemini 4 Neon ($3.00/M in, $15.00/M out flat)
+    "helium": (1.50, 1.50, 7.50),    # Gemini Helium ($1.50/M in, $7.50/M out flat; same as Hydrogen)
     "hydrogen": (1.50, 1.50, 7.50),  # Gemini 4 Hydrogen ($1.50/M in, $7.50/M out flat)
     "pro": (1.25, 2.50, 10.00),      # Gemini Pro / 3.1 Pro / 2.5 Pro
     "flash": (0.075, 0.15, 0.60),    # Gemini Flash / 3.6 / 3.7 / 3.8 Flash
@@ -104,6 +116,7 @@ CACHED_INPUT_PRICING: dict[str, float] = {
     "carbon": 0.10,
     "argon": 0.10,
     "neon": 0.15,
+    "helium": 0.075,
     "hydrogen": 0.075,
     "claude": 0.30,
     "claude-opus": 1.50,
@@ -128,6 +141,7 @@ MODEL_CONTEXT_LIMITS: dict[str, int] = {
     "carbon": 512_000,
     "argon": 512_000,
     "neon": 512_000,
+    "helium": 512_000,
     "hydrogen": 512_000,
     "flash": 1_000_000,
     "pro": 2_000_000,
@@ -156,6 +170,8 @@ def get_pricing_key(model_name: str) -> str:
     m = extract_active_model(model_name).lower()
     if "neon" in m:
         return "neon"
+    if "helium" in m:
+        return "helium"
     if "hydrogen" in m:
         return "hydrogen"
     if "argon" in m or "argo" in m:
@@ -240,6 +256,8 @@ def get_model_family(model_name: str) -> str:
     if "orchestrator" in lower:
         if "neon" in lower:
             return "Gemini 4 Neon"
+        if "helium" in lower:
+            return "Gemini Helium"
         if "hydrogen" in lower:
             return "Gemini 4 Hydrogen"
         if "argon" in lower or "argo" in lower:
@@ -266,6 +284,7 @@ def is_legacy_model(model_name: str) -> bool:
         or "gemini 4" in m
         or "gemini-4" in m
         or "neon" in m
+        or "helium" in m
         or "3.8" in m
         or m == "gemini flash"
     ):
