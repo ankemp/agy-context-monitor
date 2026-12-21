@@ -1937,7 +1937,9 @@ def test_ingest_root_conversation_ignores_later_subagent_sender_message(
         encoding="utf-8",
     )
 
-    analysis = analyze_transcript(t_file)
+    analysis = analyze_transcript(
+        t_file, conversations_dir=tmp_path / "conversations"
+    )
     assert analysis["parent_id"] is None
 
 
@@ -2008,7 +2010,9 @@ def test_ingest_ignores_non_add_and_errored_swarm_calls(tmp_path: Path):
         encoding="utf-8",
     )
 
-    analysis = analyze_transcript(t_file)
+    analysis = analyze_transcript(
+        t_file, conversations_dir=tmp_path / "conversations"
+    )
     assert analysis["dispatched_subagents"] == []
 
 
@@ -2059,7 +2063,9 @@ def test_ingest_errored_swarm_add_preserves_subsequent_spec_alignment(tmp_path: 
         encoding="utf-8",
     )
 
-    analysis = analyze_transcript(t_file)
+    analysis = analyze_transcript(
+        t_file, conversations_dir=tmp_path / "conversations"
+    )
     assert len(analysis["dispatched_subagents"]) == 1
     assert analysis["dispatched_subagents"][0]["id"] == valid_child
     assert analysis["dispatched_subagents"][0]["role"] == "Real Worker"
@@ -2149,7 +2155,9 @@ def test_ingest_merges_brain_metadata_without_duplicating_and_clears_invalid_par
         encoding="utf-8",
     )
 
-    analysis = analyze_transcript(t_file)
+    analysis = analyze_transcript(
+        t_file, conversations_dir=tmp_path / "conversations"
+    )
     by_id = {d["id"]: d for d in analysis["dispatched_subagents"]}
     assert len(analysis["dispatched_subagents"]) == 2
     assert set(by_id.keys()) == {w1_id, w2_id}
@@ -3179,7 +3187,7 @@ def test_sync_to_sqlite_initializes_new_db_and_skips_init_on_migrated_db(
     row_with_step_model = ingest_mod._build_step_row_tuple(
         "c-new", base_analysis["steps"][0], "Gemini 4 Carbon"
     )
-    assert len(row_with_step_model) == 19
+    assert len(row_with_step_model) == 20
     assert row_with_step_model[12] == "Claude Opus 4.6"
 
     step_no_model = dict(base_analysis["steps"][0])

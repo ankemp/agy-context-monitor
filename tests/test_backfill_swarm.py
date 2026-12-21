@@ -658,7 +658,9 @@ def test_parse_conversation_ignores_non_add_and_errored_swarm_calls(tmp_path: Pa
         },
     ]
     _write_transcript(coord_dir, steps)
-    parsed = backfill.parse_conversation(coord_dir)
+    parsed = backfill.parse_conversation(
+        coord_dir, conversations_dir=tmp_path / "conversations"
+    )
     assert parsed is not None
     dispatched = parsed["conversation"]["dispatched_subagents"]
     assert len(dispatched) == 1
