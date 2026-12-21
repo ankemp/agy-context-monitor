@@ -1645,6 +1645,12 @@ def calculate_quota_pacing(
                 pass
             if b_tok == 0 and e_tok == 0:
                 try:
+                    if db_conn.execute(
+                        "SELECT 1 FROM steps WHERE created_at IS NOT NULL AND created_at != '' LIMIT 1"
+                    ).fetchone():
+                        from context_monitor.db import ensure_rollups_synced
+
+                        ensure_rollups_synced(db_conn)
                     start_h = start_win.strftime("%Y-%m-%dT%H")
                     end_h = now_dt.strftime("%Y-%m-%dT%H")
                     if bucket_id is not None:

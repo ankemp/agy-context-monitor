@@ -4387,7 +4387,9 @@
 
         const modalStepsEl = document.getElementById('modalSteps');
         if (modalStepsEl) {
-          const stepVal = conv.total_steps || (data.steps ? data.steps.length : 0);
+          const stepVal = conv.total_steps != null
+            ? conv.total_steps
+            : (data.steps ? data.steps.filter(s => !s.is_inherited).length : 0);
           if (data.fleet_summary && data.fleet_summary.subagent_count > 0) {
             modalStepsEl.textContent = `${stepVal.toLocaleString()} / ${data.fleet_summary.total_steps.toLocaleString()} fleet`;
             modalStepsEl.title = `Local: ${stepVal.toLocaleString()} steps · Fleet: ${data.fleet_summary.total_steps.toLocaleString()} steps (${data.fleet_summary.subagent_count} sub-agents)`;

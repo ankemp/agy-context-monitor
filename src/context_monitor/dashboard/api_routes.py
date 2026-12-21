@@ -1589,7 +1589,7 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                 tuple(params),
             ).fetchall()
         except (sqlite3.OperationalError, Exception):
-            legacy_where = where_clause.replace("hour_key", "created_at") + non_inherited_sql(cur, "steps")
+            legacy_where = where_clause.replace("hour_key", "created_at")
             rows = _query_steps_timeline_rows(
                 cur, legacy_where, params, hour_expr="substr(created_at, 1, 13)"
             )
@@ -1904,14 +1904,15 @@ def query_mcp_data(conn, project=None):
     cur = conn.cursor()
 
     te_non_inh = non_inherited_sql(cur, "tool_executions")
-    where_clause = f"WHERE mcp_server IS NOT NULL{te_non_inh}"
+    project_clause = ""
     params = ()
     if project:
         if project == "(unassigned)":
-            where_clause += " AND conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = '')"
+            project_clause = " AND conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = '')"
         else:
-            where_clause += " AND conversation_id IN (SELECT id FROM conversations WHERE project = ?)"
+            project_clause = " AND conversation_id IN (SELECT id FROM conversations WHERE project = ?)"
             params = (project,)
+    where_clause = f"WHERE mcp_server IS NOT NULL{te_non_inh}{project_clause}"
 
     server_rows = cur.execute(
         f"""
@@ -1938,11 +1939,11 @@ def query_mcp_data(conn, project=None):
                 COUNT(DISTINCT conversation_id) as sessions,
                 AVG(CASE WHEN is_error = 1 THEN 1.0 ELSE 0.0 END) * 100 as error_rate
             FROM tool_executions
-            WHERE mcp_server = ? AND mcp_tool IS NOT NULL{te_non_inh}
+            WHERE mcp_server = ? AND mcp_tool IS NOT NULL{te_non_inh}{project_clause}
             GROUP BY mcp_tool
             ORDER BY calls DESC
         """,
-            (s["mcp_server"],),
+            (s["mcp_server"], *params),
         ).fetchall()
         servers.append(
             {
@@ -2245,11 +2246,13 @@ def query_conversations_list(
 
     where_clause = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
 
-    has_fork_cols = has_column(cur, "conversations", "forked_from_id")
-    fork_select = (
-        "forked_from_id, fork_step_index"
-        if has_fork_cols
-        else "NULL as forked_from_id, NULL as fork_step_index"
+    has_forked_from = has_column(cur, "conversations", "forked_from_id")
+    has_fork_step = has_column(cur, "conversations", "fork_step_index")
+    fork_select = ", ".join(
+        [
+            "forked_from_id" if has_forked_from else "NULL as forked_from_id",
+            "fork_step_index" if has_fork_step else "NULL as fork_step_index",
+        ]
     )
 
     try:
@@ -2910,9 +2913,18 @@ def query_session_details(conn, cid, tz=None):
     c_act = (conv_dict.get("billed_input_tokens") or 0) + (
         conv_dict.get("billed_output_tokens") or 0
     )
-    conv_dict["tokens"] = c_act if c_act > 0 else (conv_dict.get("total_tokens") or 0)
-    conv_dict["total_tokens"] = conv_dict.get("total_tokens") or c_act or 0
-    conv_dict["total_steps"] = conv_dict.get("total_steps") or len(steps)
+    is_fork = conv_dict.get("fork_step_index") is not None
+    raw_disk_tokens = conv_dict.get("total_tokens")
+    own_steps_count = sum(1 for s in steps if not s.get("is_inherited"))
+    conv_dict["tokens"] = c_act if c_act > 0 else (raw_disk_tokens or 0)
+    conv_dict["total_tokens"] = (
+        int(raw_disk_tokens or 0) if is_fork else (raw_disk_tokens or c_act or 0)
+    )
+    conv_dict["total_steps"] = (
+        int(conv_dict.get("total_steps") or 0)
+        if is_fork
+        else (conv_dict.get("total_steps") or own_steps_count)
+    )
     conv_dict["compaction_count"] = conv_dict.get("compaction_count") or 0
     conv_dict["pruned_tokens"] = conv_dict.get("pruned_tokens") or 0
     c_billed_in = int(conv_dict.get("billed_input_tokens") or 0)
@@ -2925,12 +2937,14 @@ def query_session_details(conn, cid, tz=None):
         conv_cacheable_in = sum(
             int(s.get("billed_input_tokens") or 0)
             for s in steps
-            if is_cacheable_model(s.get("model_name") or conv_model)
+            if not s.get("is_inherited")
+            and is_cacheable_model(s.get("model_name") or conv_model)
         )
         conv_cacheable_read = sum(
             int(s.get("cache_read_tokens") or 0)
             for s in steps
-            if is_cacheable_model(s.get("model_name") or conv_model)
+            if not s.get("is_inherited")
+            and is_cacheable_model(s.get("model_name") or conv_model)
         )
     elif is_cacheable_model(conv_model):
         conv_cacheable_in = c_billed_in
@@ -2954,7 +2968,7 @@ def query_session_details(conn, cid, tz=None):
     conv_dict["quota"] = conv_quota
 
     session_vel = compute_active_velocity(
-        est_tokens=conv_dict.get("total_tokens") or 0,
+        est_tokens=conv_dict["total_tokens"],
         billed_tokens=c_act,
         active_agent_seconds=conv_dict.get("active_agent_seconds") or 0,
         active_pairing_seconds=conv_dict.get("active_pairing_seconds") or 0,

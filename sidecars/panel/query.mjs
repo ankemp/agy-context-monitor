@@ -1564,6 +1564,7 @@ export function getSessionData(db, cid, inspectCid = null, now = null) {
     nodes
   };
 
+  const isFork = targetConv.fork_step_index !== null && targetConv.fork_step_index !== undefined;
   const sessionResult = {
     cid: resolvedCid,
     title: targetConv.title || 'Active Session',
@@ -1575,8 +1576,8 @@ export function getSessionData(db, cid, inspectCid = null, now = null) {
     active_tokens: activeTokens,
     system_overhead_tokens: systemOverheadTokens,
     pct: Math.round(pct * 10) / 10,
-    total_tokens: targetConv.total_tokens || activeTokens,
-    total_steps: targetConv.total_steps || activeCtx.stepCount,
+    total_tokens: isFork ? (Number(targetConv.total_tokens) || 0) : (targetConv.total_tokens || activeTokens),
+    total_steps: isFork ? (Number(targetConv.total_steps) || 0) : (targetConv.total_steps || activeCtx.stepCount),
     billed_cost: billedCost,
     compaction_count: targetConv.compaction_count || 0,
     pruned_tokens: targetConv.pruned_tokens || 0,
