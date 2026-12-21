@@ -26,6 +26,8 @@ from context_monitor.quota import (
     _get_default_capacity,
     _to_utc_datetime,
     calculate_quota_metrics,
+    compute_weekly_cycle_capacities,
+    get_capacity_for_timestamp,
     get_hourly_activity_profile,
     sync_and_get_quota_state,
 )
@@ -1158,6 +1160,12 @@ def _make_timeline_item(
     projects: dict[str, int] | None = None,
     models: dict[str, int] | None = None,
     model_costs: dict[str, float] | None = None,
+    gemini_cost: float | None = None,
+    threep_cost: float | None = None,
+    gemini_quota_pct: float | None = None,
+    threep_quota_pct: float | None = None,
+    gemini_weekly_capacity: float | None = None,
+    threep_weekly_capacity: float | None = None,
 ) -> dict[str, Any]:
     billed_in = int(billed_input_tokens or 0)
     cached_in = int(cache_read_tokens or 0)
@@ -1180,6 +1188,18 @@ def _make_timeline_item(
             else {}
         ),
     }
+    if gemini_cost is not None:
+        item["gemini_cost"] = round(float(gemini_cost), 2)
+    if threep_cost is not None:
+        item["threep_cost"] = round(float(threep_cost), 2)
+    if gemini_quota_pct is not None:
+        item["gemini_quota_pct"] = round(float(gemini_quota_pct), 2)
+    if threep_quota_pct is not None:
+        item["threep_quota_pct"] = round(float(threep_quota_pct), 2)
+    if gemini_weekly_capacity is not None:
+        item["gemini_weekly_capacity"] = round(float(gemini_weekly_capacity), 2)
+    if threep_weekly_capacity is not None:
+        item["threep_weekly_capacity"] = round(float(threep_weekly_capacity), 2)
     if label is not None:
         item["label"] = label
         item["is_start"] = is_start
@@ -1356,15 +1376,41 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
     reset_dt_local = None
     model_rows: list[Any] = []
 
+    try:
+        quota_rows = get_quota_state(conn)
+    except Exception:
+        quota_rows = []
+
+    def _extract_calibrated_cap(bucket_id: str) -> float:
+        for b in quota_rows:
+            bid = (
+                str(b.get("bucket_id") or b.get("bucketId") or "")
+                .strip()
+                .lower()
+                .replace("_", "-")
+            )
+            if bid == bucket_id:
+                try:
+                    cand = float(b.get("calibrated_capacity") or 0.0)
+                    if math.isfinite(cand) and cand > 0:
+                        return cand
+                except (ValueError, TypeError):
+                    pass
+        return _get_default_capacity(bucket_id)
+
+    fallback_gemini_cap = _extract_calibrated_cap("gemini-weekly")
+    fallback_threep_cap = _extract_calibrated_cap("3p-weekly")
+    gemini_cycles = compute_weekly_cycle_capacities(
+        conn, "gemini-weekly", quota_state=quota_rows
+    )
+    threep_cycles = compute_weekly_cycle_capacities(
+        conn, "3p-weekly", quota_state=quota_rows
+    )
+
     if is_cycle_mode:
         where_conditions = ["hour_key IS NOT NULL", "hour_key != ''"]
         params = []
         _append_project_filter(where_conditions, params, project)
-
-        try:
-            quota_rows = get_quota_state(conn)
-        except Exception:
-            quota_rows = []
 
         gw_bucket = None
         for b in quota_rows:
@@ -1482,17 +1528,16 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
             )
             rows = [r for r in rows if r["hour_key"] != start_hour] + list(b_rows)
 
-        if is_project_filtered:
-            model_legacy_where = _qualify_steps_where(
-                where_clause, "substr(replace(steps.created_at, ' ', 'T'), 1, 13)"
-            )
-            model_rows = _query_timeline_model_rows(
-                cur,
-                where_clause,
-                params,
-                model_legacy_where,
-                boundary_spec=boundary_spec,
-            )
+        model_legacy_where = _qualify_steps_where(
+            where_clause, "substr(replace(steps.created_at, ' ', 'T'), 1, 13)"
+        )
+        model_rows = _query_timeline_model_rows(
+            cur,
+            where_clause,
+            params,
+            model_legacy_where,
+            boundary_spec=boundary_spec,
+        )
     else:
         where_conditions = ["hour_key IS NOT NULL", "hour_key != ''"]
         params = []
@@ -1530,15 +1575,16 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                 cur, legacy_where, params, hour_expr="substr(created_at, 1, 13)"
             )
 
-        if is_project_filtered:
-            model_legacy_where = _qualify_steps_where(where_clause, "steps.created_at")
-            model_rows = _query_timeline_model_rows(
-                cur, where_clause, params, model_legacy_where
-            )
+        model_legacy_where = _qualify_steps_where(where_clause, "steps.created_at")
+        model_rows = _query_timeline_model_rows(
+            cur, where_clause, params, model_legacy_where
+        )
 
     daily_map = {}
     day_sessions = {}
     hour_cache = {}
+    hour_dt_cache = {}
+    day_sample_dt = {}
 
     for r in rows:
         hour_key = r["hour_key"]
@@ -1553,10 +1599,9 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
         cached_day = hour_cache.get(hour_key)
         if cached_day is None:
             try:
-                dt = datetime.fromisoformat(hour_key + ":00:00+00:00").astimezone(
-                    target_tz
-                )
-                cached_day = dt.strftime("%Y-%m-%d")
+                utc_dt = datetime.fromisoformat(hour_key + ":00:00+00:00")
+                hour_dt_cache[hour_key] = utc_dt
+                cached_day = utc_dt.astimezone(target_tz).strftime("%Y-%m-%d")
                 hour_cache[hour_key] = cached_day
             except (ValueError, TypeError):
                 continue
@@ -1575,8 +1620,14 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                 "projects": {},
                 "models": {},
                 "model_costs": {},
+                "has_model_rows": False,
+                "gemini_cost": 0.0,
+                "threep_cost": 0.0,
+                "gemini_quota_pct": 0.0,
+                "threep_quota_pct": 0.0,
             }
             day_sessions[day_str] = set()
+            day_sample_dt[day_str] = hour_dt_cache[hour_key]
 
         daily_map[day_str]["steps"] += step_cnt
         daily_map[day_str]["tokens"] += tokens
@@ -1591,31 +1642,77 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
             daily_map[day_str]["projects"].get(proj, 0) + tokens
         )
 
-    if is_project_filtered:
-        for r in model_rows:
-            hour_key = r["hour_key"]
-            cached_day = hour_cache.get(hour_key)
-            if cached_day is None:
-                try:
-                    dt = datetime.fromisoformat(hour_key + ":00:00+00:00").astimezone(
-                        target_tz
-                    )
-                    cached_day = dt.strftime("%Y-%m-%d")
-                    hour_cache[hour_key] = cached_day
-                except (ValueError, TypeError):
-                    continue
-            day_str = cached_day
-            if day_str not in daily_map:
+    for r in model_rows:
+        hour_key = r["hour_key"]
+        cached_day = hour_cache.get(hour_key)
+        if cached_day is None:
+            try:
+                utc_dt = datetime.fromisoformat(hour_key + ":00:00+00:00")
+                hour_dt_cache[hour_key] = utc_dt
+                cached_day = utc_dt.astimezone(target_tz).strftime("%Y-%m-%d")
+                hour_cache[hour_key] = cached_day
+            except (ValueError, TypeError):
                 continue
+        day_str = cached_day
+        if day_str not in daily_map:
+            continue
 
-            family = get_model_family(r["resolved_model"])
-            tokens = r["tokens"] or 0
-            cost = r["cost"] or 0.0
-            daily_map[day_str]["models"][family] = (
-                daily_map[day_str]["models"].get(family, 0) + tokens
+        resolved_model = r["resolved_model"]
+        tokens = r["tokens"] or 0
+        cost = float(r["cost"] or 0.0)
+        utc_dt = hour_dt_cache.get(hour_key)
+        if utc_dt is None:
+            continue
+
+        dm = daily_map[day_str]
+        dm["has_model_rows"] = True
+        if is_3p_pricing_key(get_pricing_key(resolved_model)):
+            cap = get_capacity_for_timestamp(threep_cycles, utc_dt, fallback_threep_cap)
+            dm["threep_cost"] += cost
+            if cap > 0:
+                dm["threep_quota_pct"] += (cost / cap) * 100.0
+        else:
+            cap = get_capacity_for_timestamp(gemini_cycles, utc_dt, fallback_gemini_cap)
+            dm["gemini_cost"] += cost
+            if cap > 0:
+                dm["gemini_quota_pct"] += (cost / cap) * 100.0
+
+        if is_project_filtered:
+            family = get_model_family(resolved_model)
+            dm["models"][family] = dm["models"].get(family, 0) + tokens
+            dm["model_costs"][family] = dm["model_costs"].get(family, 0.0) + cost
+
+    for day_str, dm in daily_map.items():
+        sample_dt = day_sample_dt.get(day_str)
+        base_g_cap = (
+            get_capacity_for_timestamp(gemini_cycles, sample_dt, fallback_gemini_cap)
+            if sample_dt is not None
+            else fallback_gemini_cap
+        )
+        base_t_cap = (
+            get_capacity_for_timestamp(threep_cycles, sample_dt, fallback_threep_cap)
+            if sample_dt is not None
+            else fallback_threep_cap
+        )
+        if not dm["has_model_rows"]:
+            dm["gemini_cost"] = dm["cost"]
+            dm["threep_cost"] = 0.0
+            dm["gemini_quota_pct"] = (
+                (dm["cost"] / base_g_cap) * 100.0 if base_g_cap > 0 else 0.0
             )
-            daily_map[day_str]["model_costs"][family] = (
-                daily_map[day_str]["model_costs"].get(family, 0.0) + cost
+            dm["threep_quota_pct"] = 0.0
+            dm["gemini_weekly_capacity"] = base_g_cap
+            dm["threep_weekly_capacity"] = base_t_cap
+        else:
+            dm["gemini_weekly_capacity"] = (
+                dm["gemini_cost"] / (dm["gemini_quota_pct"] / 100.0)
+                if dm["gemini_cost"] > 0 and dm["gemini_quota_pct"] > 0
+                else base_g_cap
+            )
+            dm["threep_weekly_capacity"] = (
+                dm["threep_cost"] / (dm["threep_quota_pct"] / 100.0)
+                if dm["threep_cost"] > 0 and dm["threep_quota_pct"] > 0
+                else base_t_cap
             )
 
     for day_str, s_set in day_sessions.items():
@@ -1690,6 +1787,12 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                             projects=item["projects"],
                             models=item["models"],
                             model_costs=item["model_costs"],
+                            gemini_cost=item["gemini_cost"],
+                            threep_cost=item["threep_cost"],
+                            gemini_quota_pct=item["gemini_quota_pct"],
+                            threep_quota_pct=item["threep_quota_pct"],
+                            gemini_weekly_capacity=item["gemini_weekly_capacity"],
+                            threep_weekly_capacity=item["threep_weekly_capacity"],
                         )
                     )
                 else:
@@ -1718,6 +1821,12 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                         projects=item["projects"],
                         models=item["models"],
                         model_costs=item["model_costs"],
+                        gemini_cost=item["gemini_cost"],
+                        threep_cost=item["threep_cost"],
+                        gemini_quota_pct=item["gemini_quota_pct"],
+                        threep_quota_pct=item["threep_quota_pct"],
+                        gemini_weekly_capacity=item["gemini_weekly_capacity"],
+                        threep_weekly_capacity=item["threep_weekly_capacity"],
                     )
                 )
             else:

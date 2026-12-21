@@ -53,6 +53,8 @@ __all__ = [
     "RESET_TIME_SHIFT_THRESHOLD_SECONDS",
     "detect_quota_reset_event",
     "calibrate_capacity",
+    "compute_weekly_cycle_capacities",
+    "get_capacity_for_timestamp",
     "sync_and_get_quota_state",
     "calculate_quota_metrics",
     "calculate_quota_pacing",
@@ -766,6 +768,199 @@ def calibrate_capacity(
     calibrated = max(min_cap, min(max_cap, calibrated))
 
     return round(calibrated, 2)
+
+
+_RESET_DEDUP_WINDOW_SECONDS: float = 2 * 3600.0
+
+
+def compute_weekly_cycle_capacities(
+    conn: sqlite3.Connection | None,
+    bucket_id: str,
+    quota_state: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Returns chronological weekly cycle capacity windows for ``bucket_id``.
+
+    Closed historical cycles are derived from ``quota_reset_events`` using
+    ``sum(billed_cost) / (start_remaining_fraction - old_remaining_fraction)``.
+    Duplicate detections of the same reset (same non-empty ``new_reset_time`` or
+    within 2 hours) are collapsed so they never create bogus micro-cycles.
+    The active cycle (from the latest reset onward) uses the live
+    ``calibrated_capacity`` stored in ``quota_state``.
+    """
+    if conn is None:
+        return []
+
+    bid = (bucket_id or "").strip().lower().replace("_", "-")
+    is_3p = "3p" in bid or "claude" in bid or "gpt" in bid
+    min_cap, max_cap = get_capacity_bounds(bid)
+
+    try:
+        raw_rows = conn.execute(
+            """
+            SELECT reset_at, old_remaining_fraction, new_remaining_fraction,
+                   old_reset_time, new_reset_time, event_type
+            FROM quota_reset_events
+            WHERE LOWER(REPLACE(bucket_id, '_', '-')) = ?
+              AND event_type IN ('scheduled', 'early_reset')
+            ORDER BY reset_at ASC
+            """,
+            (bid,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        raw_rows = []
+
+    dedup: list[dict[str, Any]] = []
+    for row in raw_rows:
+        if isinstance(row, sqlite3.Row) or hasattr(row, "keys"):
+            reset_at = row["reset_at"]
+            old_rem = row["old_remaining_fraction"]
+            new_rem = row["new_remaining_fraction"]
+            old_rt = row["old_reset_time"]
+            new_rt = row["new_reset_time"]
+        else:
+            reset_at, old_rem, new_rem, old_rt, new_rt = row[:5]
+
+        dt = _to_utc_datetime(reset_at)
+        if dt is None:
+            continue
+
+        entry = {
+            "reset_dt": dt,
+            "old_remaining": float(old_rem) if old_rem is not None else 1.0,
+            "new_remaining": float(new_rem) if new_rem is not None else 1.0,
+            "old_reset_time": str(old_rt or "").strip(),
+            "new_reset_time": str(new_rt or "").strip(),
+        }
+
+        if dedup:
+            prev = dedup[-1]
+            same_new_rt = bool(
+                entry["new_reset_time"]
+                and prev["new_reset_time"]
+                and entry["new_reset_time"] == prev["new_reset_time"]
+            )
+            close_in_time = (
+                abs((dt - prev["reset_dt"]).total_seconds())
+                < _RESET_DEDUP_WINDOW_SECONDS
+            )
+            if same_new_rt or close_in_time:
+                dedup[-1] = entry
+                continue
+
+        dedup.append(entry)
+
+    cycles: list[dict[str, Any]] = []
+    for idx, ev in enumerate(dedup):
+        end_dt = ev["reset_dt"]
+        if idx == 0:
+            old_rt_dt = _to_utc_datetime(ev["old_reset_time"])
+            if old_rt_dt is not None and (old_rt_dt - timedelta(days=7)) < end_dt:
+                start_dt = old_rt_dt - timedelta(days=7)
+            else:
+                start_dt = end_dt - timedelta(days=7)
+            start_rem = 1.0
+        else:
+            start_dt = dedup[idx - 1]["reset_dt"]
+            start_rem = dedup[idx - 1]["new_remaining"]
+
+        if end_dt <= start_dt:
+            continue
+
+        end_rem = ev["old_remaining"]
+        used_fraction = max(0.0, start_rem - end_rem)
+        if used_fraction < (MIN_USED_FRACTION - 1e-9):
+            continue
+
+        cost = _sum_window_billed_cost(conn, start_dt, end_dt, is_3p)
+        if cost is None or cost < 0.50:
+            continue
+
+        raw_cap = cost / used_fraction
+        if not math.isfinite(raw_cap) or raw_cap <= 0:
+            continue
+
+        clamped_cap = round(max(min_cap, min(max_cap, raw_cap)), 2)
+        cycles.append(
+            {
+                "start": start_dt,
+                "end": end_dt,
+                "capacity": clamped_cap,
+                "is_active": False,
+            }
+        )
+
+    qs_rows = quota_state
+    if qs_rows is None:
+        try:
+            qs_rows = get_quota_state(conn)
+        except Exception:
+            qs_rows = []
+
+    qs_entry = None
+    for row in qs_rows or []:
+        row_bid = (
+            str(row.get("bucket_id") or row.get("bucketId") or "")
+            .strip()
+            .lower()
+            .replace("_", "-")
+        )
+        if row_bid == bid:
+            qs_entry = row
+            break
+
+    active_cap = _get_default_capacity(bid)
+    if qs_entry is not None:
+        raw_active = qs_entry.get("calibrated_capacity")
+        try:
+            cand = float(raw_active) if raw_active is not None else 0.0
+            if math.isfinite(cand) and cand > 0:
+                active_cap = cand
+        except (ValueError, TypeError):
+            pass
+    active_cap = round(max(min_cap, min(max_cap, active_cap)), 2)
+
+    active_start: datetime | None = None
+    if dedup:
+        active_start = dedup[-1]["reset_dt"]
+    elif qs_entry is not None:
+        rt_dt = _to_utc_datetime(qs_entry.get("reset_time"))
+        if rt_dt is not None:
+            active_start = rt_dt - timedelta(days=7)
+
+    if active_start is not None:
+        cycles.append(
+            {
+                "start": active_start,
+                "end": None,
+                "capacity": active_cap,
+                "is_active": True,
+            }
+        )
+
+    return cycles
+
+
+def get_capacity_for_timestamp(
+    cycles: list[dict[str, Any]],
+    dt_utc: datetime,
+    fallback: float,
+) -> float:
+    """Resolves the weekly capacity in effect at ``dt_utc`` from cycle records."""
+    if not cycles:
+        return fallback
+    for c in cycles:
+        start = c.get("start")
+        end = c.get("end")
+        if start is None:
+            continue
+        if end is None:
+            if dt_utc >= start:
+                return float(c["capacity"])
+        elif start <= dt_utc < end:
+            return float(c["capacity"])
+    # Before the earliest recorded cycle: use the earliest measured cycle
+    # rather than distorting history with a newer active cycle's capacity.
+    return float(cycles[0]["capacity"])
 
 
 def _quota_rows_differ(

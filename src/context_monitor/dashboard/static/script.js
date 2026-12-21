@@ -122,21 +122,68 @@
     let allMcpData = [];
     let currentTimelineDays = 'cycle';
     let currentWeeklyQuotaCapacity = 672.0;
+    let current3pWeeklyQuotaCapacity = 232.0;
 
     function updateWeeklyQuotaCapacity(quota) {
       if (!quota) return;
       const buckets = quota.buckets || quota;
+      let changed = false;
       const geminiWeeklyBucket = buckets['gemini-weekly'] || quota['gemini-weekly'] || quota.gemini_weekly;
       const weeklyCalibratedCapacity = geminiWeeklyBucket?.calibrated_capacity || quota.calibrated_weekly_capacity;
       if (Number(weeklyCalibratedCapacity) > 0) {
         const newCap = Number(weeklyCalibratedCapacity);
         if (newCap !== currentWeeklyQuotaCapacity) {
           currentWeeklyQuotaCapacity = newCap;
-          if (typeof timelineChart !== 'undefined' && timelineChart) {
-            timelineChart.update('none');
-          }
+          changed = true;
         }
       }
+      const threepWeeklyBucket = buckets['3p-weekly'] || quota['3p-weekly'] || quota.threep_weekly;
+      const threepCalibratedCapacity = threepWeeklyBucket?.calibrated_capacity;
+      if (Number(threepCalibratedCapacity) > 0) {
+        const new3pCap = Number(threepCalibratedCapacity);
+        if (new3pCap !== current3pWeeklyQuotaCapacity) {
+          current3pWeeklyQuotaCapacity = new3pCap;
+          changed = true;
+        }
+      }
+      if (changed && typeof timelineChart !== 'undefined' && timelineChart) {
+        timelineChart.update('none');
+      }
+    }
+
+    function formatDayQuotaPctLabel(item, fallbackCost) {
+      const gPct = item?.gemini_quota_pct;
+      const tPct = item?.threep_quota_pct;
+      if (typeof gPct === 'number' && Number.isFinite(gPct) && typeof tPct === 'number' && Number.isFinite(tPct)) {
+        const gCost = Number(item?.gemini_cost || 0);
+        const tCost = Number(item?.threep_cost || 0);
+        if (tCost > 0 && gCost > 0) {
+          return `${gPct.toFixed(2)}% Gemini wk · ${tPct.toFixed(2)}% 3P wk`;
+        }
+        if (tCost > 0 && gCost === 0) {
+          return `${tPct.toFixed(2)}% of 3P weekly quota`;
+        }
+        return `${gPct.toFixed(2)}% of weekly quota`;
+      }
+      const cap = Number(item?.gemini_weekly_capacity) > 0
+        ? Number(item.gemini_weekly_capacity)
+        : currentWeeklyQuotaCapacity;
+      const pct = cap > 0 ? ((Number(fallbackCost || 0) / cap) * 100).toFixed(2) : '0.00';
+      return `${pct}% of weekly quota`;
+    }
+
+    function formatSegmentQuotaPctLabel(item, datasetLabel, segCost, isProjectFiltered) {
+      const labelStr = String(datasetLabel || '');
+      const is3p = Boolean(
+        isProjectFiltered
+        && !/other models/i.test(labelStr)
+        && /claude|gpt|\bo[134]\b|anthropic|openai/i.test(labelStr)
+      );
+      const cap = is3p
+        ? (Number(item?.threep_weekly_capacity) > 0 ? Number(item.threep_weekly_capacity) : current3pWeeklyQuotaCapacity)
+        : (Number(item?.gemini_weekly_capacity) > 0 ? Number(item.gemini_weekly_capacity) : currentWeeklyQuotaCapacity);
+      const pct = cap > 0 ? ((Number(segCost || 0) / cap) * 100).toFixed(2) : '0.00';
+      return `${pct}% ${is3p ? '3P wk quota' : 'wk quota'}`;
     }
     if (typeof STATIC_DATA !== 'undefined' && STATIC_DATA && STATIC_DATA.quota) {
       updateWeeklyQuotaCapacity(STATIC_DATA.quota);
@@ -2890,8 +2937,7 @@
                     if (isFuture) return `Est. API Value: Upcoming${suffix}`;
                     const val = Number(ctx.raw || 0);
                     const costFormatted = val.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
-                    const pct = currentWeeklyQuotaCapacity > 0 ? ((val / currentWeeklyQuotaCapacity) * 100).toFixed(2) : '0.00';
-                    return `Est. API Value: $${costFormatted} (${pct}% of weekly quota)${suffix}`;
+                    return `Est. API Value: $${costFormatted} (${formatDayQuotaPctLabel(item, val)})${suffix}`;
                   }
                   if (ctx.dataset.label === 'Sessions') {
                     if (isFuture) return `Sessions: Upcoming${suffix}`;
@@ -2908,19 +2954,18 @@
                     const segCost = hasExactModelCosts
                       ? Number(ctx.dataset._dailyCosts[ctx.dataIndex] || 0)
                       : (dayTotal > 0 ? dayCost * (ctx.raw / dayTotal) : 0);
-                    const segQuotaPct = currentWeeklyQuotaCapacity > 0 ? ((segCost / currentWeeklyQuotaCapacity) * 100).toFixed(2) : '0.00';
+                    const segQuotaLabel = formatSegmentQuotaPctLabel(item, ctx.dataset.label, segCost, isProjectFiltered);
                     if (isProjectFiltered) {
                       const segCostFormatted = segCost.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
-                      return `${ctx.dataset.label}: ${formatTokens(ctx.raw)} (${pct}% · $${segCostFormatted} · ${segQuotaPct}% wk quota)${suffix}`;
+                      return `${ctx.dataset.label}: ${formatTokens(ctx.raw)} (${pct}% · $${segCostFormatted} · ${segQuotaLabel})${suffix}`;
                     }
-                    return `${ctx.dataset.label}: ${formatTokens(ctx.raw)} (${pct}% · ${segQuotaPct}% wk quota)${suffix}`;
+                    return `${ctx.dataset.label}: ${formatTokens(ctx.raw)} (${pct}% · ${segQuotaLabel})${suffix}`;
                   }
                   if (isFuture) {
                     return `${ctx.dataset.label || 'API Tokens'}: Upcoming in cycle · 0 tokens${suffix}`;
                   }
                   const dayCost = data[ctx.dataIndex]?.cost || 0;
-                  const dayQuotaPct = currentWeeklyQuotaCapacity > 0 ? ((dayCost / currentWeeklyQuotaCapacity) * 100).toFixed(2) : '0.00';
-                  return `${ctx.dataset.label || 'API Tokens'}: ${formatTokens(ctx.raw)} (${dayQuotaPct}% of weekly quota)${suffix}`;
+                  return `${ctx.dataset.label || 'API Tokens'}: ${formatTokens(ctx.raw)} (${formatDayQuotaPctLabel(item, dayCost)})${suffix}`;
                 },
                 footer: (items) => {
                   const idx = items[0]?.dataIndex;
@@ -2939,8 +2984,7 @@
                   } else if (hasStackedBars) {
                     const dayTokens = item.tokens || 0;
                     const dayCost = item.cost || 0;
-                    const dayQuotaPct = currentWeeklyQuotaCapacity > 0 ? ((dayCost / currentWeeklyQuotaCapacity) * 100).toFixed(2) : '0.00';
-                    footerParts.push(`Total API Tokens: ${formatTokens(dayTokens)} (${dayQuotaPct}% of weekly quota)${suffix}`);
+                    footerParts.push(`Total API Tokens: ${formatTokens(dayTokens)} (${formatDayQuotaPctLabel(item, dayCost)})${suffix}`);
                   }
                   if ((item.billed_input_tokens || 0) > 0) {
                     const hitRate = Number(item.cache_hit_rate || 0).toFixed(1);

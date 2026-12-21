@@ -9229,6 +9229,159 @@ def test_session_details_fleet_uses_post_checkpoint_native_active_tokens(tmp_pat
     assert child_node["total_tokens"] == 150000
 
 
+def test_timeline_per_cycle_and_per_bucket_quota_pct(tmp_path: Path):
+    """Timeline uses historical cycle capacity and separates Gemini vs 3P weekly quota."""
+    import json
+    import shutil
+    import subprocess
+    from context_monitor.db import get_db_connection, init_db, upsert_quota_state
+
+    db_file = tmp_path / "timeline_quota.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, title, project, model_name) VALUES ('c-gem', 'G', 'proj-a', 'Gemini 4 Neon (High)')"
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, title, project, model_name) VALUES ('c-3p', 'C', 'proj-a', 'Claude Opus 5.5 (High)')"
+        )
+        conn.executemany(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, created_at, source, step_type,
+                model_name, billed_cost, billed_input_tokens, billed_output_tokens
+            ) VALUES (?, ?, ?, 'assistant', 'PLANNER_RESPONSE', ?, ?, 1000, 500)
+            """,
+            [
+                # Historical Gemini cycle (2026-12-05 -> 2026-12-12, old_rem=0.0 -> cap=$2000):
+                # 2026-12-11 has $332 Gemini => 16.60% (NOT $332/$560 = 59.29%)
+                ("c-gem", 1, "2026-12-10T18:00:00Z", "Gemini 4 Neon (High)", 1668.0),
+                ("c-gem", 2, "2026-12-11T18:00:00Z", "Gemini 4 Neon (High)", 332.0),
+                # Historical 3P cycle (2026-12-05 -> 2026-12-12, old_rem=0.50 -> cap=$200):
+                # 2026-12-09 has $100 Gemini (5.00%) + $40 3P (20.00%)
+                ("c-gem", 3, "2026-12-09T18:00:00Z", "Gemini 4 Neon (High)", 0.0),
+                ("c-3p", 1, "2026-12-09T18:00:00Z", "Claude Opus 5.5 (High)", 100.0),
+                # Active Gemini cycle (after 2026-12-12, calibrated_capacity=$560)
+                ("c-gem", 4, "2026-12-14T18:00:00Z", "Gemini Neon (High)", 56.0),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO quota_reset_events (
+                bucket_id, group_name, window, event_type, reset_at, detected_at,
+                old_remaining_fraction, new_remaining_fraction, delta_fraction,
+                old_reset_time, new_reset_time, source
+            ) VALUES (?, ?, 'weekly', 'scheduled', ?, ?, ?, 1.0, ?, ?, '', 'python')
+            """,
+            [
+                (
+                    "gemini-weekly",
+                    "Gemini Models",
+                    "2026-12-12T22:00:00Z",
+                    "2026-12-12T22:00:00Z",
+                    0.0,
+                    1.0,
+                    "2026-12-12T22:00:00Z",
+                ),
+                (
+                    "3p-weekly",
+                    "Claude and GPT models",
+                    "2026-12-12T04:00:00Z",
+                    "2026-12-12T04:00:00Z",
+                    0.5,
+                    0.5,
+                    "2026-12-12T04:00:00Z",
+                ),
+            ],
+        )
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.90,
+                    "reset_time": "2026-12-19T22:00:00Z",
+                    "calibrated_capacity": 560.0,
+                    "fetched_at": "2026-12-14T18:00:00Z",
+                },
+                {
+                    "bucket_id": "3p-weekly",
+                    "group_name": "Claude and GPT models",
+                    "window": "weekly",
+                    "remaining_fraction": 1.0,
+                    "reset_time": "2026-12-19T04:00:00Z",
+                    "calibrated_capacity": 240.0,
+                    "fetched_at": "2026-12-14T18:00:00Z",
+                },
+            ],
+        )
+        conn.commit()
+
+        timeline = api_routes.query_timeline_data(conn, days=None, tz="UTC")
+        by_day = {item["day"]: item for item in timeline}
+
+        assert by_day["2026-12-11"]["gemini_weekly_capacity"] == 2000.0
+        assert by_day["2026-12-11"]["gemini_quota_pct"] == 16.6
+        assert by_day["2026-12-11"]["threep_quota_pct"] == 0.0
+
+        assert by_day["2026-12-09"]["threep_cost"] == 100.0
+        assert by_day["2026-12-09"]["threep_weekly_capacity"] == 200.0
+        assert by_day["2026-12-09"]["threep_quota_pct"] == 50.0
+
+        assert by_day["2026-12-14"]["gemini_weekly_capacity"] == 560.0
+        assert by_day["2026-12-14"]["gemini_quota_pct"] == 10.0
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    js_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "context_monitor"
+        / "dashboard"
+        / "static"
+        / "script.js"
+    )
+    js_code = js_path.read_text(encoding="utf-8")
+    harness = f"""
+    const jsCode = {json.dumps(js_code)};
+    const mockDocument = {{
+      getElementById: () => ({{ getContext: () => ({{}}), addEventListener: () => {{}}, classList: {{ add: () => {{}}, remove: () => {{}}, toggle: () => {{}}, contains: () => false }} }}),
+      querySelectorAll: () => [],
+      addEventListener: () => {{}},
+      body: {{ classList: {{ contains: () => false, add: () => {{}}, remove: () => {{}} }} }}
+    }};
+    const mockWindow = {{
+      location: {{ search: '', href: 'http://localhost/', pathname: '/', hash: '' }},
+      history: {{ pushState: () => {{}} }},
+      addEventListener: () => {{}}
+    }};
+    const mockChart = Object.assign(function() {{}}, {{ register: () => {{}}, defaults: {{}} }});
+    const fn = new Function('window', 'document', 'Chart', 'lucide', 'fetch', `
+      ${{jsCode}}
+      return {{ formatDayQuotaPctLabel, formatSegmentQuotaPctLabel }};
+    `);
+    const api = fn(mockWindow, mockDocument, mockChart, {{ createIcons: () => {{}} }}, () => Promise.resolve({{}}));
+    console.log(JSON.stringify({{
+      gemOnly: api.formatDayQuotaPctLabel({{ gemini_cost: 332, threep_cost: 0, gemini_quota_pct: 16.6, threep_quota_pct: 0, gemini_weekly_capacity: 2000 }}, 332),
+      mixed: api.formatDayQuotaPctLabel({{ gemini_cost: 423.54, threep_cost: 5.63, gemini_quota_pct: 21.11, threep_quota_pct: 2.83 }}, 429.17),
+      only3p: api.formatDayQuotaPctLabel({{ gemini_cost: 0, threep_cost: 100, gemini_quota_pct: 0, threep_quota_pct: 50.0 }}, 100),
+      seg3p: api.formatSegmentQuotaPctLabel({{ gemini_weekly_capacity: 2000, threep_weekly_capacity: 200 }}, 'Claude Opus 5.5', 40, true),
+      segGem: api.formatSegmentQuotaPctLabel({{ gemini_weekly_capacity: 2000, threep_weekly_capacity: 200 }}, 'Gemini 4 Neon', 200, true),
+    }}));
+    """
+    proc = subprocess.run([node, "-e", harness], capture_output=True, text=True, check=True)
+    out = json.loads(proc.stdout.strip())
+    assert out["gemOnly"] == "16.60% of weekly quota"
+    assert out["mixed"] == "21.11% Gemini wk · 2.83% 3P wk"
+    assert out["only3p"] == "50.00% of 3P weekly quota"
+    assert out["seg3p"] == "20.00% 3P wk quota"
+    assert out["segGem"] == "10.00% wk quota"
+
+
 
 
 

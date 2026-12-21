@@ -3170,3 +3170,120 @@ def test_calibration_spike_guards_fallback_and_rollup_haiku(
         assert p3["billed_tph"] > 0.0
         assert pg["billed_tph"] == 0.0
 
+
+def test_compute_weekly_cycle_capacities_historical_and_dedup(tmp_path: Path):
+    """Historical cycles compute realized capacity and dedup duplicate reset rows."""
+    from context_monitor.quota import (
+        compute_weekly_cycle_capacities,
+        get_capacity_for_timestamp,
+    )
+
+    db_file = tmp_path / "cycle_caps.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute("INSERT INTO conversations (id, title) VALUES ('c1', 'Conv')")
+        conn.executemany(
+            """
+            INSERT INTO steps (conversation_id, step_index, created_at, model_name, billed_cost)
+            VALUES ('c1', ?, ?, ?, ?)
+            """,
+            [
+                # Cycle 1 (2026-12-01 -> 2026-12-05T22:11Z, old_rem=0.50 -> used=0.50): $1000 => $2000 cap
+                (1, "2026-12-03T12:00:00Z", "Gemini 4 Neon (High)", 1000.0),
+                # Cycle 2 (2026-12-05T22:11Z -> 2026-12-12T21:51Z, start=1.0, end=0.20 -> used=0.80): $1600 => $2000 cap
+                (2, "2026-12-08T12:00:00Z", "Gemini 4 Neon (High)", 1600.0),
+                # Active cycle (after 2026-12-12T21:51Z): uses quota_state.calibrated_capacity ($560)
+                (3, "2026-12-15T12:00:00Z", "Gemini Neon (High)", 100.0),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO quota_reset_events (
+                bucket_id, group_name, window, event_type, reset_at, detected_at,
+                old_remaining_fraction, new_remaining_fraction, delta_fraction,
+                old_reset_time, new_reset_time, source
+            ) VALUES (?, 'Gemini', 'weekly', ?, ?, ?, ?, ?, ?, ?, ?, 'python')
+            """,
+            [
+                # Duplicate pair sharing the same new_reset_time within 20 minutes
+                (
+                    "gemini-weekly",
+                    "early_reset",
+                    "2026-12-05T21:51:22Z",
+                    "2026-12-05T21:51:22Z",
+                    0.50,
+                    1.0,
+                    0.50,
+                    "2026-12-08T12:00:00Z",
+                    "2026-12-12T21:51:22Z",
+                ),
+                (
+                    "gemini-weekly",
+                    "early_reset",
+                    "2026-12-05T22:11:14Z",
+                    "2026-12-05T22:11:14Z",
+                    0.50,
+                    1.0,
+                    0.50,
+                    "2026-12-08T12:00:00Z",
+                    "2026-12-12T21:51:22Z",
+                ),
+                (
+                    "gemini-weekly",
+                    "scheduled",
+                    "2026-12-12T21:51:22Z",
+                    "2026-12-12T21:51:22Z",
+                    0.20,
+                    1.0,
+                    0.80,
+                    "2026-12-12T21:51:22Z",
+                    "2026-12-19T21:51:22Z",
+                ),
+            ],
+        )
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini",
+                    "window": "weekly",
+                    "remaining_fraction": 0.85,
+                    "reset_time": "2026-12-19T21:51:22Z",
+                    "calibrated_capacity": 560.0,
+                    "fetched_at": "2026-12-15T12:00:00Z",
+                }
+            ],
+        )
+        conn.commit()
+
+        cycles = compute_weekly_cycle_capacities(conn, "gemini-weekly")
+        assert len(cycles) == 3
+        assert cycles[0]["capacity"] == 2000.0
+        assert cycles[0]["is_active"] is False
+        assert cycles[1]["capacity"] == 2000.0
+        assert cycles[1]["is_active"] is False
+        assert cycles[2]["capacity"] == 560.0
+        assert cycles[2]["is_active"] is True
+
+        # Pre-history timestamp falls back to earliest measured cycle (not active $560)
+        assert (
+            get_capacity_for_timestamp(
+                cycles, datetime(2026, 11, 1, tzinfo=timezone.utc), 560.0
+            )
+            == 2000.0
+        )
+        assert (
+            get_capacity_for_timestamp(
+                cycles, datetime(2026, 12, 8, 12, tzinfo=timezone.utc), 560.0
+            )
+            == 2000.0
+        )
+        assert (
+            get_capacity_for_timestamp(
+                cycles, datetime(2026, 12, 15, 12, tzinfo=timezone.utc), 560.0
+            )
+            == 560.0
+        )
+
+
