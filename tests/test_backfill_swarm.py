@@ -526,6 +526,7 @@ def test_backfill_conversation_id_include_children(tmp_path: Path):
             conversation_id=coord_id,
             include_children=True,
             db_path=db_file,
+            conversations_dir=tmp_path / "conversations",
         )
 
     with get_db_connection(db_file) as conn:
