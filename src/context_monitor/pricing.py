@@ -507,7 +507,10 @@ def _parse_iso_ts(ts: str | None) -> datetime | None:
 
 
 def recompute_step_costs(
-    steps: list[dict], active_model: str
+    steps: list[dict],
+    active_model: str,
+    *,
+    fork_step_index: int | None = None,
 ) -> dict[str, float | int]:
     """
     Recalculates billed cost, input/output tokens, cache read tokens, cache savings,
@@ -515,8 +518,12 @@ def recompute_step_costs(
     Uses native transcript token counts (input_tokens, cache_read_tokens, output_tokens)
     when present, falling back to cumulative context estimation with implicit KV prefix
     caching for models with cached-input pricing.
-    Mutates each step dict with billed_cost, billed_input_tokens, billed_output_tokens,
-    cache_read_tokens, and cache_savings_cost.
+    When fork_step_index is provided, inherited steps (step_index <= fork_step_index)
+    still advance live running context for continuity but are excluded from billing,
+    token totals, cache stats, and compaction metrics. Original native cache_read_tokens
+    are preserved in _native_cache_read_tokens so repeated calls remain idempotent.
+    Mutates each step dict with is_inherited, billed_cost, billed_input_tokens,
+    billed_output_tokens, cache_read_tokens, and cache_savings_cost.
     """
     total_billed_cost = 0.0
     total_billed_input_tokens = 0
@@ -532,6 +539,12 @@ def recompute_step_costs(
     prev_planner_dt: datetime | None = None
 
     for s in steps:
+        step_idx = s.get("step_index")
+        is_inherited = (
+            fork_step_index is not None
+            and step_idx is not None
+            and int(step_idx) <= fork_step_index
+        )
         m_name = s.get("model_name") or active_model
         s_type = s.get("step_type")
         tokens = s.get("est_tokens", 0)
@@ -544,9 +557,10 @@ def recompute_step_costs(
         step_cache_savings = 0.0
 
         if s_type == "CHECKPOINT":
-            compaction_count += 1
-            if running_ctx > tokens:
-                pruned_tokens += running_ctx - tokens
+            if not is_inherited:
+                compaction_count += 1
+                if running_ctx > tokens:
+                    pruned_tokens += running_ctx - tokens
             running_ctx = tokens
             current_ephemeral = 0
             prev_cached_ctx = 0
@@ -559,26 +573,32 @@ def recompute_step_costs(
             raw_out = s.get("output_tokens")
 
             if raw_in is not None and raw_out is not None:
+                raw_cached = s.setdefault(
+                    "_native_cache_read_tokens", s.get("cache_read_tokens")
+                )
                 uncached_in = max(0, int(raw_in))
-                cached_in = max(0, int(s.get("cache_read_tokens") or 0))
+                cached_in = max(0, int(raw_cached or 0))
                 out_tok = max(0, int(raw_out))
                 total_in = uncached_in + cached_in
-                (
-                    step_cost,
-                    step_in_tokens,
-                    step_out_tokens,
-                    step_cached_tokens,
-                    step_cache_savings,
-                ) = calculate_step_cost_breakdown(
-                    total_in,
-                    0,
-                    out_tok,
-                    m_name,
-                    cached_tokens=cached_in,
-                    created_at=created_at,
-                )
+                if not is_inherited:
+                    (
+                        step_cost,
+                        step_in_tokens,
+                        step_out_tokens,
+                        step_cached_tokens,
+                        step_cache_savings,
+                    ) = calculate_step_cost_breakdown(
+                        total_in,
+                        0,
+                        out_tok,
+                        m_name,
+                        cached_tokens=cached_in,
+                        created_at=created_at,
+                    )
                 if total_in > 0 or out_tok > 0:
                     running_ctx = total_in + out_tok
+            elif is_inherited:
+                running_ctx += tokens
             else:
                 cache_warm = (
                     cur_pkey in CACHED_INPUT_PRICING
@@ -606,11 +626,12 @@ def recompute_step_costs(
                 )
                 running_ctx += tokens
 
-            total_billed_cost += step_cost
-            total_billed_input_tokens += step_in_tokens
-            total_billed_output_tokens += step_out_tokens
-            total_cache_read_tokens += step_cached_tokens
-            total_cache_savings_cost += step_cache_savings
+            if not is_inherited:
+                total_billed_cost += step_cost
+                total_billed_input_tokens += step_in_tokens
+                total_billed_output_tokens += step_out_tokens
+                total_cache_read_tokens += step_cached_tokens
+                total_cache_savings_cost += step_cache_savings
             prev_cached_ctx = running_ctx
             prev_pkey = cur_pkey
             prev_planner_dt = cur_dt
@@ -618,6 +639,7 @@ def recompute_step_costs(
         else:
             running_ctx += tokens
 
+        s["is_inherited"] = 1 if is_inherited else 0
         s["billed_cost"] = step_cost
         s["billed_input_tokens"] = step_in_tokens
         s["billed_output_tokens"] = step_out_tokens
