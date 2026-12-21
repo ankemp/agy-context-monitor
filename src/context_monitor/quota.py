@@ -29,6 +29,7 @@ from context_monitor.db import (
     get_latest_quota_reset,
     get_quota_state,
     insert_quota_reset_events,
+    non_inherited_sql,
     upsert_quota_state,
 )
 from context_monitor.pricing import get_pricing_key, is_3p_pricing_key
@@ -463,6 +464,7 @@ def _sum_window_billed_cost(
             " AND created_at <= ?"
             " AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?"
             " AND replace(created_at, ' ', 'T') <= ?"
+            f"{non_inherited_sql(conn, 'steps')}"
             " GROUP BY model_name"
         )
         params = (idx_start, end_norm, start_norm, end_norm)
@@ -1040,7 +1042,12 @@ def sync_and_get_quota_state(
     db_path = _extract_db_path(conn)
     cache_key = db_path if db_path else f"conn_{id(conn)}"
 
-    cached_rows = get_quota_state(conn)
+    try:
+        cached_rows = get_quota_state(conn)
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return QuotaStateList([])
+        raise
 
     def _check_freshness(rows):
         if not rows:
@@ -1070,7 +1077,12 @@ def sync_and_get_quota_state(
     global _CACHED_LS_CREDS
     with _QUOTA_SYNC_LOCK:
         # Double-check freshness under lock
-        cached_rows = get_quota_state(conn)
+        try:
+            cached_rows = get_quota_state(conn)
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return QuotaStateList([])
+            raise
         if not force_refresh and not recalibrate and _check_freshness(cached_rows):
             return QuotaStateList(cached_rows)
 
@@ -1604,7 +1616,7 @@ def calculate_quota_pacing(
             )
             try:
                 cur = db_conn.execute(
-                    """
+                    f"""
                     SELECT model_name,
                            COALESCE(est_tokens, 0),
                            COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)
@@ -1614,6 +1626,7 @@ def calculate_quota_pacing(
                       AND created_at <= ?
                       AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
                       AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
+                      {non_inherited_sql(db_conn, "steps")}
                     """,
                     (idx_start, idx_end, start_iso, end_iso),
                 )
@@ -2195,7 +2208,7 @@ def get_hourly_activity_profile(
         try:
             cursor = conn.execute(
                 "SELECT substr(created_at, 1, 13) AS hour_key, COUNT(*) AS step_count "
-                "FROM steps WHERE created_at IS NOT NULL AND created_at != '' "
+                f"FROM steps WHERE created_at IS NOT NULL AND created_at != ''{non_inherited_sql(conn, 'steps')} "
                 "GROUP BY hour_key"
             )
             for row in cursor.fetchall():

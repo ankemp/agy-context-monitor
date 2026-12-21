@@ -13,6 +13,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from context_monitor.db import non_inherited_sql
+
 __all__ = [
     "DEFAULT_PEAK_BILLED_TPM",
     "DEFAULT_PEAK_CONTEXT_TPM",
@@ -228,6 +230,7 @@ def query_rolling_velocity(
             pass
 
     # 1. Query live rolling 5m and 60m token metrics from steps (strictly bounded <= iso_now)
+    step_non_inh_sql = non_inherited_sql(conn, "steps")
     rolling_5m_context = 0
     rolling_5m_billed = 0
     rolling_60m_context = 0
@@ -250,6 +253,7 @@ def query_rolling_velocity(
               AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
               AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
               {scope_steps_sql}
+              {step_non_inh_sql}
         """
         params = [iso_5m, iso_5m, idx_start, idx_end, iso_60m, iso_now] + scope_steps_params
         cur = conn.execute(rolling_sql, params)
@@ -293,13 +297,14 @@ def query_rolling_velocity(
     if len(distinct_hours) < 3:
         try:
             cur = conn.execute(
-                """
+                f"""
                 SELECT
                     COALESCE(SUM(est_tokens), 0) AS est_tok,
                     COALESCE(SUM(COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)), 0) AS bld_tok
                 FROM steps
                 WHERE created_at IS NOT NULL AND created_at != ''
                   AND substr(replace(created_at, ' ', 'T'), 1, 13) <= ?
+                  {step_non_inh_sql}
                 GROUP BY substr(replace(created_at, ' ', 'T'), 1, 13)
                 """,
                 (now_hour,),
@@ -393,6 +398,7 @@ def query_rolling_velocity(
                 WHERE created_at IS NOT NULL AND created_at != ''
                   AND substr(replace(created_at, ' ', 'T'), 1, 13) <= ?
                   {scope_steps_sql}
+                  {step_non_inh_sql}
                 GROUP BY hour_key
                 ORDER BY hour_key DESC
                 LIMIT ?

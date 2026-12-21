@@ -34,7 +34,13 @@ _root = Path(__file__).resolve().parent.parent
 if str(_root / "src") not in sys.path:
     sys.path.insert(0, str(_root / "src"))
 
-from context_monitor.db import get_db_connection, DEFAULT_DB_PATH, ensure_rollups_synced  # noqa: E402
+from context_monitor.db import (  # noqa: E402
+    DEFAULT_DB_PATH,
+    ensure_rollups_synced,
+    get_db_connection,
+    has_column,
+    non_inherited_sql,
+)
 from context_monitor.pricing import (  # noqa: E402
     recompute_step_costs,
 )
@@ -93,7 +99,7 @@ def calculate_billed_cost(conn):
     # 2. Check if steps have populated billed_cost
     try:
         row = cur.execute(
-            "SELECT SUM(billed_cost), SUM(billed_input_tokens), SUM(billed_output_tokens) FROM steps"
+            f"SELECT SUM(billed_cost), SUM(billed_input_tokens), SUM(billed_output_tokens) FROM steps WHERE 1=1{non_inherited_sql(cur, 'steps')}"
         ).fetchone()
         if row and row[0] is not None and row[0] > 0:
             return float(row[0] or 0.0), int(row[1] or 0), int(row[2] or 0)
@@ -101,42 +107,56 @@ def calculate_billed_cost(conn):
         pass
 
     # Fallback to accurate multi-turn calculation via shared recompute_step_costs
-    cur.execute("""
-        SELECT s.conversation_id, COALESCE(s.model_name, c.model_name, 'Gemini Flash'), s.step_type, s.est_tokens, s.created_at
+    fork_step_sel = (
+        "c.fork_step_index"
+        if has_column(cur, "conversations", "fork_step_index")
+        else "NULL"
+    )
+    cur.execute(
+        f"""
+        SELECT s.conversation_id, s.step_index, {fork_step_sel},
+               COALESCE(s.model_name, c.model_name, 'Gemini Flash'),
+               s.step_type, s.est_tokens, s.created_at
         FROM steps s
         JOIN conversations c ON s.conversation_id = c.id
         ORDER BY s.conversation_id, s.step_index ASC
-    """)
+    """
+    )
 
     total_cost = 0.0
     total_in = 0
     total_out = 0
     cur_conv = None
+    cur_fork_step = None
     conv_steps: list[dict] = []
 
-    def _flush_conv(batch: list[dict]) -> None:
+    def _flush_conv(batch: list[dict], fork_step_idx) -> None:
         nonlocal total_cost, total_in, total_out
         if not batch:
             return
-        res = recompute_step_costs(batch, batch[-1]["model_name"])
+        res = recompute_step_costs(
+            batch, batch[-1]["model_name"], fork_step_index=fork_step_idx
+        )
         total_cost += float(res["billed_cost"])
         total_in += int(res["billed_input_tokens"])
         total_out += int(res["billed_output_tokens"])
 
-    for cid, model_name, s_type, tokens, created_at in cur.fetchall():
+    for cid, step_idx, fork_step_idx, model_name, s_type, tokens, created_at in cur.fetchall():
         if cid != cur_conv:
-            _flush_conv(conv_steps)
+            _flush_conv(conv_steps, cur_fork_step)
             cur_conv = cid
+            cur_fork_step = fork_step_idx
             conv_steps = []
         conv_steps.append(
             {
+                "step_index": step_idx,
                 "model_name": model_name,
                 "step_type": s_type,
                 "est_tokens": tokens or 0,
                 "created_at": created_at,
             }
         )
-    _flush_conv(conv_steps)
+    _flush_conv(conv_steps, cur_fork_step)
 
     return total_cost, total_in, total_out
 
@@ -240,6 +260,7 @@ def _get_weekly_project_costs(
                       AND substr(replace(s.created_at, ' ', 'T'), 1, 19) >= ?
                       AND substr(replace(s.created_at, ' ', 'T'), 1, 19) <= ?
                       AND NOT {is_3p_step}
+                      {non_inherited_sql(cur, "steps", "s")}
                     GROUP BY project_name
                     """,
                     (
@@ -277,13 +298,16 @@ def _get_weekly_project_costs(
 
 def _get_model_distribution(cur) -> list[tuple[str, dict[str, int]]]:
     """Extracts step count and token distribution by model name, resolving NULL models via conversations."""
-    model_rows = cur.execute("""
+    model_rows = cur.execute(
+        f"""
         SELECT model_name as mname,
                COUNT(*) as step_count,
                SUM(COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)) as tokens
         FROM steps
+        WHERE 1=1{non_inherited_sql(cur, "steps")}
         GROUP BY model_name
-    """).fetchall()
+    """
+    ).fetchall()
 
     model_groups: dict[str, dict[str, int]] = {}
     null_steps = 0
@@ -303,15 +327,17 @@ def _get_model_distribution(cur) -> list[tuple[str, dict[str, int]]]:
 
     if null_steps > 0:
         try:
-            conv_null_rows = cur.execute("""
+            conv_null_rows = cur.execute(
+                f"""
                 SELECT COALESCE(c.model_name, 'Gemini Flash') as cname,
                        COUNT(*) as step_count,
                        SUM(COALESCE(s.billed_input_tokens, 0) + COALESCE(s.billed_output_tokens, 0)) as tokens
                 FROM steps s
                 JOIN conversations c ON s.conversation_id = c.id
-                WHERE s.model_name IS NULL OR s.model_name = ''
+                WHERE (s.model_name IS NULL OR s.model_name = ''){non_inherited_sql(cur, "steps", "s")}
                 GROUP BY cname
-            """).fetchall()
+            """
+            ).fetchall()
             for cr in conv_null_rows:
                 cname = (
                     cr["cname"] if hasattr(cr, "keys") else cr[0]
@@ -369,8 +395,10 @@ def print_summary(conn):
     ).fetchone()
     multi_convs = multi_row[0] if multi_row else 0
 
+    te_non_inh = non_inherited_sql(cur, "tool_executions")
+    step_non_inh = non_inherited_sql(cur, "steps")
     mcp_row = cur.execute(
-        "SELECT COUNT(*) as mcp_calls, COUNT(DISTINCT mcp_server) as servers FROM tool_executions WHERE mcp_server IS NOT NULL"
+        f"SELECT COUNT(*) as mcp_calls, COUNT(DISTINCT mcp_server) as servers FROM tool_executions WHERE mcp_server IS NOT NULL{te_non_inh}"
     ).fetchone()
     total_mcp_calls = mcp_row["mcp_calls"] or 0
     total_mcp_servers = mcp_row["servers"] or 0
@@ -398,13 +426,13 @@ def print_summary(conn):
     total_agent_sec = max(0.0, float(total_agent_work))
 
     reads_cnt = cur.execute(
-        "SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('view_file', 'grep_search', 'find_by_name', 'list_dir')"
+        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('view_file', 'grep_search', 'find_by_name', 'list_dir'){te_non_inh}"
     ).fetchone()[0]
     cmds_cnt = cur.execute(
-        "SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'run_command'"
+        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'run_command'{te_non_inh}"
     ).fetchone()[0]
     edits_cnt = cur.execute(
-        "SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('write_to_file', 'replace_file_content', 'multi_replace_file_content')"
+        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('write_to_file', 'replace_file_content', 'multi_replace_file_content'){te_non_inh}"
     ).fetchone()[0]
     saved_seconds = (reads_cnt * 30) + (cmds_cnt * 45) + (edits_cnt * 120)
 
@@ -496,14 +524,16 @@ def print_summary(conn):
     print("\n[1] Context Consumption by Activity Category:")
     print(f"  {'Category':<42} | {'Est. Tokens':<12} | {'Share':<6}")
     print("  " + "-" * 64)
-    cat_rows = cur.execute("""
+    cat_rows = cur.execute(
+        f"""
         SELECT category, SUM(est_tokens) as tokens
         FROM steps
-        WHERE category IS NOT NULL
+        WHERE category IS NOT NULL{step_non_inh}
         GROUP BY category
         ORDER BY tokens DESC
         LIMIT 8
-    """).fetchall()
+    """
+    ).fetchall()
     for r in cat_rows:
         tokens = r["tokens"] or 0
         share = (tokens / total_tokens * 100) if total_tokens else 0.0
@@ -512,13 +542,16 @@ def print_summary(conn):
     print("\n[2] Top 10 Most Frequently Called Tools:")
     print(f"  {'Tool Name':<30} | {'Call Count':<12} | {'Share':<6}")
     print("  " + "-" * 52)
-    tool_rows = cur.execute("""
+    tool_rows = cur.execute(
+        f"""
         SELECT tool_name, COUNT(*) as calls
         FROM tool_executions
+        WHERE 1=1{te_non_inh}
         GROUP BY tool_name
         ORDER BY calls DESC
         LIMIT 10
-    """).fetchall()
+    """
+    ).fetchall()
     tot_tools = sum(r["calls"] for r in tool_rows)
     for r in tool_rows:
         calls = r["calls"]
@@ -664,10 +697,10 @@ def print_quota(conn, cid: str | None = None):
     )
 
     step_rows = cur.execute(
-        """
+        f"""
         SELECT step_index, step_type, activity, tool_or_source, billed_cost, est_tokens
         FROM steps
-        WHERE conversation_id = ?
+        WHERE conversation_id = ?{non_inherited_sql(cur, "steps")}
         ORDER BY billed_cost DESC
     """,
         (full_cid,),
@@ -778,23 +811,26 @@ def print_mcp(conn):
     print("=" * 78)
 
     cur = conn.cursor()
-    server_rows = cur.execute("""
+    te_non_inh = non_inherited_sql(cur, "tool_executions")
+    server_rows = cur.execute(
+        f"""
         SELECT 
             mcp_server,
             COUNT(*) as total_calls,
             COUNT(DISTINCT conversation_id) as sessions,
             AVG(CASE WHEN is_error = 1 THEN 1.0 ELSE 0.0 END) * 100 as error_rate
         FROM tool_executions
-        WHERE mcp_server IS NOT NULL
+        WHERE mcp_server IS NOT NULL{te_non_inh}
         GROUP BY mcp_server
         ORDER BY total_calls DESC
-    """).fetchall()
+    """
+    ).fetchall()
 
     total_mcp_calls = sum(r["total_calls"] for r in server_rows)
     distinct_servers = len(server_rows)
 
     sess_row = cur.execute(
-        "SELECT COUNT(DISTINCT conversation_id) FROM tool_executions WHERE mcp_server IS NOT NULL"
+        f"SELECT COUNT(DISTINCT conversation_id) FROM tool_executions WHERE mcp_server IS NOT NULL{te_non_inh}"
     ).fetchone()
     mcp_sessions = sess_row[0] if sess_row else 0
 
@@ -818,14 +854,14 @@ def print_mcp(conn):
     for s_row in server_rows:
         server = s_row["mcp_server"]
         tool_rows = cur.execute(
-            """
+            f"""
             SELECT 
                 mcp_tool,
                 COUNT(*) as calls,
                 COUNT(DISTINCT conversation_id) as sessions,
                 AVG(CASE WHEN is_error = 1 THEN 1.0 ELSE 0.0 END) * 100 as error_rate
             FROM tool_executions
-            WHERE mcp_server = ? AND mcp_tool IS NOT NULL
+            WHERE mcp_server = ? AND mcp_tool IS NOT NULL{te_non_inh}
             GROUP BY mcp_tool
             ORDER BY calls DESC
         """,
@@ -866,7 +902,7 @@ def print_efficiency(conn):
     total_re_reads = row["total_re_reads"] or 0
 
     view_row = cur.execute(
-        "SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'view_file'"
+        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'view_file'{non_inherited_sql(cur, 'tool_executions')}"
     ).fetchone()
     total_views = view_row[0] if view_row else 0
     re_read_rate = (total_re_reads / max(1, total_views)) * 100
@@ -886,13 +922,16 @@ def print_efficiency(conn):
         f"  {'Phase':<16} | {'Logged Steps':<14} | {'Est. Tokens':<14} | {'Share':<6}"
     )
     print("  " + "-" * 56)
-    phases = cur.execute("""
+    step_non_inh = non_inherited_sql(cur, "steps")
+    phases = cur.execute(
+        f"""
         SELECT phase, COUNT(*) as steps, SUM(est_tokens) as tokens
         FROM steps
-        WHERE phase IS NOT NULL
+        WHERE phase IS NOT NULL{step_non_inh}
         GROUP BY phase
         ORDER BY tokens DESC
-    """).fetchall()
+    """
+    ).fetchall()
     for p in phases:
         tokens = p["tokens"] or 0
         share = (tokens / total_tokens * 100) if total_tokens else 0.0
@@ -906,13 +945,15 @@ def print_efficiency(conn):
         f"  {'Step #':<8} | {'Phase':<12} | {'Tool / Source':<20} | {'Tokens':<10} | {'Detail':<20}"
     )
     print("  " + "-" * 75)
-    bloat_rows = cur.execute("""
+    bloat_rows = cur.execute(
+        f"""
         SELECT step_index, phase, tool_or_source, est_tokens, detail
         FROM steps
-        WHERE est_tokens > 2000
+        WHERE est_tokens > 2000{step_non_inh}
         ORDER BY est_tokens DESC
         LIMIT 8
-    """).fetchall()
+    """
+    ).fetchall()
     for r in bloat_rows:
         detail_snippet = (r["detail"] or "")[:20]
         print(
@@ -970,14 +1011,15 @@ def print_velocity(conn):
     autonomy = total_tools / max(1, total_prompts)
     success_rate = ((total_tools - total_fails) / max(1, total_tools)) * 100
 
+    te_non_inh = non_inherited_sql(cur, "tool_executions")
     reads_cnt = cur.execute(
-        "SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('view_file', 'grep_search', 'find_by_name', 'list_dir')"
+        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('view_file', 'grep_search', 'find_by_name', 'list_dir'){te_non_inh}"
     ).fetchone()[0]
     cmds_cnt = cur.execute(
-        "SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'run_command'"
+        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'run_command'{te_non_inh}"
     ).fetchone()[0]
     edits_cnt = cur.execute(
-        "SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('write_to_file', 'replace_file_content', 'multi_replace_file_content')"
+        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('write_to_file', 'replace_file_content', 'multi_replace_file_content'){te_non_inh}"
     ).fetchone()[0]
 
     saved_seconds = (reads_cnt * 30) + (cmds_cnt * 45) + (edits_cnt * 120)
@@ -1039,11 +1081,14 @@ def print_tools(conn, mcp_only=False, native_only=False):
     print("=" * 75)
     cur = conn.cursor()
 
+    te_non_inh = non_inherited_sql(cur, "tool_executions")
     where_clause = ""
     if mcp_only:
-        where_clause = "WHERE mcp_server IS NOT NULL"
+        where_clause = f"WHERE mcp_server IS NOT NULL{te_non_inh}"
     elif native_only:
-        where_clause = "WHERE mcp_server IS NULL"
+        where_clause = f"WHERE mcp_server IS NULL{te_non_inh}"
+    elif te_non_inh:
+        where_clause = f"WHERE 1=1{te_non_inh}"
 
     rows = cur.execute(f"""
         SELECT 
@@ -1075,7 +1120,8 @@ def print_hot_files(conn):
     print(" 🔥 TOP ACCESSED & MODIFIED REPOSITORY HOTSPOTS")
     print("=" * 85)
     cur = conn.cursor()
-    rows = cur.execute("""
+    rows = cur.execute(
+        f"""
         SELECT 
             target_path,
             COUNT(*) as total_touches,
@@ -1083,11 +1129,12 @@ def print_hot_files(conn):
             COUNT(CASE WHEN tool_name IN ('write_to_file', 'replace_file_content', 'multi_replace_file_content') THEN 1 END) as edits,
             COUNT(DISTINCT conversation_id) as sessions
         FROM tool_executions
-        WHERE target_path IS NOT NULL AND target_path != ''
+        WHERE target_path IS NOT NULL AND target_path != ''{non_inherited_sql(cur, "tool_executions")}
         GROUP BY target_path
         ORDER BY total_touches DESC
         LIMIT 20
-    """).fetchall()
+    """
+    ).fetchall()
 
     print(
         f"  {'File / Directory Path':<42} | {'Touches':<8} | {'Views':<6} | {'Edits':<6} | {'Sessions':<8}"
@@ -1194,10 +1241,10 @@ def print_timeline(conn, days: int = 14):
         # Fallback to steps table if hourly_step_rollups query failed
         try:
             step_rows = cur.execute(
-                """
+                f"""
                 SELECT created_at, conversation_id, est_tokens, billed_input_tokens, billed_output_tokens, billed_cost
                 FROM steps
-                WHERE created_at IS NOT NULL AND created_at != '' AND created_at >= ?
+                WHERE created_at IS NOT NULL AND created_at != '' AND created_at >= ?{non_inherited_sql(cur, "steps")}
             """,
                 (cutoff_str,),
             ).fetchall()
@@ -1308,14 +1355,16 @@ def generate_global_report(
     total_tokens = totals["total_tokens"] or 0
     autonomy = (totals["total_tools"] or 0) / max(1, totals["total_prompts"] or 1)
 
+    te_non_inh = non_inherited_sql(cur, "tool_executions")
+    step_non_inh = non_inherited_sql(cur, "steps")
     reads_cnt = cur.execute(
-        "SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('view_file', 'grep_search', 'find_by_name', 'list_dir')"
+        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('view_file', 'grep_search', 'find_by_name', 'list_dir'){te_non_inh}"
     ).fetchone()[0]
     cmds_cnt = cur.execute(
-        "SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'run_command'"
+        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'run_command'{te_non_inh}"
     ).fetchone()[0]
     edits_cnt = cur.execute(
-        "SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('write_to_file', 'replace_file_content', 'multi_replace_file_content')"
+        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('write_to_file', 'replace_file_content', 'multi_replace_file_content'){te_non_inh}"
     ).fetchone()[0]
 
     saved_seconds = (reads_cnt * 30) + (cmds_cnt * 45) + (edits_cnt * 120)
@@ -1329,7 +1378,7 @@ def generate_global_report(
     effective_output_hours = effective_output_sec / 3600
 
     mcp_row = cur.execute(
-        "SELECT COUNT(*) as mcp_calls, COUNT(DISTINCT mcp_server) as servers FROM tool_executions WHERE mcp_server IS NOT NULL"
+        f"SELECT COUNT(*) as mcp_calls, COUNT(DISTINCT mcp_server) as servers FROM tool_executions WHERE mcp_server IS NOT NULL{te_non_inh}"
     ).fetchone()
     total_mcp_calls = mcp_row["mcp_calls"] or 0
     total_mcp_servers = mcp_row["servers"] or 0
@@ -1376,7 +1425,7 @@ def generate_global_report(
     ]
 
     for r in cur.execute(
-        "SELECT phase, SUM(est_tokens) as tokens FROM steps WHERE phase IS NOT NULL GROUP BY phase ORDER BY tokens DESC"
+        f"SELECT phase, SUM(est_tokens) as tokens FROM steps WHERE phase IS NOT NULL{step_non_inh} GROUP BY phase ORDER BY tokens DESC"
     ):
         share = (r["tokens"] / total_tokens * 100) if total_tokens else 0.0
         lines.append(
@@ -1392,7 +1441,7 @@ def generate_global_report(
     )
 
     for r in cur.execute(
-        "SELECT tool_name, COUNT(*) as calls, COUNT(DISTINCT conversation_id) as sess FROM tool_executions GROUP BY tool_name ORDER BY calls DESC LIMIT 15"
+        f"SELECT tool_name, COUNT(*) as calls, COUNT(DISTINCT conversation_id) as sess FROM tool_executions WHERE 1=1{te_non_inh} GROUP BY tool_name ORDER BY calls DESC LIMIT 15"
     ):
         lines.append(f"| `{r['tool_name']}` | {r['calls']:,} | {r['sess']:,} |")
 
@@ -1404,20 +1453,22 @@ def generate_global_report(
         ]
     )
 
-    mcp_servers_list = cur.execute("""
+    mcp_servers_list = cur.execute(
+        f"""
         SELECT 
             mcp_server,
             COUNT(*) as calls,
             COUNT(DISTINCT conversation_id) as sess
         FROM tool_executions
-        WHERE mcp_server IS NOT NULL
+        WHERE mcp_server IS NOT NULL{te_non_inh}
         GROUP BY mcp_server
         ORDER BY calls DESC
-    """).fetchall()
+    """
+    ).fetchall()
 
     for ms in mcp_servers_list:
         top_tool_row = cur.execute(
-            "SELECT mcp_tool FROM tool_executions WHERE mcp_server = ? AND mcp_tool IS NOT NULL GROUP BY mcp_tool ORDER BY COUNT(*) DESC LIMIT 1",
+            f"SELECT mcp_tool FROM tool_executions WHERE mcp_server = ? AND mcp_tool IS NOT NULL{te_non_inh} GROUP BY mcp_tool ORDER BY COUNT(*) DESC LIMIT 1",
             (ms["mcp_server"],),
         ).fetchone()
         top_tool = top_tool_row[0] if top_tool_row and top_tool_row[0] else "generic"

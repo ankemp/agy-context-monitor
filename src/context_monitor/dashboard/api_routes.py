@@ -13,6 +13,8 @@ from context_monitor.db import (
     ensure_rollups_synced,
     get_quota_reset_events,
     get_quota_state,
+    has_column,
+    non_inherited_sql,
 )
 from context_monitor.pricing import (
     get_model_context_limit,
@@ -537,19 +539,22 @@ def _compute_cache_hit_rate(
 def query_summary_data(conn, tz=None, project=None):
     cur = conn.cursor()
 
+    step_non_inh = non_inherited_sql(cur, "steps")
+    step_s_non_inh = non_inherited_sql(cur, "steps", "s")
+    te_non_inh = non_inherited_sql(cur, "tool_executions")
     where_conv = ""
     params_conv = ()
-    where_tool = ""
-    where_step_and = ""
+    where_tool = te_non_inh
+    where_step_and = step_non_inh
     if project:
         if project == "(unassigned)":
             where_conv = "WHERE (project IS NULL OR project = '')"
-            where_tool = "AND conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = '')"
-            where_step_and = "AND conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = '')"
+            where_tool = f"AND conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = ''){te_non_inh}"
+            where_step_and = f"AND conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = ''){step_non_inh}"
         else:
             where_conv = "WHERE project = ?"
-            where_tool = "AND conversation_id IN (SELECT id FROM conversations WHERE project = ?)"
-            where_step_and = "AND conversation_id IN (SELECT id FROM conversations WHERE project = ?)"
+            where_tool = f"AND conversation_id IN (SELECT id FROM conversations WHERE project = ?){te_non_inh}"
+            where_step_and = f"AND conversation_id IN (SELECT id FROM conversations WHERE project = ?){step_non_inh}"
             params_conv = (project,)
 
     def _summary_sql(cache_select: str) -> str:
@@ -712,7 +717,7 @@ def query_summary_data(conn, tz=None, project=None):
                            SUM(COALESCE(s.billed_input_tokens, 0)) as billed_input_tokens,
                            {cache_select}
                     FROM steps s
-                    WHERE s.conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = '')
+                    WHERE s.conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = ''){step_s_non_inh}
                     GROUP BY s.model_name
                 """,
                     (),
@@ -725,7 +730,7 @@ def query_summary_data(conn, tz=None, project=None):
                        SUM(COALESCE(s.billed_input_tokens, 0)) as billed_input_tokens,
                        {cache_select}
                 FROM steps s
-                WHERE s.conversation_id IN (SELECT id FROM conversations WHERE project = ?)
+                WHERE s.conversation_id IN (SELECT id FROM conversations WHERE project = ?){step_s_non_inh}
                 GROUP BY s.model_name
             """,
                 (project,),
@@ -738,6 +743,7 @@ def query_summary_data(conn, tz=None, project=None):
                    SUM(COALESCE(billed_input_tokens, 0)) as billed_input_tokens,
                    {cache_select}
             FROM steps
+            WHERE 1=1{step_non_inh}
             GROUP BY model_name
         """,
             (),
@@ -807,7 +813,7 @@ def query_summary_data(conn, tz=None, project=None):
                            {null_cache_select}
                     FROM steps s
                     {join_clause}
-                    WHERE (s.model_name IS NULL OR s.model_name = ''){null_where_extra}
+                    WHERE (s.model_name IS NULL OR s.model_name = ''){null_where_extra}{step_s_non_inh}
                     GROUP BY cname
                 """
                 null_rows = cur.execute(null_sql, null_params).fetchall()
@@ -1239,6 +1245,12 @@ def _query_steps_model_rows(
     cur: sqlite3.Cursor, where_sql: str, params: list[Any]
 ) -> list[sqlite3.Row]:
     """Queries hourly per-model billed tokens and costs directly from steps."""
+    non_inh = non_inherited_sql(cur, "steps", "steps")
+    eff_where = (
+        f"{where_sql}{non_inh}"
+        if where_sql and where_sql.strip()
+        else (f"WHERE 1=1{non_inh}" if non_inh else "")
+    )
     return cur.execute(
         f"""
         SELECT
@@ -1248,7 +1260,7 @@ def _query_steps_model_rows(
             COALESCE(SUM(COALESCE(steps.billed_cost, 0.0)), 0.0) AS cost
         FROM steps
         LEFT JOIN conversations c ON steps.conversation_id = c.id
-        {where_sql}
+        {eff_where}
         GROUP BY hour_key, resolved_model
         """,
         tuple(params),
@@ -1299,6 +1311,13 @@ def _query_steps_timeline_rows(
 ) -> list[sqlite3.Row]:
     """Queries hourly step aggregates from steps, falling back when cache columns are absent."""
     p = table_prefix
+    alias = p[:-1] if p.endswith(".") else p
+    non_inh = non_inherited_sql(cur, "steps", alias)
+    eff_where = (
+        f"{where_clause}{non_inh}"
+        if where_clause and where_clause.strip()
+        else (f"WHERE 1=1{non_inh}" if non_inh else "")
+    )
 
     def _build_sql(cache_select: str) -> str:
         return f"""
@@ -1311,7 +1330,7 @@ def _query_steps_timeline_rows(
                 COALESCE(SUM(COALESCE({p}billed_input_tokens, 0)), 0) as billed_input_tokens,
                 {cache_select}
             FROM steps
-            {where_clause}
+            {eff_where}
             GROUP BY hour_key, {p}conversation_id
         """
 
@@ -1570,7 +1589,7 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                 tuple(params),
             ).fetchall()
         except (sqlite3.OperationalError, Exception):
-            legacy_where = where_clause.replace("hour_key", "created_at")
+            legacy_where = where_clause.replace("hour_key", "created_at") + non_inherited_sql(cur, "steps")
             rows = _query_steps_timeline_rows(
                 cur, legacy_where, params, hour_expr="substr(created_at, 1, 13)"
             )
@@ -1847,6 +1866,9 @@ def query_tools_data(conn, project=None):
         else:
             where_clause = "WHERE conversation_id IN (SELECT id FROM conversations WHERE project = ?)"
             params = (project,)
+    te_non_inh = non_inherited_sql(cur, "tool_executions")
+    if te_non_inh:
+        where_clause = f"{where_clause}{te_non_inh}" if where_clause else f"WHERE 1=1{te_non_inh}"
 
     rows = cur.execute(
         f"""
@@ -1881,7 +1903,8 @@ def query_tools_data(conn, project=None):
 def query_mcp_data(conn, project=None):
     cur = conn.cursor()
 
-    where_clause = "WHERE mcp_server IS NOT NULL"
+    te_non_inh = non_inherited_sql(cur, "tool_executions")
+    where_clause = f"WHERE mcp_server IS NOT NULL{te_non_inh}"
     params = ()
     if project:
         if project == "(unassigned)":
@@ -1908,14 +1931,14 @@ def query_mcp_data(conn, project=None):
     servers = []
     for s in server_rows:
         tool_rows = cur.execute(
-            """
+            f"""
             SELECT 
                 mcp_tool,
                 COUNT(*) as calls,
                 COUNT(DISTINCT conversation_id) as sessions,
                 AVG(CASE WHEN is_error = 1 THEN 1.0 ELSE 0.0 END) * 100 as error_rate
             FROM tool_executions
-            WHERE mcp_server = ? AND mcp_tool IS NOT NULL
+            WHERE mcp_server = ? AND mcp_tool IS NOT NULL{te_non_inh}
             GROUP BY mcp_tool
             ORDER BY calls DESC
         """,
@@ -1944,7 +1967,7 @@ def query_mcp_data(conn, project=None):
 def query_hot_files_data(conn, project=None):
     cur = conn.cursor()
 
-    where_clause = "WHERE target_path IS NOT NULL AND target_path != ''"
+    where_clause = f"WHERE target_path IS NOT NULL AND target_path != ''{non_inherited_sql(cur, 'tool_executions')}"
     params = ()
     if project:
         if project == "(unassigned)":
@@ -2048,7 +2071,7 @@ def query_activity_matrix(conn, tz=None, project=None):
             params,
         ).fetchall()
     except sqlite3.OperationalError:
-        legacy_where = where_clause.replace("hour_key", "created_at")
+        legacy_where = where_clause.replace("hour_key", "created_at") + non_inherited_sql(cur, "steps")
         rows = cur.execute(
             f"""
             SELECT 
@@ -2222,6 +2245,13 @@ def query_conversations_list(
 
     where_clause = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
 
+    has_fork_cols = has_column(cur, "conversations", "forked_from_id")
+    fork_select = (
+        "forked_from_id, fork_step_index"
+        if has_fork_cols
+        else "NULL as forked_from_id, NULL as fork_step_index"
+    )
+
     try:
         rows = cur.execute(
             f"""
@@ -2231,7 +2261,7 @@ def query_conversations_list(
                    COALESCE(cache_read_tokens, 0) as cache_read_tokens,
                    COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
                    parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
-                   compaction_count, pruned_tokens
+                   compaction_count, pruned_tokens, {fork_select}
             FROM conversations
             {where_clause}
             ORDER BY COALESCE(updated_at, created_at) DESC
@@ -2248,7 +2278,7 @@ def query_conversations_list(
                    0 as cache_read_tokens,
                    0.0 as cache_savings_cost,
                    parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
-                   compaction_count, pruned_tokens
+                   compaction_count, pruned_tokens, {fork_select}
             FROM conversations
             {where_clause}
             ORDER BY COALESCE(updated_at, created_at) DESC
@@ -2276,7 +2306,7 @@ def query_conversations_list(
                        COALESCE(cache_read_tokens, 0) as cache_read_tokens,
                        COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
                        parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
-                       compaction_count, pruned_tokens
+                       compaction_count, pruned_tokens, {fork_select}
                 FROM conversations
                 WHERE root_id IN ({placeholders}) AND id != root_id
                 ORDER BY depth ASC, invoking_step_index ASC, created_at ASC
@@ -2292,7 +2322,7 @@ def query_conversations_list(
                        0 as cache_read_tokens,
                        0.0 as cache_savings_cost,
                        parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
-                       compaction_count, pruned_tokens
+                       compaction_count, pruned_tokens, {fork_select}
                 FROM conversations
                 WHERE root_id IN ({placeholders}) AND id != root_id
                 ORDER BY depth ASC, invoking_step_index ASC, created_at ASC
@@ -2384,6 +2414,8 @@ def query_conversations_list(
                     "invoking_step_index": dr["invoking_step_index"],
                     "compaction_count": dr["compaction_count"] or 0,
                     "pruned_tokens": dr["pruned_tokens"] or 0,
+                    "forked_from_id": dr["forked_from_id"],
+                    "fork_step_index": dr["fork_step_index"],
                 }
             )
 
@@ -2541,6 +2573,8 @@ def query_conversations_list(
                 "pruned_tokens": c_pruned,
                 "fleet_compaction_count": fleet_compaction,
                 "fleet_pruned_tokens": fleet_pruned,
+                "forked_from_id": r["forked_from_id"],
+                "fork_step_index": r["fork_step_index"],
                 "subagents": all_desc,
             }
         )
@@ -2553,10 +2587,17 @@ def query_session_details(conn, cid, tz=None):
     if not conv:
         return None
 
+    inh_select = (
+        "COALESCE(is_inherited, 0) as is_inherited"
+        if has_column(cur, "steps", "is_inherited")
+        else "0 as is_inherited"
+    )
+
     def _steps_details_sql(cache_select: str) -> str:
         return f"""
         SELECT step_index, created_at, source, activity, tool_or_source, category, est_tokens, thinking_tokens, phase, model_name, detail,
                billed_cost, billed_input_tokens, billed_output_tokens,
+               {inh_select},
                {cache_select}
         FROM steps
         WHERE conversation_id = ?
@@ -2832,6 +2873,7 @@ def query_session_details(conn, cid, tz=None):
             if is_cacheable_model(s_m)
             else 0.0
         )
+        d["is_inherited"] = int(d.get("is_inherited") or 0)
         steps.append(d)
 
     cat_rows = cur.execute(
