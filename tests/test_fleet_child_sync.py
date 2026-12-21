@@ -268,9 +268,9 @@ def test_stale_fleet_child_sync_skips_fresh_children_and_updates_when_appended(
     parsed_cids: list[str] = []
     real_analyze = ingest.analyze_transcript
 
-    def spy_analyze(path, cid=None):
+    def spy_analyze(path, cid=None, **kwargs):
         parsed_cids.append(cid)
-        return real_analyze(path, cid=cid)
+        return real_analyze(path, cid=cid, **kwargs)
 
     monkeypatch.setattr(ingest, "analyze_transcript", spy_analyze)
 

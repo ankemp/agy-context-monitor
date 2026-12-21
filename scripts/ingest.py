@@ -697,7 +697,7 @@ def analyze_transcript(
                 category = "System: Background Task Outputs"
                 pending_tool_calls = []
                 detail = extract_system_message_detail(content)
-                if not seen_planner_response:
+                if not seen_planner_response and not is_inherited:
                     if not detected_parent_id:
                         cand_parent = extract_parent_id_from_message(content)
                         if cand_parent:
@@ -728,7 +728,7 @@ def analyze_transcript(
                     activity = "Subagent Dispatched"
                     tool_or_source = "`invoke_subagent`"
                     category = "Tool Output: `invoke_subagent`"
-                    found_cids = extract_invoked_subagent_ids(content) if not is_inherited else []
+                    found_cids = extract_invoked_subagent_ids(content)
                     if not is_inherited:
                         if not found_cids and is_error and pending_subagent_specs:
                             pending_subagent_specs.pop(0)
@@ -763,7 +763,7 @@ def analyze_transcript(
                     activity = "Subagent Status"
                     tool_or_source = "`manage_subagents`"
                     category = "Tool Output: `manage_subagents`"
-                    parsed_agents = parse_manage_subagents_output(content) if not is_inherited else []
+                    parsed_agents = parse_manage_subagents_output(content)
                     if not is_inherited:
                         for pa in parsed_agents:
                             cid_found = pa.get("id") or pa.get("conversationId")
@@ -804,7 +804,7 @@ def analyze_transcript(
                     category = "Tool Output: `swarm`"
                     parsed_workers = (
                         []
-                        if (is_error or is_inherited)
+                        if is_error
                         else parse_swarm_add_output(content)
                     )
                     if not is_inherited:
@@ -1035,7 +1035,9 @@ def analyze_transcript(
 
     if first_model is None and native_step_models:
         first_model, cur_model, models_used, model_transitions = (
-            apply_native_step_models_fallback(native_step_models, steps)
+            apply_native_step_models_fallback(
+                native_step_models, steps, fork_step_index=fork_step_index
+            )
         )
 
     has_explicit_model = bool(first_model is not None)
@@ -1049,8 +1051,14 @@ def analyze_transcript(
     own_models_used = list(
         dict.fromkeys(s["model_name"] for s in own_steps if s.get("model_name"))
     )
+    own_model_transitions: list[str] = []
+    for s in own_steps:
+        m = s.get("model_name")
+        if m and (not own_model_transitions or own_model_transitions[-1] != m):
+            own_model_transitions.append(m)
     if own_models_used:
         models_used = own_models_used
+        model_transitions = own_model_transitions
 
     # Append dynamically loaded tool schemas if explicitly requested
     if include_tool_schemas:
@@ -1367,7 +1375,7 @@ def _sync_stale_fleet_children(
                 visited.add(child_id)
                 continue
 
-            is_stub = total_steps == 0 or max_step_index is None
+            is_stub = max_step_index is None
             if is_stub:
                 candidates.append((0, -st.st_mtime, child_id, child_tx))
                 continue
@@ -1395,7 +1403,9 @@ def _sync_stale_fleet_children(
                 return synced
             visited.add(child_id)
             try:
-                child_analysis = analyze_transcript(child_tx, cid=child_id)
+                child_analysis = analyze_transcript(
+                    child_tx, cid=child_id, conversations_dir=conversations_dir
+                )
                 child_model = child_analysis.get("latest_model", DEFAULT_MODEL)
                 _sync_to_sqlite_body(
                     conn,
@@ -1714,11 +1724,35 @@ def _sync_to_sqlite_body(
                 cid, conversations_dir=conversations_dir
             )
             if native_step_models:
+                fork_step_index = analysis.get("fork_step_index")
                 first_native, active_model, models_used_list, model_transitions = (
                     apply_native_step_models_fallback(
-                        native_step_models, analysis.get("steps", [])
+                        native_step_models,
+                        analysis.get("steps", []),
+                        fork_step_index=fork_step_index,
                     )
                 )
+                if fork_step_index is not None:
+                    own_steps = [
+                        s
+                        for s in analysis.get("steps", [])
+                        if s.get("step_index", 0) > fork_step_index
+                    ]
+                    own_models_used = list(
+                        dict.fromkeys(
+                            s["model_name"] for s in own_steps if s.get("model_name")
+                        )
+                    )
+                    own_model_transitions: list[str] = []
+                    for s in own_steps:
+                        m = s.get("model_name")
+                        if m and (
+                            not own_model_transitions or own_model_transitions[-1] != m
+                        ):
+                            own_model_transitions.append(m)
+                    if own_models_used:
+                        models_used_list = own_models_used
+                        model_transitions = own_model_transitions
                 analysis["latest_model"] = active_model
                 analysis["models_used"] = models_used_list
                 analysis["model_transitions"] = model_transitions
@@ -2557,7 +2591,7 @@ def generate_context_usage_report(
                 f"> **Active Context Window**: **{active_pct:.1f}%** ({format_tokens(active_tokens)} / {format_tokens(active_max)} estimated tokens)  ",
                 f"> **Active Context Fill Rate**: **{ctx_tpm:,.1f} tok/min**  ",
                 f"> **Active Billed Throughput**: **{bld_tpm:,.1f} tok/min** / **{bld_tph:,.1f} tok/hr**  ",
-                f"> **Cumulative Disk Footprint**: **{format_tokens(used_tokens)} tokens** across {len(analysis.get('steps', []))} logged steps  ",
+                f"> **Cumulative Disk Footprint**: **{format_tokens(used_tokens)} tokens** across {analysis.get('total_steps', len(analysis.get('steps', [])))} logged steps  ",
                 f"> **Session API Value**: **${cost:,.4f}** (~{format_tokens(in_toks)} in / {format_tokens(out_toks)} out)\n",
                 "## Subscription & Quota Impact\n",
                 f"- Turn Cost: `${latest_step_cost:,.2f}` (`{turn_pct:.2f}%` of weekly quota)",
@@ -2573,15 +2607,12 @@ def generate_context_usage_report(
             ]
         )
 
+        cat_total_chars = sum(analysis.get("category_stats", {}).values())
         for cat, chars in sorted(
             analysis.get("category_stats", {}).items(), key=lambda x: x[1], reverse=True
         ):
             toks = int(chars / CHARS_PER_TOKEN)
-            cat_pct = (
-                (chars / analysis["total_chars"] * 100)
-                if analysis.get("total_chars")
-                else 0.0
-            )
+            cat_pct = (chars / cat_total_chars * 100) if cat_total_chars else 0.0
             lines.append(
                 f"| {cat} | {chars:,} | ~{format_tokens(toks)} | {cat_pct:.1f}% |"
             )

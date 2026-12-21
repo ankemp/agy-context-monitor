@@ -66,7 +66,7 @@ def generate_html_report(
 
     # Category segments for stacked capacity bar
     cat_stats = analysis.get("category_stats", {})
-    total_chars = analysis.get("total_chars", 1) or 1
+    total_chars = sum(cat_stats.values()) or analysis.get("total_chars", 1) or 1
 
     # Aggregate categories into core buckets
     bucket_colors = {
