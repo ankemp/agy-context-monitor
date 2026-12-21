@@ -122,6 +122,20 @@ function setToCache(db, key, val) {
   cache.set(key, val);
 }
 
+function hasStepInheritedColumn(db) {
+  if (!db) return false;
+  try {
+    const cols = db.prepare('PRAGMA table_info(steps)').all();
+    return Array.isArray(cols) && cols.some(c => c && c.name === 'is_inherited');
+  } catch {
+    return false;
+  }
+}
+
+function nonInheritedStepClause(db) {
+  return hasStepInheritedColumn(db) ? ' AND COALESCE(is_inherited, 0) = 0' : '';
+}
+
 export function queryVelocityMetrics(db, options = {}) {
   if (!db) {
     return {
@@ -176,6 +190,7 @@ export function queryVelocityMetrics(db, options = {}) {
   }
 
   // 2. Live rolling windows from steps
+  const nonInheritedClause = nonInheritedStepClause(db);
   let rolling5mContext = 0;
   let rolling5mBilled = 0;
   let rolling60mContext = 0;
@@ -194,7 +209,7 @@ export function queryVelocityMetrics(db, options = {}) {
         AND created_at <= ?
         AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
         AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
-        ${scopeStepsSql}
+        ${scopeStepsSql}${nonInheritedClause}
     `;
     const row = db.prepare(rollingSql).get(t5m, t5m, idxStart, idxEnd, t60m, isoNow, ...scopeStepsParams);
     if (row) {
@@ -218,7 +233,7 @@ export function queryVelocityMetrics(db, options = {}) {
           AND created_at <= ?
           AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
           AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
-          ${scopeStepsSql}
+          ${scopeStepsSql}${nonInheritedClause}
       `;
       const row = db.prepare(fallbackSql).get(t5m, t5m, idxStart, idxEnd, t60m, isoNow, ...scopeStepsParams);
       if (row) {
@@ -239,7 +254,7 @@ export function queryVelocityMetrics(db, options = {}) {
             AND created_at <= ?
             AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
             AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
-            ${scopeStepsSql}
+            ${scopeStepsSql}${nonInheritedClause}
         `;
         const row = db.prepare(minimalSql).get(t5m, idxStart, idxEnd, t60m, isoNow, ...scopeStepsParams);
         if (row) {
@@ -306,7 +321,7 @@ export function queryVelocityMetrics(db, options = {}) {
           COALESCE(SUM(est_tokens), 0) as est_tok,
           COALESCE(SUM(COALESCE(billed_input_tokens, 0) + COALESCE(billed_output_tokens, 0)), 0) as bld_tok
         FROM steps
-        WHERE 1=1 ${scopeStepsSql}
+        WHERE 1=1 ${scopeStepsSql}${nonInheritedClause}
       `).get(...scopeStepsParams);
       if (stepRow) {
         if (totalEstTokens === 0) totalEstTokens = Number(stepRow.est_tok) || 0;
@@ -319,7 +334,7 @@ export function queryVelocityMetrics(db, options = {}) {
             COALESCE(SUM(est_tokens), 0) as est_tok,
             COALESCE(SUM(COALESCE(billed_input_tokens, 0)), 0) as bld_tok
           FROM steps
-          WHERE 1=1 ${scopeStepsSql}
+          WHERE 1=1 ${scopeStepsSql}${nonInheritedClause}
         `).get(...scopeStepsParams);
         if (stepRow) {
           if (totalEstTokens === 0) totalEstTokens = Number(stepRow.est_tok) || 0;
@@ -383,7 +398,7 @@ export function queryVelocityMetrics(db, options = {}) {
           WHERE created_at IS NOT NULL AND created_at != ''
             AND created_at >= ?
             AND created_at <= ?
-            AND substr(replace(created_at, ' ', 'T'), 1, 13) <= ?
+            AND substr(replace(created_at, ' ', 'T'), 1, 13) <= ?${nonInheritedClause}
           GROUP BY substr(replace(created_at, ' ', 'T'), 1, 13)
         `).all(calibStart, nowHour + 'z', nowHour);
         distinctHours = rows.map(r => ({ est: Number(r.est_tok) || 0, bld: Number(r.bld_tok) || 0 }));
@@ -397,7 +412,7 @@ export function queryVelocityMetrics(db, options = {}) {
             WHERE created_at IS NOT NULL AND created_at != ''
               AND created_at >= ?
               AND created_at <= ?
-              AND substr(replace(created_at, ' ', 'T'), 1, 13) <= ?
+              AND substr(replace(created_at, ' ', 'T'), 1, 13) <= ?${nonInheritedClause}
             GROUP BY substr(replace(created_at, ' ', 'T'), 1, 13)
           `).all(calibStart, nowHour + 'z', nowHour);
           distinctHours = rows.map(r => ({ est: Number(r.est_tok) || 0, bld: Number(r.bld_tok) || 0 }));
@@ -537,6 +552,7 @@ export function getQuotaSummary(db, modelName = 'Gemini 3.7 Flash', sessionCost 
     { bucket_id: '3p-5h', group_name: 'Claude and GPT models', window: '5h' }
   ];
 
+  const nonInheritedClause = nonInheritedStepClause(db);
   const buckets = {};
   for (const def of standardBuckets) {
     const r = rowMap.get(def.bucket_id);
@@ -636,7 +652,7 @@ export function getQuotaSummary(db, modelName = 'Gemini 3.7 Flash', sessionCost 
                     AND created_at <= ?
                     AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
                     AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
-                    ${filterClause}
+                    ${filterClause}${nonInheritedClause}
                 `).get(idxStart, idxEnd, startWin, endWin);
               } catch {
                 try {
@@ -648,7 +664,7 @@ export function getQuotaSummary(db, modelName = 'Gemini 3.7 Flash', sessionCost 
                       AND created_at <= ?
                       AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
                       AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
-                      ${filterClause}
+                      ${filterClause}${nonInheritedClause}
                   `).get(idxStart, idxEnd, startWin, endWin);
                 } catch {
                   try {
@@ -659,7 +675,7 @@ export function getQuotaSummary(db, modelName = 'Gemini 3.7 Flash', sessionCost 
                         AND created_at >= ?
                         AND created_at <= ?
                         AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
-                        AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
+                        AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?${nonInheritedClause}
                     `).get(idxStart, idxEnd, startWin, endWin);
                   } catch {
                     try {
@@ -670,7 +686,7 @@ export function getQuotaSummary(db, modelName = 'Gemini 3.7 Flash', sessionCost 
                           AND created_at >= ?
                           AND created_at <= ?
                           AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
-                          AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
+                          AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?${nonInheritedClause}
                       `).get(idxStart, idxEnd, startWin, endWin);
                     } catch {
                       tokRow = null;
@@ -708,7 +724,7 @@ export function getQuotaSummary(db, modelName = 'Gemini 3.7 Flash', sessionCost 
                       AND created_at <= ?
                       AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
                       AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
-                      ${filterClause}
+                      ${filterClause}${nonInheritedClause}
                   `).get(idxStart, idxEnd, startWin, endWin);
                 } catch {
                   costRow = null;
@@ -898,6 +914,8 @@ export function createDefaultSession(cid = null, title = 'No conversation record
     cid,
     title,
     project: null,
+    forked_from_id: null,
+    fork_step_index: null,
     model_name: modelName,
     max_tokens: maxTokens,
     active_tokens: 0,
@@ -1550,6 +1568,8 @@ export function getSessionData(db, cid, inspectCid = null, now = null) {
     cid: resolvedCid,
     title: targetConv.title || 'Active Session',
     project: targetConv.project,
+    forked_from_id: targetConv.forked_from_id ?? null,
+    fork_step_index: targetConv.fork_step_index ?? null,
     model_name: modelName,
     max_tokens: maxTokens,
     active_tokens: activeTokens,
@@ -1735,6 +1755,7 @@ export function getGlobalData(db, now = null) {
   const pStart = threePWindowStart || defaultWindowStart;
 
   const is3pSql = buildIs3pSql('model_name');
+  const nonInheritedClause = nonInheritedStepClause(db);
 
   try {
     let hasStepsWithTs = false;
@@ -1781,7 +1802,7 @@ export function getGlobalData(db, now = null) {
             WHERE created_at IS NOT NULL AND created_at != ''
               AND created_at >= ?
               AND created_at <= ?
-              AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
+              AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?${nonInheritedClause}
           `).get(...params);
         } else {
           breakdown = db.prepare(`
@@ -1793,6 +1814,7 @@ export function getGlobalData(db, now = null) {
                 WHEN (model_name IS NULL OR NOT ${is3pSql})
                 THEN billed_cost ELSE 0 END), 0.0) as cost_gemini
             FROM steps
+            WHERE 1=1${nonInheritedClause}
           `).get();
         }
       } catch {

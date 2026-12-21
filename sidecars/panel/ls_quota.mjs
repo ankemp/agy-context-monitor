@@ -419,14 +419,30 @@ export function calibrateCapacity(
 
   let totalBilledCost = 0.0;
   try {
-    const stepRows = db.prepare(`
-      SELECT model_name, SUM(billed_cost) AS total_cost
-      FROM steps
-      WHERE created_at >= ? AND created_at <= ?
-        AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
-        AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
-      GROUP BY model_name
-    `).all(idxStart, endBound, startNorm, endNorm);
+    let stepRows;
+    try {
+      stepRows = db.prepare(`
+        SELECT model_name, SUM(billed_cost) AS total_cost
+        FROM steps
+        WHERE created_at >= ? AND created_at <= ?
+          AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
+          AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
+          AND COALESCE(is_inherited, 0) = 0
+        GROUP BY model_name
+      `).all(idxStart, endBound, startNorm, endNorm);
+    } catch (err) {
+      if (!String(err?.message || err).toLowerCase().includes('no such column')) {
+        throw err;
+      }
+      stepRows = db.prepare(`
+        SELECT model_name, SUM(billed_cost) AS total_cost
+        FROM steps
+        WHERE created_at >= ? AND created_at <= ?
+          AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ?
+          AND substr(replace(created_at, ' ', 'T'), 1, 19) <= ?
+        GROUP BY model_name
+      `).all(idxStart, endBound, startNorm, endNorm);
+    }
 
     for (const row of stepRows) {
       const mName = row.model_name || '';
