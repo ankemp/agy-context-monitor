@@ -33,6 +33,7 @@ from context_monitor.db import (  # noqa: E402
     init_db,
     refresh_conversation_rollups,
 )
+from context_monitor.fork import extract_native_fork_info  # noqa: E402
 from context_monitor.formats import BlockParser, format_block_storage_content  # noqa: E402
 from context_monitor.pricing import (  # noqa: E402
     DEFAULT_MODEL,
@@ -319,6 +320,13 @@ def parse_conversation(
         return None
 
     cid = conv_dir.name
+    fork_info = (
+        extract_native_fork_info(cid, conversations_dir=conversations_dir)
+        if cid
+        else None
+    )
+    forked_from_id = fork_info.forked_from_id if fork_info is not None else None
+    fork_step_index = fork_info.fork_step_index if fork_info is not None else None
     first_model = None
     native_step_models = (
         extract_native_step_models(cid, conversations_dir=conversations_dir)
@@ -334,6 +342,7 @@ def parse_conversation(
     block_parser = BlockParser()
     title = ""
     start_time = None
+    own_start_time = None
     end_time = None
     total_chars = 0
     total_thinking_tokens = 0
@@ -364,6 +373,9 @@ def parse_conversation(
                 continue
 
             step_idx = step.get("step_index", len(steps))
+            is_inherited = (
+                fork_step_index is not None and int(step_idx) <= fork_step_index
+            )
             parsed_blocks.extend(block_parser.parse_step(step, step_idx))
 
             source = step.get("source", "UNKNOWN")
@@ -410,12 +422,14 @@ def parse_conversation(
             if content:
                 project_tracker.observe_step(step_type, content)
 
-            if is_error:
+            if is_error and not is_inherited:
                 failed_tool_calls += 1
 
             if created_at:
                 if start_time is None:
                     start_time = created_at
+                if not is_inherited and own_start_time is None:
+                    own_start_time = created_at
                 end_time = created_at
 
             content_len = len(content)
@@ -436,8 +450,9 @@ def parse_conversation(
             step_thinking_tokens = (
                 int(thinking_len / CHARS_PER_TOKEN) if thinking_len else 0
             )
-            total_chars += step_chars
-            total_thinking_tokens += step_thinking_tokens
+            if not is_inherited:
+                total_chars += step_chars
+                total_thinking_tokens += step_thinking_tokens
 
             activity = step_type
             tool_or_source = source
@@ -490,45 +505,52 @@ def parse_conversation(
 
                         # Check redundant file reads
                         if tc_name == "invoke_subagent":
-                            specs = extract_subagent_specs(tc_args)
-                            if not specs:
-                                specs = [
-                                    {
-                                        "role": "Autonomous Worker",
-                                        "type": "self",
-                                        "model": "inherit",
-                                        "Role": "Autonomous Worker",
-                                        "TypeName": "self",
-                                        "Model": "inherit",
-                                    }
-                                ]
-                            pending_subagent_specs.extend(specs)
+                            if not is_inherited:
+                                specs = extract_subagent_specs(tc_args)
+                                if not specs:
+                                    specs = [
+                                        {
+                                            "role": "Autonomous Worker",
+                                            "type": "self",
+                                            "model": "inherit",
+                                            "Role": "Autonomous Worker",
+                                            "TypeName": "self",
+                                            "Model": "inherit",
+                                        }
+                                    ]
+                                pending_subagent_specs.extend(specs)
                         elif is_swarm_add_tool_call(tc_name, tc_args):
-                            pending_subagent_specs.extend(extract_swarm_specs(tc_args))
+                            if not is_inherited:
+                                pending_subagent_specs.extend(
+                                    extract_swarm_specs(tc_args)
+                                )
                         elif tc_name in ("view_file", "read_file") and clean_path:
                             norm_path = clean_path.lower()
                             if norm_path in seen_files:
-                                redundant_reads += 1
+                                if not is_inherited:
+                                    redundant_reads += 1
                             else:
                                 seen_files.add(norm_path)
                         elif tc_name in ("write_to_file", "write_file"):
-                            code = (
-                                tc_args.get("Content")
-                                or tc_args.get("CodeContent")
-                                or ""
-                            )
-                            lines_written += len(str(code).splitlines())
+                            if not is_inherited:
+                                code = (
+                                    tc_args.get("Content")
+                                    or tc_args.get("CodeContent")
+                                    or ""
+                                )
+                                lines_written += len(str(code).splitlines())
                         elif tc_name in (
                             "edit_file",
                             "replace_file_content",
                             "multi_replace_file_content",
                         ):
-                            rep = (
-                                tc_args.get("Replacement")
-                                or tc_args.get("ReplacementContent")
-                                or ""
-                            )
-                            lines_edited += len(str(rep).splitlines())
+                            if not is_inherited:
+                                rep = (
+                                    tc_args.get("Replacement")
+                                    or tc_args.get("ReplacementContent")
+                                    or ""
+                                )
+                                lines_edited += len(str(rep).splitlines())
 
                         mcp_server = None
                         mcp_tool = None
@@ -570,6 +592,7 @@ def parse_conversation(
                                 "command_line": clean_cmd,
                                 "exit_code": exit_code,
                                 "is_error": is_error,
+                                "is_inherited": 1 if is_inherited else 0,
                             }
                         )
                 else:
@@ -578,7 +601,8 @@ def parse_conversation(
                     detail = clean[:60] + ("..." if len(clean) > 60 else "")
 
             elif step_type == "USER_INPUT":
-                user_prompts += 1
+                if not is_inherited:
+                    user_prompts += 1
                 activity = "User Request"
                 tool_or_source = "User"
                 category = "User Requests"
@@ -629,7 +653,8 @@ def parse_conversation(
                 primary_tool_name = tool_name
 
                 if (
-                    not is_swarm_dispatch_output(tool_name, content)
+                    not is_inherited
+                    and not is_swarm_dispatch_output(tool_name, content)
                     and is_swarm_add_tool_call(tool_name, tool_args)
                     and pending_subagent_specs
                     and (is_error or "Encountered error" in content)
@@ -641,30 +666,31 @@ def parse_conversation(
                     tool_or_source = "`invoke_subagent`"
                     category = "Tool Output: `invoke_subagent`"
                     found_cids = extract_invoked_subagent_ids(content)
-                    if not found_cids and is_error and pending_subagent_specs:
-                        pending_subagent_specs.pop(0)
-
-                    for ch_id in found_cids:
-                        spec = (
+                    if not is_inherited:
+                        if not found_cids and is_error and pending_subagent_specs:
                             pending_subagent_specs.pop(0)
-                            if pending_subagent_specs
-                            else {}
-                        )
-                        dispatched_subagents.append(
-                            {
-                                "id": ch_id,
-                                "role": spec.get("role")
-                                or spec.get("Role")
-                                or "Autonomous Worker",
-                                "type": spec.get("type")
-                                or spec.get("TypeName")
-                                or "self",
-                                "model": spec.get("model")
-                                or spec.get("Model")
-                                or "inherit",
-                                "step_index": step_idx,
-                            }
-                        )
+
+                        for ch_id in found_cids:
+                            spec = (
+                                pending_subagent_specs.pop(0)
+                                if pending_subagent_specs
+                                else {}
+                            )
+                            dispatched_subagents.append(
+                                {
+                                    "id": ch_id,
+                                    "role": spec.get("role")
+                                    or spec.get("Role")
+                                    or "Autonomous Worker",
+                                    "type": spec.get("type")
+                                    or spec.get("TypeName")
+                                    or "self",
+                                    "model": spec.get("model")
+                                    or spec.get("Model")
+                                    or "inherit",
+                                    "step_index": step_idx,
+                                }
+                            )
                     detail = (
                         f"Dispatched {len(found_cids)} subagent(s)"
                         if found_cids
@@ -675,17 +701,18 @@ def parse_conversation(
                     tool_or_source = "`manage_subagents`"
                     category = "Tool Output: `manage_subagents`"
                     parsed_agents = parse_manage_subagents_output(content)
-                    for pa in parsed_agents:
-                        _merge_dispatched_subagent(
-                            dispatched_subagents,
-                            {
-                                "id": pa.get("id") or pa.get("conversationId"),
-                                "role": pa.get("role", "Autonomous Worker"),
-                                "type": pa.get("type", "self"),
-                                "model": pa.get("model", "inherit"),
-                                "step_index": step_idx,
-                            },
-                        )
+                    if not is_inherited:
+                        for pa in parsed_agents:
+                            _merge_dispatched_subagent(
+                                dispatched_subagents,
+                                {
+                                    "id": pa.get("id") or pa.get("conversationId"),
+                                    "role": pa.get("role", "Autonomous Worker"),
+                                    "type": pa.get("type", "self"),
+                                    "model": pa.get("model", "inherit"),
+                                    "step_index": step_idx,
+                                },
+                            )
                     detail = (
                         f"Active subagent(s): {len(parsed_agents)}"
                         if parsed_agents
@@ -696,41 +723,42 @@ def parse_conversation(
                     tool_or_source = "`swarm`"
                     category = "Tool Output: `swarm`"
                     parsed_workers = parse_swarm_add_output(content)
-                    if not parsed_workers and is_error and pending_subagent_specs:
-                        pending_subagent_specs.pop(0)
-                    for pw in parsed_workers:
-                        spec = (
+                    if not is_inherited:
+                        if not parsed_workers and is_error and pending_subagent_specs:
                             pending_subagent_specs.pop(0)
-                            if pending_subagent_specs
-                            else {}
-                        )
-                        pw_role = pw.get("role") or ""
-                        spec_role = spec.get("role") or spec.get("Role") or ""
-                        role = (
-                            pw_role
-                            if pw_role and pw_role != "Swarm Worker"
-                            else (spec_role or pw_role or "Swarm Worker")
-                        )
-                        pw_model = pw.get("model") or ""
-                        spec_model = spec.get("model") or spec.get("Model") or ""
-                        model = (
-                            pw_model
-                            if pw_model and pw_model != "inherit"
-                            else (spec_model or pw_model or "inherit")
-                        )
-                        _merge_dispatched_subagent(
-                            dispatched_subagents,
-                            {
-                                "id": pw["id"],
-                                "role": role,
-                                "type": pw.get("type")
-                                or spec.get("type")
-                                or spec.get("TypeName")
-                                or "worker",
-                                "model": model,
-                                "step_index": step_idx,
-                            },
-                        )
+                        for pw in parsed_workers:
+                            spec = (
+                                pending_subagent_specs.pop(0)
+                                if pending_subagent_specs
+                                else {}
+                            )
+                            pw_role = pw.get("role") or ""
+                            spec_role = spec.get("role") or spec.get("Role") or ""
+                            role = (
+                                pw_role
+                                if pw_role and pw_role != "Swarm Worker"
+                                else (spec_role or pw_role or "Swarm Worker")
+                            )
+                            pw_model = pw.get("model") or ""
+                            spec_model = spec.get("model") or spec.get("Model") or ""
+                            model = (
+                                pw_model
+                                if pw_model and pw_model != "inherit"
+                                else (spec_model or pw_model or "inherit")
+                            )
+                            _merge_dispatched_subagent(
+                                dispatched_subagents,
+                                {
+                                    "id": pw["id"],
+                                    "role": role,
+                                    "type": pw.get("type")
+                                    or spec.get("type")
+                                    or spec.get("TypeName")
+                                    or "worker",
+                                    "model": model,
+                                    "step_index": step_idx,
+                                },
+                            )
                     detail = (
                         f"Dispatched {len(parsed_workers)} swarm worker(s)"
                         if parsed_workers
@@ -861,16 +889,32 @@ def parse_conversation(
                 "phase": phase,
                 "model_name": cur_model,
                 "detail": detail,
+                "is_inherited": 1 if is_inherited else 0,
             }
             if native_tok:
                 step_record.update(native_tok)
             steps.append(step_record)
 
     for brain_sub in discover_brain_dispatched_subagents(conv_dir, cid):
+        sub_step = brain_sub.get("step_index")
+        if (
+            sub_step is not None
+            and fork_step_index is not None
+            and int(sub_step) <= fork_step_index
+        ):
+            continue
         _merge_dispatched_subagent(dispatched_subagents, brain_sub)
 
+    own_steps = [
+        s
+        for s in steps
+        if not (
+            fork_step_index is not None and int(s["step_index"]) <= fork_step_index
+        )
+    ]
+
     duration_seconds, active_agent_seconds, active_pairing_seconds = (
-        compute_session_timings(steps, is_subagent=bool(detected_parent_id))
+        compute_session_timings(own_steps, is_subagent=bool(detected_parent_id))
     )
 
     total_tokens = int(total_chars / CHARS_PER_TOKEN)
@@ -896,7 +940,7 @@ def parse_conversation(
         parsed_blocks.extend(block_parser.load_tool_schemas())
 
     # Calculate billed cost based on steps
-    cost_summary = recompute_step_costs(steps, cur_model)
+    cost_summary = recompute_step_costs(steps, cur_model, fork_step_index=fork_step_index)
     total_billed_cost = cost_summary["billed_cost"]
     total_billed_input_tokens = int(cost_summary["billed_input_tokens"])
     total_billed_output_tokens = int(cost_summary["billed_output_tokens"])
@@ -906,7 +950,14 @@ def parse_conversation(
     compaction_count = int(cost_summary["compaction_count"])
     pruned_tokens = int(cost_summary["pruned_tokens"])
 
-    if not models_used and cur_model:
+    own_models_used: list[str] = []
+    for s in own_steps:
+        m_name = s.get("model_name")
+        if m_name and m_name not in own_models_used:
+            own_models_used.append(m_name)
+    if own_models_used:
+        models_used = own_models_used
+    elif not models_used and cur_model:
         models_used = [cur_model]
     if not model_transitions and cur_model:
         model_transitions = [cur_model]
@@ -925,7 +976,11 @@ def parse_conversation(
         models_used_str = cur_model
 
     billed_tokens = total_billed_input_tokens + total_billed_output_tokens
-    est_tok = running_ctx if running_ctx > 0 else total_tokens
+    est_tok = (
+        total_tokens
+        if fork_step_index is not None
+        else (running_ctx if running_ctx > 0 else total_tokens)
+    )
     velocity = compute_active_velocity(
         est_tokens=est_tok,
         billed_tokens=billed_tokens,
@@ -934,6 +989,7 @@ def parse_conversation(
     )
 
     project = project_tracker.resolve()
+    own_tool_calls_count = sum(1 for te in tool_execs if not te.get("is_inherited"))
 
     return {
         "conversation": {
@@ -942,9 +998,11 @@ def parse_conversation(
             "project": project,
             "model_name": conv_model_name,
             "models_used": models_used_str,
-            "created_at": start_time or datetime.now(timezone.utc).isoformat(),
+            "created_at": own_start_time
+            or start_time
+            or datetime.now(timezone.utc).isoformat(),
             "updated_at": end_time or datetime.now(timezone.utc).isoformat(),
-            "total_steps": len(steps),
+            "total_steps": len(own_steps),
             "total_characters": total_chars,
             "total_tokens": total_tokens,
             "active_context_tokens": running_ctx,
@@ -954,7 +1012,7 @@ def parse_conversation(
             "velocity": velocity,
             "thinking_tokens": total_thinking_tokens,
             "user_prompts": user_prompts,
-            "tool_calls_count": len(tool_execs),
+            "tool_calls_count": own_tool_calls_count,
             "redundant_file_reads": redundant_reads,
             "lines_written": lines_written,
             "lines_edited": lines_edited,
@@ -971,6 +1029,8 @@ def parse_conversation(
             "compaction_count": compaction_count,
             "pruned_tokens": pruned_tokens,
             "has_explicit_model": has_explicit_model,
+            "forked_from_id": forked_from_id,
+            "fork_step_index": fork_step_index,
         },
         "steps": steps,
         "tool_executions": tool_execs,
@@ -981,7 +1041,10 @@ def parse_conversation(
 def _recompute_conv_costs(data: dict, active_model: str) -> None:
     conv = data["conversation"]
     steps = data["steps"]
-    metrics = recompute_step_costs(steps, active_model)
+    fork_step_index = conv.get("fork_step_index")
+    metrics = recompute_step_costs(
+        steps, active_model, fork_step_index=fork_step_index
+    )
     conv["billed_cost"] = metrics["billed_cost"]
     conv["billed_input_tokens"] = metrics["billed_input_tokens"]
     conv["billed_output_tokens"] = metrics["billed_output_tokens"]
@@ -993,9 +1056,13 @@ def _recompute_conv_costs(data: dict, active_model: str) -> None:
 
     billed_tokens = conv["billed_input_tokens"] + conv["billed_output_tokens"]
     est_tok = (
-        conv.get("active_context_tokens")
-        if conv.get("active_context_tokens", 0) > 0
-        else conv.get("total_tokens", 0)
+        conv.get("total_tokens", 0)
+        if fork_step_index is not None
+        else (
+            conv.get("active_context_tokens")
+            if conv.get("active_context_tokens", 0) > 0
+            else conv.get("total_tokens", 0)
+        )
     )
     conv["velocity"] = compute_active_velocity(
         est_tokens=est_tok,
@@ -1486,6 +1553,13 @@ def run_backfill(
                     "invoking_step_index"
                 )
 
+                vel_est_tokens = (
+                    conv.get("total_tokens", 0)
+                    if conv.get("fork_step_index") is not None
+                    else conv.get(
+                        "active_context_tokens", conv.get("total_tokens", 0)
+                    )
+                )
                 if (
                     parent_id is not None
                     or depth > 0
@@ -1494,9 +1568,7 @@ def run_backfill(
                     conv["active_pairing_seconds"] = 0.0
                     data["active_pairing_seconds"] = 0.0
                     conv["velocity"] = compute_active_velocity(
-                        est_tokens=conv.get(
-                            "active_context_tokens", conv.get("total_tokens", 0)
-                        ),
+                        est_tokens=vel_est_tokens,
                         billed_tokens=(
                             conv.get("billed_input_tokens", 0)
                             + conv.get("billed_output_tokens", 0)
@@ -1507,9 +1579,7 @@ def run_backfill(
                     data["velocity"] = conv["velocity"]
                 elif "velocity" not in conv or not conv["velocity"]:
                     conv["velocity"] = compute_active_velocity(
-                        est_tokens=conv.get(
-                            "active_context_tokens", conv.get("total_tokens", 0)
-                        ),
+                        est_tokens=vel_est_tokens,
                         billed_tokens=(
                             conv.get("billed_input_tokens", 0)
                             + conv.get("billed_output_tokens", 0)
@@ -1599,9 +1669,9 @@ def run_backfill(
                         user_prompts, tool_calls_count, redundant_file_reads, lines_written, lines_edited, failed_tool_calls,
                         billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost,
                         parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
-                        compaction_count, pruned_tokens
+                        compaction_count, pruned_tokens, forked_from_id, fork_step_index
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
                         project = excluded.project,
@@ -1634,7 +1704,9 @@ def run_backfill(
                         subagent_type = excluded.subagent_type,
                         invoking_step_index = excluded.invoking_step_index,
                         compaction_count = excluded.compaction_count,
-                        pruned_tokens = excluded.pruned_tokens
+                        pruned_tokens = excluded.pruned_tokens,
+                        forked_from_id = excluded.forked_from_id,
+                        fork_step_index = excluded.fork_step_index
                 """,
                     (
                         conv["id"],
@@ -1670,6 +1742,8 @@ def run_backfill(
                         conv["invoking_step_index"],
                         conv.get("compaction_count", 0),
                         conv.get("pruned_tokens", 0),
+                        conv.get("forked_from_id"),
+                        conv.get("fork_step_index"),
                     ),
                 )
 
@@ -1697,11 +1771,13 @@ def run_backfill(
                     INSERT INTO steps (
                         conversation_id, step_index, created_at, source, step_type, category, activity,
                         tool_or_source, characters, est_tokens, thinking_tokens, phase, model_name, detail,
-                        billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost
+                        billed_cost, billed_input_tokens, billed_output_tokens, cache_read_tokens, cache_savings_cost,
+                        is_inherited
                     )
                     VALUES (:conversation_id, :step_index, :created_at, :source, :step_type, :category, :activity,
                             :tool_or_source, :characters, :est_tokens, :thinking_tokens, :phase, :model_name, :detail,
-                            :billed_cost, :billed_input_tokens, :billed_output_tokens, :cache_read_tokens, :cache_savings_cost)
+                            :billed_cost, :billed_input_tokens, :billed_output_tokens, :cache_read_tokens, :cache_savings_cost,
+                            :is_inherited)
                     ON CONFLICT(conversation_id, step_index) DO UPDATE SET
                         created_at = excluded.created_at,
                         source = excluded.source,
@@ -1719,7 +1795,8 @@ def run_backfill(
                         billed_input_tokens = excluded.billed_input_tokens,
                         billed_output_tokens = excluded.billed_output_tokens,
                         cache_read_tokens = excluded.cache_read_tokens,
-                        cache_savings_cost = excluded.cache_savings_cost
+                        cache_savings_cost = excluded.cache_savings_cost,
+                        is_inherited = excluded.is_inherited
                 """,
                     steps,
                 )
@@ -1731,8 +1808,8 @@ def run_backfill(
                 )
                 conn.executemany(
                     """
-                    INSERT INTO tool_executions (conversation_id, step_index, tool_name, mcp_server, mcp_tool, target_path, command_line, exit_code, is_error)
-                    VALUES (:conversation_id, :step_index, :tool_name, :mcp_server, :mcp_tool, :target_path, :command_line, :exit_code, :is_error)
+                    INSERT INTO tool_executions (conversation_id, step_index, tool_name, mcp_server, mcp_tool, target_path, command_line, exit_code, is_error, is_inherited)
+                    VALUES (:conversation_id, :step_index, :tool_name, :mcp_server, :mcp_tool, :target_path, :command_line, :exit_code, :is_error, :is_inherited)
                 """,
                     tools,
                 )
