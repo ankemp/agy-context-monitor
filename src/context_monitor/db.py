@@ -455,6 +455,21 @@ def _init_db_conn(conn: sqlite3.Connection) -> None:
     except Exception:
         pass
 
+    # Self-heal covering indexes on upgraded DBs missing newer trailing columns
+    _COVERING_INDEX_REQUIRED_COLS = {
+        "idx_steps_model_billed": {"cache_read_tokens", "is_inherited"},
+        "idx_tool_exec_name_cov": {"is_inherited"},
+        "idx_tool_exec_path_cov": {"is_inherited"},
+        "idx_tool_exec_mcp_cov": {"is_inherited"},
+    }
+    for idx_name, required_cols in _COVERING_INDEX_REQUIRED_COLS.items():
+        try:
+            idx_rows = cur.execute(f"PRAGMA index_info({idx_name})").fetchall()
+            if idx_rows and not required_cols.issubset({r[2] for r in idx_rows}):
+                conn.execute(f"DROP INDEX IF EXISTS {idx_name}")
+        except Exception:
+            pass
+
     # Now create indexes after migrations ensure columns exist
     try:
         conn.executescript(INDEXES_SQL)
@@ -1338,7 +1353,7 @@ def ensure_rollups_synced(conn: sqlite3.Connection, force: bool = False) -> None
             # Check if steps table has data; if empty, nothing to build
             has_steps = (
                 cur.execute(
-                    "SELECT 1 FROM steps WHERE created_at IS NOT NULL AND created_at != '' LIMIT 1"
+                    f"SELECT 1 FROM steps WHERE created_at IS NOT NULL AND created_at != ''{non_inherited_sql(cur, 'steps')} LIMIT 1"
                 ).fetchone()
                 is not None
             )

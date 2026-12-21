@@ -1026,6 +1026,8 @@ def apply_step_model_switch(
 def apply_native_step_models_fallback(
     native_step_models: dict[int, str],
     steps: list[dict],
+    *,
+    fork_step_index: int | None = None,
 ) -> tuple[str, str, list[str], list[str]]:
     """
     Applies ground-truth native step models from gen_metadata SQLite to steps.
@@ -1039,13 +1041,21 @@ def apply_native_step_models_fallback(
     first_native = sorted_native[0][1]
     cur_model = sorted_native[-1][1]
 
+    own_native = (
+        [(idx, m) for idx, m in sorted_native if idx > fork_step_index]
+        if fork_step_index is not None
+        else []
+    )
+    summary_source = own_native if own_native else sorted_native
+    first_model = summary_source[0][1]
+
     models_used: list[str] = []
-    for _, m in sorted_native:
+    for _, m in summary_source:
         if m not in models_used:
             models_used.append(m)
 
     model_transitions: list[str] = []
-    for _, m in sorted_native:
+    for _, m in summary_source:
         if not model_transitions or model_transitions[-1] != m:
             model_transitions.append(m)
 
@@ -1053,11 +1063,14 @@ def apply_native_step_models_fallback(
         s_idx = s.get("step_index", 0)
         if s_idx in native_step_models:
             s["model_name"] = native_step_models[s_idx]
+        elif fork_step_index is not None and own_native and s_idx > fork_step_index:
+            preceding_own = [m for idx, m in own_native if idx <= s_idx]
+            s["model_name"] = preceding_own[-1] if preceding_own else own_native[0][1]
         else:
             preceding = [m for idx, m in sorted_native if idx <= s_idx]
             s["model_name"] = preceding[-1] if preceding else first_native
 
-    return first_native, cur_model, models_used, model_transitions
+    return first_model, cur_model, models_used, model_transitions
 
 
 def upsert_dispatched_subagent_stubs(
@@ -1088,12 +1101,12 @@ def upsert_dispatched_subagent_stubs(
     if valid_child_ids:
         placeholders = ",".join("?" for _ in valid_child_ids)
         conn.execute(
-            f"DELETE FROM conversations WHERE parent_id = ? AND (total_steps IS NULL OR total_steps = 0) AND id NOT IN ({placeholders})",
+            f"DELETE FROM conversations WHERE parent_id = ? AND (total_steps IS NULL OR total_steps = 0) AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.conversation_id = conversations.id) AND id NOT IN ({placeholders})",
             [parent_id, *valid_child_ids],
         )
     else:
         conn.execute(
-            "DELETE FROM conversations WHERE parent_id = ? AND (total_steps IS NULL OR total_steps = 0)",
+            "DELETE FROM conversations WHERE parent_id = ? AND (total_steps IS NULL OR total_steps = 0) AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.conversation_id = conversations.id)",
             (parent_id,),
         )
 
@@ -1156,11 +1169,11 @@ def upsert_dispatched_subagent_stubs(
                     excluded.project
                 ),
                 model_name = CASE
-                    WHEN conversations.total_steps IS NULL OR conversations.total_steps = 0 OR conversations.model_name IS NULL OR conversations.model_name = '' THEN excluded.model_name
+                    WHEN ((conversations.total_steps IS NULL OR conversations.total_steps = 0) AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.conversation_id = conversations.id)) OR conversations.model_name IS NULL OR conversations.model_name = '' THEN excluded.model_name
                     ELSE conversations.model_name
                 END,
                 models_used = CASE
-                    WHEN conversations.total_steps IS NULL OR conversations.total_steps = 0 OR conversations.models_used IS NULL OR conversations.models_used = '' THEN excluded.models_used
+                    WHEN ((conversations.total_steps IS NULL OR conversations.total_steps = 0) AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.conversation_id = conversations.id)) OR conversations.models_used IS NULL OR conversations.models_used = '' THEN excluded.models_used
                     ELSE conversations.models_used
                 END
             """,
