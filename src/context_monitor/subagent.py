@@ -35,6 +35,7 @@ __all__ = [
     "is_swarm_dispatch_output",
     "is_valid_subagent_id",
     "parse_manage_subagents_output",
+    "parse_pb_fields",
     "parse_swarm_add_output",
     "upsert_dispatched_subagent_stubs",
 ]
@@ -96,7 +97,7 @@ def _decode_packed_varints(data: bytes) -> list[int]:
     return values
 
 
-def _parse_pb_fields(data: bytes) -> list[tuple[int, int, int | bytes]]:
+def parse_pb_fields(data: bytes) -> list[tuple[int, int, int | bytes]]:
     """
     Parses top-level protobuf fields from `data` into tuples of (field_num, wire_type, value).
     Guards against malformed wire types and out-of-bounds byte lengths, returning partial results.
@@ -148,6 +149,9 @@ def _parse_pb_fields(data: bytes) -> list[tuple[int, int, int | bytes]]:
             break
 
     return fields
+
+
+_parse_pb_fields = parse_pb_fields
 
 
 def extract_native_step_models(
