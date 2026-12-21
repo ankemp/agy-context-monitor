@@ -626,7 +626,7 @@ def parse_conversation(
                 category = "System: Background Task Outputs"
                 pending_tool_calls = []
                 detail = extract_system_message_detail(content)
-                if not seen_planner_response:
+                if not seen_planner_response and not is_inherited:
                     if not detected_parent_id:
                         cand_parent = extract_parent_id_from_message(content)
                         if cand_parent:
@@ -925,7 +925,9 @@ def parse_conversation(
             cur_model,
             models_used,
             model_transitions,
-        ) = apply_native_step_models_fallback(native_step_models, steps)
+        ) = apply_native_step_models_fallback(
+            native_step_models, steps, fork_step_index=fork_step_index
+        )
 
     has_explicit_model = bool(first_model is not None)
     if first_model is None:
@@ -951,12 +953,17 @@ def parse_conversation(
     pruned_tokens = int(cost_summary["pruned_tokens"])
 
     own_models_used: list[str] = []
+    own_model_transitions: list[str] = []
     for s in own_steps:
         m_name = s.get("model_name")
-        if m_name and m_name not in own_models_used:
-            own_models_used.append(m_name)
+        if m_name:
+            if m_name not in own_models_used:
+                own_models_used.append(m_name)
+            if not own_model_transitions or own_model_transitions[-1] != m_name:
+                own_model_transitions.append(m_name)
     if own_models_used:
         models_used = own_models_used
+        model_transitions = own_model_transitions
     elif not models_used and cur_model:
         models_used = [cur_model]
     if not model_transitions and cur_model:
@@ -1153,11 +1160,7 @@ def run_backfill(
             while queue:
                 cur_dir = queue.pop(0)
                 cur_id = cur_dir.name
-                child_ids: list[str] = [
-                    sub["id"]
-                    for sub in discover_brain_dispatched_subagents(cur_dir, cur_id)
-                    if sub.get("id")
-                ]
+                child_ids: list[str] = []
                 if cur_id not in parsed_cache:
                     parsed_cache[cur_id] = parse_conversation(
                         cur_dir, conversations_dir=conversations_dir
@@ -1358,8 +1361,67 @@ def run_backfill(
                         e_role = el[4]
                         e_type = el[5]
                         e_step = el[6]
-                    if e_pid and is_valid_subagent_id(e_pid) and e_id not in parent_map:
-                        parent_map[e_id] = e_pid
+                    if e_pid and is_valid_subagent_id(e_pid):
+                        is_stolen = False
+                        restored_pid = None
+                        if e_pid in data_by_id:
+                            f_conv = data_by_id[e_pid]["conversation"]
+                            f_step = f_conv.get("fork_step_index")
+                            f_dispatched = {
+                                ch.get("id")
+                                for ch in f_conv.get("dispatched_subagents", [])
+                                if isinstance(ch, dict)
+                            }
+                            if (
+                                f_step is not None
+                                and e_id not in f_dispatched
+                                and (e_step is None or int(e_step) <= int(f_step))
+                            ):
+                                is_stolen = True
+                                orig_parent = f_conv.get("forked_from_id")
+                                restored_pid = parent_map.get(e_id) or (
+                                    orig_parent
+                                    if (
+                                        orig_parent
+                                        and is_valid_subagent_id(orig_parent)
+                                        and orig_parent != e_id
+                                    )
+                                    else None
+                                )
+                        if is_stolen:
+                            if restored_pid and e_id not in parent_map:
+                                parent_map[e_id] = restored_pid
+                            if e_id not in data_by_id:
+                                if restored_pid:
+                                    conn.execute(
+                                        "INSERT OR IGNORE INTO conversations (id, title, root_id, depth) VALUES (?, ?, ?, 0)",
+                                        (
+                                            restored_pid,
+                                            f"Conversation {restored_pid[:8]}",
+                                            restored_pid,
+                                        ),
+                                    )
+                                    prow = conn.execute(
+                                        "SELECT root_id, depth FROM conversations WHERE id = ?",
+                                        (restored_pid,),
+                                    ).fetchone()
+                                    new_root = (
+                                        (prow[0] or restored_pid)
+                                        if prow
+                                        else restored_pid
+                                    )
+                                    new_depth = ((prow[1] or 0) + 1) if prow else 1
+                                    conn.execute(
+                                        "UPDATE conversations SET parent_id = ?, root_id = ?, depth = ? WHERE id = ?",
+                                        (restored_pid, new_root, new_depth, e_id),
+                                    )
+                                else:
+                                    conn.execute(
+                                        "UPDATE conversations SET parent_id = NULL, root_id = id, depth = 0 WHERE id = ?",
+                                        (e_id,),
+                                    )
+                        elif e_id not in parent_map:
+                            parent_map[e_id] = e_pid
                     if e_role and e_id not in subagent_meta:
                         subagent_meta[e_id] = {
                             "role": e_role,
