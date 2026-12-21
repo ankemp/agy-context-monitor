@@ -32,6 +32,8 @@ __all__ = [
     "insert_quota_reset_events",
     "get_quota_reset_events",
     "get_latest_quota_reset",
+    "has_column",
+    "non_inherited_sql",
     "refresh_conversation_rollups",
     "ensure_rollups_synced",
     "invalidate_rollups_sync_cache",
@@ -76,6 +78,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     invoking_step_index INTEGER,
     compaction_count INTEGER DEFAULT 0,
     pruned_tokens INTEGER DEFAULT 0,
+    forked_from_id TEXT,
+    fork_step_index INTEGER,
     FOREIGN KEY (parent_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
@@ -100,6 +104,7 @@ CREATE TABLE IF NOT EXISTS steps (
     billed_output_tokens INTEGER DEFAULT 0,
     cache_read_tokens INTEGER DEFAULT 0,
     cache_savings_cost REAL DEFAULT 0.0,
+    is_inherited INTEGER DEFAULT 0,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
     UNIQUE(conversation_id, step_index)
 );
@@ -115,6 +120,7 @@ CREATE TABLE IF NOT EXISTS tool_executions (
     command_line TEXT,
     exit_code INTEGER,
     is_error INTEGER DEFAULT 0,
+    is_inherited INTEGER DEFAULT 0,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
@@ -186,6 +192,7 @@ CREATE INDEX IF NOT EXISTS idx_conversations_models_used ON conversations(models
 CREATE INDEX IF NOT EXISTS idx_conversations_parent ON conversations(parent_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_root ON conversations(root_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_depth ON conversations(depth);
+CREATE INDEX IF NOT EXISTS idx_conversations_forked_from_id ON conversations(forked_from_id);
 CREATE INDEX IF NOT EXISTS idx_steps_created ON steps(created_at);
 CREATE INDEX IF NOT EXISTS idx_steps_conv_step ON steps(conversation_id, step_index);
 CREATE INDEX IF NOT EXISTS idx_steps_category ON steps(category);
@@ -288,6 +295,37 @@ def init_db(db_or_conn: Path | str | sqlite3.Connection | None = None):
             _init_db_conn(conn)
 
 
+_INSPECTABLE_TABLES = frozenset({"conversations", "steps", "tool_executions"})
+_VALID_SQL_ALIASES = frozenset({"", "s", "t", "te", "steps", "tool_executions"})
+
+
+def has_column(
+    conn_or_cur: sqlite3.Connection | sqlite3.Cursor, table: str, column: str
+) -> bool:
+    """Returns True if the given whitelisted table contains column; False on missing column or error."""
+    if table not in _INSPECTABLE_TABLES:
+        raise ValueError(f"Unsupported table for column inspection: {table!r}")
+    try:
+        rows = conn_or_cur.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.OperationalError:
+        return False
+    return any(row[1] == column for row in rows)
+
+
+def non_inherited_sql(
+    conn_or_cur: sqlite3.Connection | sqlite3.Cursor,
+    table: str = "steps",
+    alias: str = "",
+) -> str:
+    """Returns an AND filter excluding inherited fork rows when the schema supports is_inherited."""
+    if alias not in _VALID_SQL_ALIASES:
+        raise ValueError(f"Unsupported SQL table alias: {alias!r}")
+    if not has_column(conn_or_cur, table, "is_inherited"):
+        return ""
+    col = f"{alias}.is_inherited" if alias else "is_inherited"
+    return f" AND COALESCE({col}, 0) = 0"
+
+
 def _add_missing_columns(
     conn: sqlite3.Connection,
     cur: sqlite3.Cursor,
@@ -344,6 +382,8 @@ def _init_db_conn(conn: sqlite3.Connection) -> None:
         ("compaction_count", "INTEGER DEFAULT 0"),
         ("pruned_tokens", "INTEGER DEFAULT 0"),
         ("models_used", "TEXT"),
+        ("forked_from_id", "TEXT"),
+        ("fork_step_index", "INTEGER"),
     ]
     _add_missing_columns(conn, cur, "conversations", conv_new_cols)
 
@@ -357,11 +397,16 @@ def _init_db_conn(conn: sqlite3.Connection) -> None:
         ("billed_output_tokens", "INTEGER DEFAULT 0"),
         ("cache_read_tokens", "INTEGER DEFAULT 0"),
         ("cache_savings_cost", "REAL DEFAULT 0.0"),
+        ("is_inherited", "INTEGER DEFAULT 0"),
     ]
     _add_missing_columns(conn, cur, "steps", step_new_cols)
 
     # Tool executions column migrations
-    tool_new_cols = [("mcp_server", "TEXT"), ("mcp_tool", "TEXT")]
+    tool_new_cols = [
+        ("mcp_server", "TEXT"),
+        ("mcp_tool", "TEXT"),
+        ("is_inherited", "INTEGER DEFAULT 0"),
+    ]
     _add_missing_columns(conn, cur, "tool_executions", tool_new_cols)
 
     # Quota state column migrations
@@ -974,7 +1019,10 @@ def _populate_hourly_model_rollups(
     conn: sqlite3.Connection, conversation_id: str | None = None
 ) -> None:
     """Deletes and recomputes hourly_model_rollups for all rows or one conversation."""
-    where_filter = "s.created_at IS NOT NULL AND s.created_at != ''"
+    where_filter = (
+        "s.created_at IS NOT NULL AND s.created_at != ''"
+        + non_inherited_sql(conn, "steps", "s")
+    )
     params: tuple[Any, ...] = ()
     try:
         if conversation_id is not None:
@@ -1020,7 +1068,10 @@ def _populate_hourly_step_rollups(
     conn: sqlite3.Connection, conversation_id: str | None = None
 ) -> None:
     """Deletes and recomputes hourly_step_rollups for all rows or one conversation."""
-    where_filter = "created_at IS NOT NULL AND created_at != ''"
+    where_filter = (
+        "created_at IS NOT NULL AND created_at != ''"
+        + non_inherited_sql(conn, "steps")
+    )
     params: tuple[Any, ...] = ()
     if conversation_id is not None:
         conn.execute(
@@ -1188,7 +1239,10 @@ def _query_rollup_sync_stats(
     cur: sqlite3.Cursor, conversation_id: str | None = None
 ) -> tuple[RollupStats, RollupStats]:
     """Queries aggregate step and rollup stats globally or for one conversation."""
-    step_where = "created_at IS NOT NULL AND created_at != ''"
+    step_where = (
+        "created_at IS NOT NULL AND created_at != ''"
+        + non_inherited_sql(cur, "steps")
+    )
     rollup_where = ""
     params: tuple[Any, ...] = ()
     if conversation_id is not None:
@@ -1232,16 +1286,17 @@ def _query_rollup_sync_stats(
 
 def _needs_step_rollup_backfill(cur: sqlite3.Cursor) -> bool:
     """Returns True if any historical rollup row lacks backfilled billed_input_tokens."""
+    non_inh = non_inherited_sql(cur, "steps", "s")
     return (
         cur.execute(
-            """
+            f"""
             SELECT 1 FROM hourly_step_rollups r
             WHERE r.billed_tokens > 0
               AND COALESCE(r.billed_input_tokens, 0) = 0
               AND EXISTS (
                   SELECT 1 FROM steps s
                   WHERE s.conversation_id = r.conversation_id
-                    AND COALESCE(s.billed_input_tokens, 0) > 0
+                    AND COALESCE(s.billed_input_tokens, 0) > 0{non_inh}
               )
             LIMIT 1
             """
