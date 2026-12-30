@@ -3287,3 +3287,248 @@ def test_compute_weekly_cycle_capacities_historical_and_dedup(tmp_path: Path):
         )
 
 
+def test_sum_window_billed_cost_via_rollups_matches_raw_steps_across_boundaries(
+    tmp_path: Path,
+):
+    """Rollup-backed window cost matches raw steps across partial, exact, and sub-2h windows."""
+    from context_monitor.db import refresh_conversation_rollups
+    from context_monitor.quota import (
+        _sum_window_billed_cost,
+        _sum_window_billed_cost_via_rollups,
+    )
+
+    db_file = tmp_path / "rollup_boundaries.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.executemany(
+            "INSERT INTO conversations (id, title) VALUES (?, ?)",
+            [("c1", "Conv 1"), ("c2", "Conv 2")],
+        )
+        conn.executemany(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, created_at, model_name, billed_cost, is_inherited
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                # Before exact start 2026-12-02T10:00:00Z
+                ("c1", 1, "2026-12-02T09:59:59Z", "Gemini 4 Neon (High)", 1.25, 0),
+                # Exact start hour boundary :00:00
+                ("c1", 2, "2026-12-02T10:00:00Z", "Gemini 4 Neon (High)", 2.50, 0),
+                ("c1", 3, "2026-12-02T10:30:00Z", "Claude Opus 4.6", 4.75, 0),
+                # Mid-hour boundary
+                ("c1", 4, "2026-12-02T10:45:00Z", "Gemini 4 Neon (High)", 3.00, 0),
+                ("c1", 5, "2026-12-02T10:59:59Z", "Claude Opus 4.6", 5.25, 0),
+                # Inherited step should be excluded in both raw and rollup paths
+                ("c1", 6, "2026-12-02T11:15:00Z", "Gemini 4 Neon (High)", 99.00, 1),
+                ("c1", 7, "2026-12-02T11:20:00Z", "Claude Opus 4.6", 88.00, 1),
+                # Interior full hours across multiple days
+                ("c2", 1, "2026-12-02T12:00:00Z", "Gemini 4 Neon (High)", 10.10, 0),
+                ("c2", 2, "2026-12-03T08:30:15Z", "Claude Opus 4.6", 20.20, 0),
+                ("c2", 3, "2026-12-04T00:00:00Z", "Gemini 4 Neon (High)", 15.30, 0),
+                # Exact end hour boundary :00:00 and slightly after
+                ("c2", 4, "2026-12-04T15:00:00Z", "Gemini 4 Neon (High)", 6.40, 0),
+                ("c2", 5, "2026-12-04T15:00:01Z", "Claude Opus 4.6", 7.80, 0),
+                ("c2", 6, "2026-12-04T15:30:00Z", "Gemini 4 Neon (High)", 8.90, 0),
+                ("c2", 7, "2026-12-04T15:45:00Z", "Claude Opus 4.6", 9.10, 0),
+            ],
+        )
+        conn.commit()
+        refresh_conversation_rollups(conn, "c1")
+        refresh_conversation_rollups(conn, "c2")
+
+        windows = [
+            # (a) Partial-hour start & end
+            (
+                datetime(2026, 12, 2, 10, 30, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 4, 15, 30, 0, tzinfo=timezone.utc),
+            ),
+            # (b) Exact :00:00 start & end (with boundary rows present)
+            (
+                datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 4, 15, 0, 0, tzinfo=timezone.utc),
+            ),
+            # (b2) Exact :00:00 start & end with empty boundary slices
+            (
+                datetime(2026, 12, 2, 11, 0, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 4, 14, 0, 0, tzinfo=timezone.utc),
+            ),
+            # (c) Sub-2-hour window with no interior hours
+            (
+                datetime(2026, 12, 2, 10, 15, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 2, 11, 30, 0, tzinfo=timezone.utc),
+            ),
+        ]
+
+        for start_dt, end_dt in windows:
+            for is_3p in (False, True):
+                raw = _sum_window_billed_cost(conn, start_dt, end_dt, is_3p)
+                via_rollup = _sum_window_billed_cost_via_rollups(
+                    conn, start_dt, end_dt, is_3p
+                )
+                assert raw is not None
+                assert via_rollup is not None
+                assert via_rollup == pytest.approx(raw, abs=1e-6)
+
+
+def test_sum_window_billed_cost_via_rollups_falls_back_when_rollups_empty(
+    tmp_path: Path,
+):
+    """When hourly_model_rollups is empty, falls back to exact raw steps sum."""
+    from context_monitor.quota import (
+        _sum_window_billed_cost,
+        _sum_window_billed_cost_via_rollups,
+    )
+
+    db_file = tmp_path / "rollup_empty.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute("INSERT INTO conversations (id, title) VALUES ('c1', 'Conv 1')")
+        conn.executemany(
+            """
+            INSERT INTO steps (conversation_id, step_index, created_at, model_name, billed_cost)
+            VALUES ('c1', ?, ?, ?, ?)
+            """,
+            [
+                (1, "2026-12-02T10:15:00Z", "Gemini 4 Neon (High)", 12.50),
+                (2, "2026-12-03T12:00:00Z", "Gemini 4 Neon (High)", 30.00),
+                (3, "2026-12-03T14:30:00Z", "Claude Opus 4.6", 25.00),
+            ],
+        )
+        conn.commit()
+        assert (
+            conn.execute("SELECT COUNT(*) FROM hourly_model_rollups").fetchone()[0] == 0
+        )
+
+        start_dt = datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc)
+        end_dt = datetime(2026, 12, 4, 15, 0, 0, tzinfo=timezone.utc)
+        for is_3p in (False, True):
+            raw = _sum_window_billed_cost(conn, start_dt, end_dt, is_3p)
+            via_rollup = _sum_window_billed_cost_via_rollups(
+                conn, start_dt, end_dt, is_3p
+            )
+            assert raw is not None
+            assert via_rollup is not None
+            assert via_rollup == pytest.approx(raw, abs=1e-6)
+
+
+def test_compute_weekly_cycle_capacities_caches_closed_cycles_and_invalidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Closed weekly cycles cache by DB fingerprint, copy on read, invalidate, and bypass in transactions."""
+    import context_monitor.quota as quota_mod
+    from context_monitor.db import refresh_conversation_rollups
+    from context_monitor.quota import (
+        compute_weekly_cycle_capacities,
+        invalidate_weekly_cycle_cache,
+    )
+
+    db_file = tmp_path / "cycle_cache.db"
+    init_db(db_file)
+    invalidate_weekly_cycle_cache()
+    with get_db_connection(db_file) as conn:
+        conn.execute("INSERT INTO conversations (id, title) VALUES ('c1', 'Conv')")
+        conn.executemany(
+            """
+            INSERT INTO steps (conversation_id, step_index, created_at, model_name, billed_cost)
+            VALUES ('c1', ?, ?, ?, ?)
+            """,
+            [
+                (1, "2026-12-03T12:00:00Z", "Gemini 4 Neon (High)", 1000.0),
+                (2, "2026-12-08T12:00:00Z", "Gemini 4 Neon (High)", 1600.0),
+                (3, "2026-12-15T12:00:00Z", "Gemini 4 Neon (High)", 100.0),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO quota_reset_events (
+                bucket_id, group_name, window, event_type, reset_at, detected_at,
+                old_remaining_fraction, new_remaining_fraction, delta_fraction,
+                old_reset_time, new_reset_time, source
+            ) VALUES (?, 'Gemini', 'weekly', ?, ?, ?, ?, ?, ?, ?, ?, 'python')
+            """,
+            [
+                (
+                    "gemini-weekly",
+                    "early_reset",
+                    "2026-12-05T22:11:14Z",
+                    "2026-12-05T22:11:14Z",
+                    0.50,
+                    1.0,
+                    0.50,
+                    "2026-12-08T12:00:00Z",
+                    "2026-12-12T21:51:22Z",
+                ),
+                (
+                    "gemini-weekly",
+                    "scheduled",
+                    "2026-12-12T21:51:22Z",
+                    "2026-12-12T21:51:22Z",
+                    0.20,
+                    1.0,
+                    0.80,
+                    "2026-12-12T21:51:22Z",
+                    "2026-12-19T21:51:22Z",
+                ),
+            ],
+        )
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini",
+                    "window": "weekly",
+                    "remaining_fraction": 0.85,
+                    "reset_time": "2026-12-19T21:51:22Z",
+                    "calibrated_capacity": 560.0,
+                    "fetched_at": "2026-12-15T12:00:00Z",
+                }
+            ],
+        )
+        conn.commit()
+        refresh_conversation_rollups(conn, "c1")
+
+        calls = 0
+        orig_fn = quota_mod._sum_window_billed_cost_via_rollups
+
+        def spy_sum(c, s, e, is_3p):
+            nonlocal calls
+            calls += 1
+            return orig_fn(c, s, e, is_3p)
+
+        monkeypatch.setattr(quota_mod, "_sum_window_billed_cost_via_rollups", spy_sum)
+
+        # First call populates cache
+        first = compute_weekly_cycle_capacities(conn, "gemini-weekly")
+        assert len(first) == 3
+        assert calls == 2
+
+        # Second call hits cache without calling rollup helper
+        second = compute_weekly_cycle_capacities(conn, "gemini-weekly")
+        assert second == first
+        assert calls == 2
+
+        # Caller mutation must not corrupt cached closed cycles
+        second[0]["capacity"] = -999.0
+        third = compute_weekly_cycle_capacities(conn, "gemini-weekly")
+        assert third[0]["capacity"] == first[0]["capacity"]
+        assert calls == 2
+
+        # Explicit invalidation forces recomputation
+        invalidate_weekly_cycle_cache(db_file)
+        fourth = compute_weekly_cycle_capacities(conn, "gemini-weekly")
+        assert fourth == first
+        assert calls == 4
+
+        # Active transaction bypasses cache
+        conn.execute("BEGIN")
+        try:
+            fifth = compute_weekly_cycle_capacities(conn, "gemini-weekly")
+            assert fifth == first
+            assert calls == 6
+        finally:
+            conn.rollback()
+
+
+
