@@ -2783,6 +2783,64 @@ def test_conversations_hierarchy_lazy_subagents_parity_and_endpoint(tmp_path):
         conn.close()
 
 
+def test_subagent_metadata_eager_lazy_parity_edge_cases(tmp_path):
+    """Verify eager/lazy subagent_models and subagent_search_index match on ordering, NULL fallbacks, full UUIDs, timestamps, and newline delimiter."""
+    db_file = tmp_path / "test_parity_edge_cases.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    try:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, models_used, created_at, updated_at,
+                total_steps, total_tokens, duration_seconds, active_agent_seconds, active_pairing_seconds,
+                billed_cost, billed_input_tokens, billed_output_tokens,
+                cache_read_tokens, cache_savings_cost,
+                parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                compaction_count, pruned_tokens
+            ) VALUES
+            ('root-edge', 'Root Edge', 'proj-e', 'Gemini 3.8 Pro', 'Gemini 3.8 Pro',
+             '2026-12-10T10:00:00Z', '2026-12-10T12:00:00Z',
+             5, 1000, 7200, 60.0, 120.0,
+             0.50, 500, 100, 0, 0.0,
+             NULL, 'root-edge', 0, NULL, NULL, NULL, 0, 0),
+            ('abcdef12-3456-7890-aaaa-bbbbbbbbbbbb', 'Descendant One', 'proj-e',
+             'ExtraModel', 'Claude Sonnet 4 (Thinking)',
+             '2026-12-10T10:05:00Z', '2026-12-10T11:15:00Z',
+             4, 800, 4200, 30.0, 0.0,
+             0.20, 400, 80, 0, 0.0,
+             'root-edge', 'root-edge', 1, 'Worker One', 'self', 3, 0, 0),
+            ('desc-two-null-model', 'Descendant Two', 'proj-e',
+             NULL, 'Gemini 3.8 Pro',
+             '2026-12-10T10:02:00Z', NULL,
+             3, 600, 600, 20.0, 0.0,
+             0.10, 300, 60, 0, 0.0,
+             'root-edge', 'root-edge', 1, 'Worker Two', 'research', 1, 0, 0)
+            """
+        )
+        conn.commit()
+
+        eager = query_conversations_list(conn, view_mode="hierarchy", include_subagents=True)
+        lazy = query_conversations_list(conn, view_mode="hierarchy", include_subagents=False)
+
+        e_root = next(c for c in eager if c["id"] == "root-edge")
+        l_root = next(c for c in lazy if c["id"] == "root-edge")
+
+        assert e_root["subagent_models"] == l_root["subagent_models"]
+        assert "ExtraModel" in l_root["subagent_models"]
+        assert "Claude Sonnet 4 (Thinking)" in l_root["subagent_models"]
+
+        assert e_root["subagent_search_index"] == l_root["subagent_search_index"]
+        idx = l_root["subagent_search_index"]
+        assert "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb" in idx
+        assert "2026-12-10" in idx
+        assert "gemini" in idx
+        assert "claude sonnet 4" in idx.split("\n")
+        assert "|" not in idx
+    finally:
+        conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -10624,6 +10624,52 @@ def test_broadcast_sse_fallback_invalidates_weekly_cycle_cache(monkeypatch):
     assert len(called) == 1
 
 
+def test_standalone_library_entrypoints_sync_quota(tmp_path, monkeypatch):
+    """Standalone library helpers sync quota live; HTTP-facing query helpers default to cached reads."""
+    from context_monitor.dashboard import api_routes
+    from context_monitor.db import get_db_connection, init_db
+
+    db_file = tmp_path / "test_standalone_quota.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    try:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens
+            ) VALUES (
+                'conv-q1', 'Quota Test', 'proj-q', 'Gemini 3.8 Pro',
+                '2026-12-10T10:00:00Z', '2026-12-10T10:05:00Z',
+                1, 100, 0.01, 50, 50
+            )
+            """
+        )
+        conn.commit()
+
+        sync_calls = []
+
+        def fake_sync(c):
+            sync_calls.append(c)
+            return []
+
+        monkeypatch.setattr(api_routes, "sync_and_get_quota_state", fake_sync)
+
+        # HTTP-facing query helpers default to cached reads
+        api_routes.query_summary_data(conn)
+        assert len(sync_calls) == 0
+        api_routes.query_session_details(conn, "conv-q1")
+        assert len(sync_calls) == 0
+
+        # Standalone library entrypoints invoke live quota sync
+        api_routes.get_analytics_data(conn)
+        assert len(sync_calls) == 1
+        api_routes.get_conversation_details(conn, "conv-q1")
+        assert len(sync_calls) == 2
+    finally:
+        conn.close()
+
+
 
 
 

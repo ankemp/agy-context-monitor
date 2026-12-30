@@ -29,6 +29,7 @@ from context_monitor.quota import (
     _to_utc_datetime,
     calculate_quota_metrics,
     compute_weekly_cycle_capacities,
+    get_cached_quota_state,
     get_capacity_for_timestamp,
     get_hourly_activity_profile,
     sync_and_get_quota_state,
@@ -389,15 +390,7 @@ def parse_to_local_dt(iso_str, tz=None):
         return None
 
 
-def _get_cached_quota_state(conn) -> list[dict]:
-    """Reads cached quota_state rows from SQLite without triggering live RPC sync."""
-    if conn is None:
-        return []
-    try:
-        rows = get_quota_state(conn)
-        return [dict(r) for r in rows]
-    except Exception:
-        return []
+_get_cached_quota_state = get_cached_quota_state
 
 
 def query_quota_data(
@@ -2259,22 +2252,48 @@ def _collect_subagent_metadata(
     model_set: set[str],
     field_values_seen: set[str],
     field_values_out: list[str],
+    *,
+    created_at: str | None = None,
+    updated_at: str | None = None,
 ) -> None:
     """Collects canonical split model names and deduplicated lowercase field phrases for root search."""
-    raw_models = (models_used or "").strip() or (model_name or "").strip()
-    if raw_models:
-        for part in _MODEL_SPLIT_RE.split(raw_models):
-            cleaned = part.strip()
-            if cleaned and cleaned.lower() not in _IGNORED_SUBAGENT_MODELS:
-                model_set.add(cleaned)
+    for raw_models in (models_used, model_name):
+        raw_str = (raw_models or "").strip()
+        if raw_str:
+            for part in _MODEL_SPLIT_RE.split(raw_str):
+                cleaned = part.strip()
+                if cleaned and cleaned.lower() not in _IGNORED_SUBAGENT_MODELS:
+                    model_set.add(cleaned)
 
     families = _extract_model_families(models_used, model_name)
-    short_id = (conv_id or "")[:8]
-    for val in (title, role, short_id, model_name, models_used, *families):
+    for val in (
+        title,
+        role,
+        conv_id,
+        model_name,
+        models_used,
+        *families,
+        created_at,
+        updated_at,
+    ):
         norm = str(val).strip().lower() if val is not None else ""
         if norm and norm not in field_values_seen:
             field_values_seen.add(norm)
             field_values_out.append(norm)
+
+
+def _format_descendant_timestamps(dr, target_tz) -> tuple[str | None, str | None]:
+    """Formats descendant created_at and updated_at with NULL fallback parity."""
+    d_dt = parse_to_local_dt(dr["created_at"], target_tz)
+    has_updated = "updated_at" in dr.keys() and dr["updated_at"]
+    d_udt = parse_to_local_dt(dr["updated_at"], target_tz) if has_updated else None
+    created_fmt = d_dt.strftime("%Y-%m-%d %H:%M") if d_dt else dr["created_at"]
+    updated_fmt = (
+        d_udt.strftime("%Y-%m-%d %H:%M")
+        if d_udt
+        else (dr["updated_at"] if has_updated else dr["created_at"])
+    )
+    return created_fmt, updated_fmt
 
 
 def _build_descendant_dicts(
@@ -2288,12 +2307,7 @@ def _build_descendant_dicts(
         rid = dr["root_id"]
         if rid not in descendants_by_root:
             descendants_by_root[rid] = []
-        d_dt = parse_to_local_dt(dr["created_at"], target_tz)
-        d_udt = (
-            parse_to_local_dt(dr["updated_at"], target_tz)
-            if ("updated_at" in dr.keys() and dr["updated_at"])
-            else None
-        )
+        created_fmt, updated_fmt = _format_descendant_timestamps(dr, target_tz)
         d_billed_in = int(dr["billed_input_tokens"] or 0)
         d_act = d_billed_in + (dr["billed_output_tokens"] or 0)
         d_cache_read = int(dr["cache_read_tokens"] or 0)
@@ -2329,16 +2343,8 @@ def _build_descendant_dicts(
                 "model_families": _extract_model_families(
                     dr_m_used, dr["model_name"] or "Gemini"
                 ),
-                "created_at": d_dt.strftime("%Y-%m-%d %H:%M")
-                if d_dt
-                else dr["created_at"],
-                "updated_at": d_udt.strftime("%Y-%m-%d %H:%M")
-                if d_udt
-                else (
-                    dr["updated_at"]
-                    if "updated_at" in dr.keys() and dr["updated_at"]
-                    else dr["created_at"]
-                ),
+                "created_at": created_fmt,
+                "updated_at": updated_fmt,
                 "total_steps": dr["total_steps"] or 0,
                 "tokens": d_act,
                 "total_tokens": d_act,
@@ -2576,26 +2582,28 @@ def query_conversations_list(
             try:
                 desc_rows = cur.execute(
                     f"""
-                    SELECT id, title, model_name, models_used, total_steps, total_tokens,
+                    SELECT id, title, model_name, models_used, created_at, updated_at, total_steps, total_tokens,
                            active_agent_seconds, billed_cost, billed_input_tokens, billed_output_tokens,
                            COALESCE(cache_read_tokens, 0) as cache_read_tokens,
                            COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
                            root_id, subagent_role, compaction_count, pruned_tokens
                     FROM conversations
                     WHERE root_id IN ({placeholders}) AND id != root_id
+                    ORDER BY depth ASC, invoking_step_index ASC, created_at ASC
                 """,
                     tuple(root_ids),
                 ).fetchall()
             except Exception:
                 desc_rows = cur.execute(
                     f"""
-                    SELECT id, title, model_name, total_steps, total_tokens,
+                    SELECT id, title, model_name, created_at, updated_at, total_steps, total_tokens,
                            active_agent_seconds, billed_cost, billed_input_tokens, billed_output_tokens,
                            0 as cache_read_tokens,
                            0.0 as cache_savings_cost,
                            root_id, subagent_role, compaction_count, pruned_tokens
                     FROM conversations
                     WHERE root_id IN ({placeholders}) AND id != root_id
+                    ORDER BY depth ASC, invoking_step_index ASC, created_at ASC
                 """,
                     tuple(root_ids),
                 ).fetchall()
@@ -2649,15 +2657,18 @@ def query_conversations_list(
                 acc["compaction"] += dr["compaction_count"] or 0
                 acc["pruned"] += dr["pruned_tokens"] or 0
                 acc["agent_seconds"] += float(dr["active_agent_seconds"] or 0.0)
+                created_fmt, updated_fmt = _format_descendant_timestamps(dr, target_tz)
                 _collect_subagent_metadata(
                     dr_m_used,
-                    dr["model_name"],
+                    dr_m_name,
                     dr["title"] or f"Subagent {dr['id'][:8]}",
                     dr["subagent_role"] or "Worker",
                     dr["id"],
                     acc["model_set"],
                     acc["field_values_seen"],
                     acc["field_values_out"],
+                    created_at=created_fmt,
+                    updated_at=updated_fmt,
                 )
 
     for r in rows:
@@ -2733,9 +2744,11 @@ def query_conversations_list(
                     model_set,
                     field_values_seen,
                     field_values_out,
+                    created_at=d.get("created_at"),
+                    updated_at=d.get("updated_at"),
                 )
             subagent_models = sorted(model_set)
-            subagent_search_index = " | ".join(field_values_out)
+            subagent_search_index = "\n".join(field_values_out)
             subagents_out = all_desc
             subagents_loaded = True
         else:
@@ -2760,7 +2773,7 @@ def query_conversations_list(
                 subagent_count = acc["count"]
                 descendant_agent_seconds = acc["agent_seconds"]
                 subagent_models = sorted(acc["model_set"])
-                subagent_search_index = " | ".join(acc["field_values_out"])
+                subagent_search_index = "\n".join(acc["field_values_out"])
             else:
                 fleet_cost = round(c_cost, 2)
                 fleet_tokens = act_tok
@@ -2870,7 +2883,7 @@ def query_conversations_list(
     return convs
 
 
-def query_session_details(conn, cid, tz=None):
+def query_session_details(conn, cid, tz=None, *, sync_quota: bool = False):
     cur = conn.cursor()
     conv = cur.execute("SELECT * FROM conversations WHERE id = ?", (cid,)).fetchone()
     if not conv:
@@ -3136,7 +3149,11 @@ def query_session_details(conn, cid, tz=None):
         blocks_by_step[idx].append(b_dict)
 
     target_tz = get_target_tz(tz)
-    quota_state = _get_cached_quota_state(conn)
+    quota_state = (
+        sync_and_get_quota_state(conn)
+        if sync_quota
+        else get_cached_quota_state(conn)
+    )
     bucket_caps = _extract_bucket_capacities(quota_state)
     activity_profile = get_hourly_activity_profile(conn) if conn is not None else None
     conv_model = conv["model_name"] or "Gemini"
@@ -3569,7 +3586,7 @@ def get_analytics_data(
             return get_analytics_data(c, None, tz=tz, project=project)
 
     target_tz = get_target_tz(tz)
-    summary = query_summary_data(conn, tz=target_tz, project=project)
+    summary = query_summary_data(conn, tz=target_tz, project=project, sync_quota=True)
     convs = query_conversations_list(conn, limit=50, tz=target_tz, project=project)
     hourly_series = summary.get("hourly_series", [])
 
@@ -3612,5 +3629,5 @@ def get_conversation_details(
                 pass
             return get_conversation_details(c, target_cid, None, tz=tz)
 
-    return query_session_details(conn, target_cid, tz=tz)
+    return query_session_details(conn, target_cid, tz=tz, sync_quota=True)
 
