@@ -199,12 +199,12 @@ CREATE INDEX IF NOT EXISTS idx_steps_category ON steps(category);
 CREATE INDEX IF NOT EXISTS idx_steps_activity ON steps(activity);
 CREATE INDEX IF NOT EXISTS idx_steps_phase ON steps(phase);
 CREATE INDEX IF NOT EXISTS idx_steps_model ON steps(model_name);
-CREATE INDEX IF NOT EXISTS idx_steps_cat_tokens ON steps(category, est_tokens);
+CREATE INDEX IF NOT EXISTS idx_steps_cat_tokens ON steps(category, est_tokens, is_inherited);
 CREATE INDEX IF NOT EXISTS idx_steps_model_tokens ON steps(model_name, est_tokens);
-CREATE INDEX IF NOT EXISTS idx_steps_phase_tokens ON steps(phase, est_tokens);
-CREATE INDEX IF NOT EXISTS idx_steps_est_tokens ON steps(est_tokens DESC);
+CREATE INDEX IF NOT EXISTS idx_steps_phase_tokens ON steps(phase, est_tokens, is_inherited);
+CREATE INDEX IF NOT EXISTS idx_steps_est_tokens ON steps(est_tokens DESC, is_inherited);
 CREATE INDEX IF NOT EXISTS idx_steps_model_billed ON steps(model_name, billed_input_tokens, billed_output_tokens, est_tokens, cache_read_tokens, is_inherited);
-CREATE INDEX IF NOT EXISTS idx_steps_created_cost ON steps(created_at, model_name, billed_cost);
+CREATE INDEX IF NOT EXISTS idx_steps_created_cost ON steps(created_at, model_name, billed_cost, is_inherited);
 CREATE INDEX IF NOT EXISTS idx_tool_exec_conv ON tool_executions(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_tool_exec_name ON tool_executions(tool_name);
 CREATE INDEX IF NOT EXISTS idx_tool_exec_server ON tool_executions(mcp_server);
@@ -457,6 +457,10 @@ def _init_db_conn(conn: sqlite3.Connection) -> None:
 
     # Self-heal covering indexes on upgraded DBs missing newer trailing columns
     _COVERING_INDEX_REQUIRED_COLS = {
+        "idx_steps_cat_tokens": {"is_inherited"},
+        "idx_steps_phase_tokens": {"is_inherited"},
+        "idx_steps_est_tokens": {"is_inherited"},
+        "idx_steps_created_cost": {"is_inherited"},
         "idx_steps_model_billed": {"cache_read_tokens", "is_inherited"},
         "idx_tool_exec_name_cov": {"is_inherited"},
         "idx_tool_exec_path_cov": {"is_inherited"},
