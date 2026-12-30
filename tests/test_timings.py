@@ -4,9 +4,19 @@ import pytest
 
 from context_monitor.timings import (
     AFK_THRESHOLD_SECONDS,
+    COMMAND_ACTION_TOOLS,
+    EDIT_ACTION_TOOLS,
+    FILE_SEARCH_TOOLS,
+    FILE_VIEW_TOOLS,
     MAX_AGENT_STEP_DELTA_SECONDS,
     MAX_ASYNC_WAKEUP_DELTA_SECONDS,
+    READ_ACTION_TOOLS,
+    SAVED_SECONDS_PER_CMD,
+    SAVED_SECONDS_PER_EDIT,
+    SAVED_SECONDS_PER_READ,
+    SAVED_TIME_TOOLS,
     calculate_force_multiplier,
+    calculate_saved_seconds,
     compute_session_timings,
     estimate_prompt_pairing_seconds,
 )
@@ -20,23 +30,65 @@ def test_constants():
 
 def test_package_exports():
     import context_monitor
+    from context_monitor import timings
 
-    assert hasattr(context_monitor, "AFK_THRESHOLD_SECONDS")
-    assert hasattr(context_monitor, "MAX_AGENT_STEP_DELTA_SECONDS")
-    assert hasattr(context_monitor, "MAX_ASYNC_WAKEUP_DELTA_SECONDS")
-    assert hasattr(context_monitor, "estimate_prompt_pairing_seconds")
-    assert hasattr(context_monitor, "compute_session_timings")
-    assert hasattr(context_monitor, "calculate_force_multiplier")
-
-    for symbol in (
+    expected_symbols = (
         "AFK_THRESHOLD_SECONDS",
         "MAX_AGENT_STEP_DELTA_SECONDS",
         "MAX_ASYNC_WAKEUP_DELTA_SECONDS",
+        "FILE_VIEW_TOOLS",
+        "FILE_SEARCH_TOOLS",
+        "READ_ACTION_TOOLS",
+        "COMMAND_ACTION_TOOLS",
+        "EDIT_ACTION_TOOLS",
+        "SAVED_TIME_TOOLS",
+        "SAVED_SECONDS_PER_READ",
+        "SAVED_SECONDS_PER_CMD",
+        "SAVED_SECONDS_PER_EDIT",
         "estimate_prompt_pairing_seconds",
         "compute_session_timings",
         "calculate_force_multiplier",
-    ):
+        "calculate_saved_seconds",
+    )
+
+    for symbol in expected_symbols:
+        assert hasattr(timings, symbol)
+        assert symbol in timings.__all__
+        assert hasattr(context_monitor, symbol)
         assert symbol in context_monitor.__all__
+
+
+def test_tool_category_constants():
+    assert FILE_VIEW_TOOLS == ("view_file", "read_file")
+    assert FILE_SEARCH_TOOLS == ("grep_search", "find_by_name", "list_dir")
+    assert READ_ACTION_TOOLS == FILE_VIEW_TOOLS + FILE_SEARCH_TOOLS
+    assert COMMAND_ACTION_TOOLS == ("run_command",)
+    assert EDIT_ACTION_TOOLS == (
+        "write_to_file",
+        "write_file",
+        "replace_file_content",
+        "edit_file",
+        "multi_replace_file_content",
+    )
+    assert SAVED_TIME_TOOLS == READ_ACTION_TOOLS + COMMAND_ACTION_TOOLS + EDIT_ACTION_TOOLS
+    assert "read_file" in FILE_VIEW_TOOLS
+    assert "read_file" in READ_ACTION_TOOLS
+    assert "write_file" in EDIT_ACTION_TOOLS
+    assert "edit_file" in EDIT_ACTION_TOOLS
+    assert len(SAVED_TIME_TOOLS) == len(set(SAVED_TIME_TOOLS))
+    assert SAVED_SECONDS_PER_READ == 30
+    assert SAVED_SECONDS_PER_CMD == 45
+    assert SAVED_SECONDS_PER_EDIT == 120
+
+
+def test_calculate_saved_seconds():
+    assert calculate_saved_seconds(2, 3, 4) == (2 * 30) + (3 * 45) + (4 * 120)
+    assert isinstance(calculate_saved_seconds(1, 1, 1), int)
+    assert calculate_saved_seconds(0, 0, 0) == 0
+    assert calculate_saved_seconds(None, -5, "invalid") == 0
+    assert calculate_saved_seconds("2", "3", "4") == (2 * 30) + (3 * 45) + (4 * 120)
+    assert calculate_saved_seconds(float("nan"), float("inf"), float("-inf")) == 0
+    assert calculate_saved_seconds(2, "invalid", 1) == (2 * 30) + (1 * 120)
 
 
 def test_estimate_prompt_pairing_seconds():

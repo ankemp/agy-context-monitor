@@ -23,6 +23,25 @@ IGNORED_STEP_TYPES = frozenset(
     }
 )
 
+FILE_VIEW_TOOLS: tuple[str, ...] = ("view_file", "read_file")
+FILE_SEARCH_TOOLS: tuple[str, ...] = ("grep_search", "find_by_name", "list_dir")
+READ_ACTION_TOOLS: tuple[str, ...] = FILE_VIEW_TOOLS + FILE_SEARCH_TOOLS
+COMMAND_ACTION_TOOLS: tuple[str, ...] = ("run_command",)
+EDIT_ACTION_TOOLS: tuple[str, ...] = (
+    "write_to_file",
+    "write_file",
+    "replace_file_content",
+    "edit_file",
+    "multi_replace_file_content",
+)
+SAVED_TIME_TOOLS: tuple[str, ...] = (
+    READ_ACTION_TOOLS + COMMAND_ACTION_TOOLS + EDIT_ACTION_TOOLS
+)
+
+SAVED_SECONDS_PER_READ: int = 30
+SAVED_SECONDS_PER_CMD: int = 45
+SAVED_SECONDS_PER_EDIT: int = 120
+
 
 def _safe_int(val: Any) -> int:
     """Safely convert any value to a non-negative int."""
@@ -226,12 +245,31 @@ def calculate_force_multiplier(
     return (force_multiplier, effective_output, denominator)
 
 
+def calculate_saved_seconds(reads_cnt: Any, cmds_cnt: Any, edits_cnt: Any) -> int:
+    """Calculate estimated developer seconds saved from tool action counts."""
+    return (
+        (_safe_int(reads_cnt) * SAVED_SECONDS_PER_READ)
+        + (_safe_int(cmds_cnt) * SAVED_SECONDS_PER_CMD)
+        + (_safe_int(edits_cnt) * SAVED_SECONDS_PER_EDIT)
+    )
+
+
 __all__ = [
     "AFK_THRESHOLD_SECONDS",
     "MAX_AGENT_STEP_DELTA_SECONDS",
     "MAX_ASYNC_WAKEUP_DELTA_SECONDS",
     "IGNORED_STEP_TYPES",
+    "FILE_VIEW_TOOLS",
+    "FILE_SEARCH_TOOLS",
+    "READ_ACTION_TOOLS",
+    "COMMAND_ACTION_TOOLS",
+    "EDIT_ACTION_TOOLS",
+    "SAVED_TIME_TOOLS",
+    "SAVED_SECONDS_PER_READ",
+    "SAVED_SECONDS_PER_CMD",
+    "SAVED_SECONDS_PER_EDIT",
     "estimate_prompt_pairing_seconds",
     "compute_session_timings",
     "calculate_force_multiplier",
+    "calculate_saved_seconds",
 ]
