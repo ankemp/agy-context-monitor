@@ -1327,17 +1327,43 @@ def _needs_step_rollup_backfill(cur: sqlite3.Cursor) -> bool:
 def _ensure_model_rollups_populated(
     conn: sqlite3.Connection, cur: sqlite3.Cursor, in_tx: bool
 ) -> None:
-    """Backfills hourly_model_rollups on upgraded DBs where hourly_step_rollups is already populated."""
+    """Backfills or repairs hourly_model_rollups when empty or drifted vs hourly_step_rollups."""
     try:
-        has_model_rollups = (
-            cur.execute("SELECT 1 FROM hourly_model_rollups LIMIT 1").fetchone()
-            is not None
-        )
+        model_row = cur.execute(
+            """
+            SELECT COALESCE(SUM(step_count), 0),
+                   COALESCE(SUM(billed_tokens), 0),
+                   COALESCE(SUM(billed_cost), 0.0)
+            FROM hourly_model_rollups
+            """
+        ).fetchone()
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc).lower():
             return
         raise
-    if not has_model_rollups:
+    step_row = cur.execute(
+        """
+        SELECT COALESCE(SUM(step_count), 0),
+               COALESCE(SUM(billed_tokens), 0),
+               COALESCE(SUM(billed_cost), 0.0)
+        FROM hourly_step_rollups
+        """
+    ).fetchone()
+    step_count, step_tokens, step_cost = (
+        int(step_row[0] or 0),
+        int(step_row[1] or 0),
+        float(step_row[2] or 0.0),
+    )
+    model_count, model_tokens, model_cost = (
+        int(model_row[0] or 0),
+        int(model_row[1] or 0),
+        float(model_row[2] or 0.0),
+    )
+    if (
+        model_count != step_count
+        or model_tokens != step_tokens
+        or abs(model_cost - step_cost) > 1e-4
+    ):
         _rebuild_hourly_model_rollups(conn)
         if not in_tx:
             conn.commit()

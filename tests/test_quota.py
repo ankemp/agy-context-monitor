@@ -3531,4 +3531,241 @@ def test_compute_weekly_cycle_capacities_caches_closed_cycles_and_invalidates(
             conn.rollback()
 
 
+def _seed_single_closed_weekly_cycle(
+    conn, step_cost: float, conv_id: str = "c1", with_rollups: bool = True
+) -> None:
+    from context_monitor.db import refresh_conversation_rollups
+
+    conn.execute("INSERT INTO conversations (id, title) VALUES (?, 'Conv')", (conv_id,))
+    conn.execute(
+        """
+        INSERT INTO steps (conversation_id, step_index, created_at, model_name, billed_cost)
+        VALUES (?, 1, '2026-12-03T12:00:00Z', 'Gemini 4 Neon (High)', ?)
+        """,
+        (conv_id, step_cost),
+    )
+    conn.execute(
+        """
+        INSERT INTO quota_reset_events (
+            bucket_id, group_name, window, event_type, reset_at, detected_at,
+            old_remaining_fraction, new_remaining_fraction, delta_fraction,
+            old_reset_time, new_reset_time, source
+        ) VALUES (
+            'gemini-weekly', 'Gemini', 'weekly', 'scheduled',
+            '2026-12-06T12:00:00Z', '2026-12-06T12:00:00Z',
+            0.50, 1.0, 0.50,
+            '2026-12-06T12:00:00Z', '2026-12-13T12:00:00Z', 'python'
+        )
+        """
+    )
+    upsert_quota_state(
+        conn,
+        [
+            {
+                "bucket_id": "gemini-weekly",
+                "group_name": "Gemini",
+                "window": "weekly",
+                "remaining_fraction": 0.90,
+                "reset_time": "2026-12-13T12:00:00Z",
+                "calibrated_capacity": 672.0,
+                "fetched_at": "2026-12-07T12:00:00Z",
+            }
+        ],
+    )
+    conn.commit()
+    if with_rollups:
+        refresh_conversation_rollups(conn, conv_id)
+
+
+def test_compute_weekly_cycle_capacities_does_not_cache_transient_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Transient None from rollup cost helper must not cache a truncated closed_cycles list."""
+    import context_monitor.quota as quota_mod
+    from context_monitor.quota import (
+        compute_weekly_cycle_capacities,
+        invalidate_weekly_cycle_cache,
+    )
+
+    db_file = tmp_path / "transient_err.db"
+    init_db(db_file)
+    invalidate_weekly_cycle_cache()
+    with get_db_connection(db_file) as conn:
+        _seed_single_closed_weekly_cycle(conn, step_cost=300.0)
+
+        orig_fn = quota_mod._sum_window_billed_cost_via_rollups
+        monkeypatch.setattr(
+            quota_mod, "_sum_window_billed_cost_via_rollups", lambda *a, **kw: None
+        )
+        first = compute_weekly_cycle_capacities(conn, "gemini-weekly")
+        closed_first = [c for c in first if not c["is_active"]]
+        assert closed_first == []
+
+        # Remove transient failure patch; second call must recompute without invalidating cache
+        monkeypatch.setattr(quota_mod, "_sum_window_billed_cost_via_rollups", orig_fn)
+        second = compute_weekly_cycle_capacities(conn, "gemini-weekly")
+        closed_second = [c for c in second if not c["is_active"]]
+        assert len(closed_second) == 1
+        assert closed_second[0]["capacity"] == pytest.approx(600.0, abs=1e-2)
+
+
+def test_compute_weekly_cycle_capacities_skips_cache_for_in_memory_db():
+    """In-memory connections must never be cached in _WEEKLY_CYCLES_CACHE."""
+    import sqlite3
+    from context_monitor.quota import (
+        _WEEKLY_CYCLES_CACHE,
+        compute_weekly_cycle_capacities,
+        invalidate_weekly_cycle_cache,
+    )
+
+    invalidate_weekly_cycle_cache()
+
+    conn1 = sqlite3.connect(":memory:")
+    init_db(conn1)
+    _seed_single_closed_weekly_cycle(conn1, step_cost=200.0)
+    res1 = compute_weekly_cycle_capacities(conn1, "gemini-weekly")
+    closed1 = [c for c in res1 if not c["is_active"]]
+    assert len(closed1) == 1
+    assert closed1[0]["capacity"] == pytest.approx(400.0, abs=1e-2)
+    assert len(_WEEKLY_CYCLES_CACHE) == 0
+    conn1.close()
+    del conn1
+
+    conn2 = sqlite3.connect(":memory:")
+    init_db(conn2)
+    _seed_single_closed_weekly_cycle(conn2, step_cost=400.0)
+    res2 = compute_weekly_cycle_capacities(conn2, "gemini-weekly")
+    closed2 = [c for c in res2 if not c["is_active"]]
+    assert len(closed2) == 1
+    assert closed2[0]["capacity"] == pytest.approx(800.0, abs=1e-2)
+    assert len(_WEEKLY_CYCLES_CACHE) == 0
+    conn2.close()
+
+
+def test_compute_weekly_cycle_capacities_syncs_partial_rollups_and_caches_post_sync_fp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Partial hourly_model_rollups are synced before computing fp so the second call hits cache."""
+    import context_monitor.quota as quota_mod
+    from context_monitor.db import (
+        invalidate_rollups_sync_cache,
+        refresh_conversation_rollups,
+    )
+    from context_monitor.quota import (
+        compute_weekly_cycle_capacities,
+        invalidate_weekly_cycle_cache,
+    )
+
+    db_file = tmp_path / "partial_rollup_fp.db"
+    init_db(db_file)
+    invalidate_weekly_cycle_cache()
+    invalidate_rollups_sync_cache()
+
+    with get_db_connection(db_file) as conn:
+        _seed_single_closed_weekly_cycle(conn, step_cost=300.0, conv_id="old")
+        # Add a second conversation after the closed window so hourly_model_rollups stays non-empty
+        conn.execute("INSERT INTO conversations (id, title) VALUES ('new', 'New')")
+        conn.execute(
+            """
+            INSERT INTO steps (conversation_id, step_index, created_at, model_name, billed_cost)
+            VALUES ('new', 1, '2026-12-10T12:00:00Z', 'Gemini 4 Neon (High)', 5.0)
+            """
+        )
+        conn.commit()
+        refresh_conversation_rollups(conn, "new")
+        conn.execute("DELETE FROM hourly_model_rollups WHERE conversation_id = 'old'")
+        conn.commit()
+        invalidate_rollups_sync_cache()
+
+        calls = 0
+        orig_fn = quota_mod._sum_window_billed_cost_via_rollups
+
+        def spy_sum(c, s, e, is_3p):
+            nonlocal calls
+            calls += 1
+            return orig_fn(c, s, e, is_3p)
+
+        monkeypatch.setattr(quota_mod, "_sum_window_billed_cost_via_rollups", spy_sum)
+
+        first = compute_weekly_cycle_capacities(conn, "gemini-weekly")
+        closed_first = [c for c in first if not c["is_active"]]
+        assert len(closed_first) == 1
+        assert closed_first[0]["capacity"] == pytest.approx(600.0, abs=1e-2)
+        assert calls == 1
+
+        # Second call must hit _WEEKLY_CYCLES_CACHE (post-sync fingerprint was stored)
+        second = compute_weekly_cycle_capacities(conn, "gemini-weekly")
+        assert second == first
+        assert calls == 1
+
+
+def test_compute_weekly_cycle_capacities_skips_cache_on_concurrent_db_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """If an external connection commits mid-query (post_fp != fp), do not cache the stale result."""
+    import context_monitor.quota as quota_mod
+    from context_monitor.db import refresh_conversation_rollups
+    from context_monitor.quota import (
+        _WEEKLY_CYCLES_CACHE,
+        compute_weekly_cycle_capacities,
+        invalidate_weekly_cycle_cache,
+    )
+
+    db_file = tmp_path / "concurrent_write.db"
+    init_db(db_file)
+    invalidate_weekly_cycle_cache()
+    with get_db_connection(db_file) as conn:
+        _seed_single_closed_weekly_cycle(conn, step_cost=200.0)
+        cache_key = (str(db_file.resolve()), "gemini-weekly")
+
+        orig_fn = quota_mod._sum_window_billed_cost_via_rollups
+        triggered = False
+        calls = 0
+
+        def race_sum(c, s, e, is_3p):
+            nonlocal triggered, calls
+            calls += 1
+            if not triggered:
+                triggered = True
+                # Commit a new step via a second connection mid-query
+                with get_db_connection(db_file) as writer:
+                    writer.execute(
+                        """
+                        INSERT INTO steps (conversation_id, step_index, created_at, model_name, billed_cost)
+                        VALUES ('c1', 2, '2026-12-04T12:00:00Z', 'Gemini 4 Neon (High)', 100.0)
+                        """
+                    )
+                    writer.commit()
+                    refresh_conversation_rollups(writer, "c1")
+            return orig_fn(c, s, e, is_3p)
+
+        monkeypatch.setattr(quota_mod, "_sum_window_billed_cost_via_rollups", race_sum)
+
+        compute_weekly_cycle_capacities(conn, "gemini-weekly")
+        assert calls == 1
+        assert cache_key not in _WEEKLY_CYCLES_CACHE
+
+        # Next call recomputes fresh data reflecting the concurrent commit (300 / 0.5 = 600)
+        fresh = compute_weekly_cycle_capacities(conn, "gemini-weekly")
+        closed_fresh = [c for c in fresh if not c["is_active"]]
+        assert calls == 2
+        assert len(closed_fresh) == 1
+        assert closed_fresh[0]["capacity"] == pytest.approx(600.0, abs=1e-2)
+
+
+def test_public_quota_cache_and_state_exports():
+    """get_cached_quota_state and invalidate_weekly_cycle_cache are public exports."""
+    import context_monitor
+    import context_monitor.quota as quota_mod
+
+    for name in ("get_cached_quota_state", "invalidate_weekly_cycle_cache"):
+        assert name in quota_mod.__all__
+        assert name in context_monitor.__all__
+        assert callable(getattr(quota_mod, name))
+        assert callable(getattr(context_monitor, name))
+
+    assert context_monitor.get_cached_quota_state(None) == []
+
+
+
 

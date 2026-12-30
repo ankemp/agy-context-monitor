@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from context_monitor.db import (
+    ensure_rollups_synced,
     get_db_connection,
     get_latest_quota_reset,
     get_quota_state,
@@ -55,6 +56,7 @@ __all__ = [
     "detect_quota_reset_event",
     "calibrate_capacity",
     "compute_weekly_cycle_capacities",
+    "get_cached_quota_state",
     "get_capacity_for_timestamp",
     "sync_and_get_quota_state",
     "calculate_quota_metrics",
@@ -493,6 +495,16 @@ def _sum_window_billed_cost(
         return None
 
 
+def get_cached_quota_state(conn: sqlite3.Connection | None) -> list[dict[str, Any]]:
+    """Returns cached quota_state rows from SQLite without throwing on read failures."""
+    if conn is None:
+        return []
+    try:
+        return get_quota_state(conn)
+    except Exception:
+        return []
+
+
 def _sum_window_billed_cost_via_rollups(
     conn: sqlite3.Connection,
     start_dt: datetime,
@@ -527,6 +539,12 @@ def _sum_window_billed_cost_via_rollups(
 
     if start_hour_next >= end_hour_floor:
         return _sum_window_billed_cost(conn, s_utc, e_utc, is_3p)
+
+    if not getattr(conn, "in_transaction", False):
+        try:
+            ensure_rollups_synced(conn)
+        except Exception:
+            pass
 
     try:
         has_rollups = (
@@ -901,6 +919,7 @@ def compute_weekly_cycle_capacities(
     is_3p = "3p" in bid or "claude" in bid or "gpt" in bid
     min_cap, max_cap = get_capacity_bounds(bid)
 
+    had_error = False
     try:
         raw_rows = conn.execute(
             """
@@ -913,7 +932,9 @@ def compute_weekly_cycle_capacities(
             """,
             (bid,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            had_error = True
         raw_rows = []
 
     dedup: list[dict[str, Any]] = []
@@ -968,24 +989,27 @@ def compute_weekly_cycle_capacities(
     )
     in_tx = bool(getattr(conn, "in_transaction", False))
     db_path: str | None = None
-    db_key: str | None = None
     fp: tuple[
         int | None, int | None, int | None, int | None, int | None, int | None, int
     ] | None = None
     closed_cycles: list[dict[str, Any]] | None = None
 
     if not in_tx:
+        try:
+            ensure_rollups_synced(conn)
+        except Exception:
+            pass
         db_path = _extract_db_path(conn)
-        db_key = db_path or f"conn_{id(conn)}"
-        fp = _get_conn_db_fingerprint(conn, db_path)
-        with _WEEKLY_CYCLES_CACHE_LOCK:
-            cached = _WEEKLY_CYCLES_CACHE.get((db_key, bid))
-            if (
-                cached is not None
-                and cached["dedup_sig"] == dedup_sig
-                and cached["fp"] == fp
-            ):
-                closed_cycles = [dict(c) for c in cached["closed_cycles"]]
+        if db_path is not None:
+            fp = _get_conn_db_fingerprint(conn, db_path)
+            with _WEEKLY_CYCLES_CACHE_LOCK:
+                cached = _WEEKLY_CYCLES_CACHE.get((db_path, bid))
+                if (
+                    cached is not None
+                    and cached["dedup_sig"] == dedup_sig
+                    and cached["fp"] == fp
+                ):
+                    closed_cycles = [dict(c) for c in cached["closed_cycles"]]
 
     if closed_cycles is None:
         closed_cycles = []
@@ -1011,7 +1035,10 @@ def compute_weekly_cycle_capacities(
                 continue
 
             cost = _sum_window_billed_cost_via_rollups(conn, start_dt, end_dt, is_3p)
-            if cost is None or cost < 0.50:
+            if cost is None:
+                had_error = True
+                continue
+            if cost < 0.50:
                 continue
 
             raw_cap = cost / used_fraction
@@ -1028,20 +1055,23 @@ def compute_weekly_cycle_capacities(
                 }
             )
 
-        if not in_tx and db_key is not None and fp is not None:
-            cache_key = (db_key, bid)
-            with _WEEKLY_CYCLES_CACHE_LOCK:
-                if (
-                    cache_key not in _WEEKLY_CYCLES_CACHE
-                    and len(_WEEKLY_CYCLES_CACHE) >= _WEEKLY_CYCLES_CACHE_MAX_ENTRIES
-                ):
-                    oldest_key = next(iter(_WEEKLY_CYCLES_CACHE))
-                    _WEEKLY_CYCLES_CACHE.pop(oldest_key, None)
-                _WEEKLY_CYCLES_CACHE[cache_key] = {
-                    "dedup_sig": dedup_sig,
-                    "fp": fp,
-                    "closed_cycles": [dict(c) for c in closed_cycles],
-                }
+        if not in_tx and not had_error and db_path is not None and fp is not None:
+            post_fp = _get_conn_db_fingerprint(conn, db_path)
+            if post_fp == fp:
+                cache_key = (db_path, bid)
+                with _WEEKLY_CYCLES_CACHE_LOCK:
+                    if (
+                        cache_key not in _WEEKLY_CYCLES_CACHE
+                        and len(_WEEKLY_CYCLES_CACHE)
+                        >= _WEEKLY_CYCLES_CACHE_MAX_ENTRIES
+                    ):
+                        oldest_key = next(iter(_WEEKLY_CYCLES_CACHE))
+                        _WEEKLY_CYCLES_CACHE.pop(oldest_key, None)
+                    _WEEKLY_CYCLES_CACHE[cache_key] = {
+                        "dedup_sig": dedup_sig,
+                        "fp": fp,
+                        "closed_cycles": [dict(c) for c in closed_cycles],
+                    }
 
     cycles: list[dict[str, Any]] = list(closed_cycles)
 
