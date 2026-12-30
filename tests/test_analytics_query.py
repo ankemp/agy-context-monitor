@@ -1371,3 +1371,104 @@ def test_print_hot_files_includes_builtin_views_and_edits(
     assert parts[3] == "3"  # edits (2 edit_file + 1 write_file)
     assert parts[4] == "1"  # sessions
 
+
+def test_print_efficiency_clamps_re_read_rate(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """print_efficiency clamps re_read_rate to [0.0, 100.0] even when redundant_file_reads exceeds total_views."""
+    db_file = tmp_path / "test_efficiency_clamp.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, total_steps, total_tokens, redundant_file_reads
+            ) VALUES ('conv_clamp', 'Clamp Test', 5, 2500, 10)
+            """
+        )
+        conn.execute(
+            "INSERT INTO tool_executions (conversation_id, step_index, tool_name, is_inherited) "
+            "VALUES ('conv_clamp', 0, 'read_file', 0)"
+        )
+        conn.commit()
+        analytics_query.print_efficiency(conn)
+
+    captured = capsys.readouterr().out
+    assert "Total File Views Tracked    : 1" in captured
+    assert "Redundant File Re-Reads     : 10 (100.0% re-read rate)" in captured
+
+
+def test_print_models_and_cli_dispatch(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """print_models outputs non-inherited model distribution and main() dispatches --models to print_models."""
+    db_file = tmp_path / "test_models.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.executemany(
+            """
+            INSERT INTO conversations (id, title, model_name, total_steps, total_tokens)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [
+                ("conv_m1", "Model 1 Conv", "Gemini 4 Neon (High)", 2, 10000),
+                ("conv_m2", "Model 2 Conv", "Claude Opus 5.5 (High)", 1, 5000),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, model_name,
+                billed_input_tokens, billed_output_tokens, is_inherited
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("conv_m1", 1, "Gemini 4 Neon (High)", 6000, 1500, 0),
+                ("conv_m1", 2, "Gemini 4 Neon (High)", 2000, 500, 0),
+                ("conv_m2", 1, "Claude Opus 5.5 (High)", 9000, 1000, 0),
+                ("conv_m1", 3, "Gemini 4 Neon (High)", 40000, 10000, 1),
+            ],
+        )
+        conn.commit()
+
+        analytics_query.print_models(conn)
+
+    out_direct = capsys.readouterr().out
+    assert "Model Name" in out_direct
+    assert "Steps" in out_direct
+    assert "Tokens" in out_direct
+    assert "Share" in out_direct
+    assert "Gemini 4 Neon (High)" in out_direct
+    assert "Claude Opus 5.5 (High)" in out_direct
+
+    neon_line = next(
+        line for line in out_direct.splitlines() if "Gemini 4 Neon (High)" in line
+    )
+    opus_line = next(
+        line for line in out_direct.splitlines() if "Claude Opus 5.5 (High)" in line
+    )
+    neon_parts = [p.strip() for p in neon_line.split("|")]
+    opus_parts = [p.strip() for p in opus_line.split("|")]
+    assert neon_parts[1] == "2"
+    assert neon_parts[2] == "10.0k"
+    assert neon_parts[3] == "50.0%"
+    assert opus_parts[1] == "1"
+    assert opus_parts[2] == "10.0k"
+    assert opus_parts[3] == "50.0%"
+
+    with (
+        patch("analytics_query.DEFAULT_DB_PATH", db_file),
+        patch(
+            "analytics_query.get_db_connection",
+            lambda: get_db_connection(db_file),
+        ),
+        patch.object(sys, "argv", ["analytics_query.py", "--models"]),
+    ):
+        analytics_query.main()
+
+    out_cli = capsys.readouterr().out
+    assert "Gemini 4 Neon (High)" in out_cli
+    assert "Claude Opus 5.5 (High)" in out_cli
+    assert "GLOBAL AGGREGATE ANALYTICS" not in out_cli
+
+

@@ -40,6 +40,7 @@ from context_monitor.db import (  # noqa: E402
     get_db_connection,
     has_column,
     non_inherited_sql,
+    query_saved_action_counts,
 )
 from context_monitor.pricing import (  # noqa: E402
     recompute_step_costs,
@@ -56,13 +57,12 @@ from context_monitor.settings import (  # noqa: E402
     DEFAULT_GEMINI_WEEKLY_CAPACITY,
 )
 from context_monitor.timings import (  # noqa: E402
-    COMMAND_ACTION_TOOLS,
-    EDIT_ACTION_TOOLS,
-    FILE_VIEW_TOOLS,
-    READ_ACTION_TOOLS,
-    SAVED_TIME_TOOLS,
     calculate_force_multiplier,
     calculate_saved_seconds,
+)
+from context_monitor.tools import (  # noqa: E402
+    EDIT_ACTION_TOOLS,
+    FILE_VIEW_TOOLS,
 )
 from context_monitor.velocity import (  # noqa: E402
     compute_active_velocity,
@@ -80,22 +80,6 @@ def format_tokens(n: int) -> str:
     elif n >= 1_000:
         return f"{n / 1_000:.1f}k"
     return str(n)
-
-
-def _query_saved_action_counts(
-    cur: sqlite3.Cursor, te_non_inh: str
-) -> tuple[int, int, int]:
-    """Return (reads_cnt, cmds_cnt, edits_cnt) using a single parameterized query."""
-    placeholders = ", ".join("?" for _ in SAVED_TIME_TOOLS)
-    rows = cur.execute(
-        f"SELECT tool_name, COUNT(*) FROM tool_executions WHERE tool_name IN ({placeholders}){te_non_inh} GROUP BY tool_name",
-        SAVED_TIME_TOOLS,
-    ).fetchall()
-    counts = {row[0]: int(row[1]) for row in rows}
-    reads_cnt = sum(counts.get(t, 0) for t in READ_ACTION_TOOLS)
-    cmds_cnt = sum(counts.get(t, 0) for t in COMMAND_ACTION_TOOLS)
-    edits_cnt = sum(counts.get(t, 0) for t in EDIT_ACTION_TOOLS)
-    return reads_cnt, cmds_cnt, edits_cnt
 
 
 def format_duration(seconds: float) -> str:
@@ -449,7 +433,7 @@ def print_summary(conn):
     total_pairing_sec = max(0.0, float(total_pairing_work))
     total_agent_sec = max(0.0, float(total_agent_work))
 
-    reads_cnt, cmds_cnt, edits_cnt = _query_saved_action_counts(cur, te_non_inh)
+    _, reads_cnt, cmds_cnt, edits_cnt = query_saved_action_counts(cur)
     saved_seconds = calculate_saved_seconds(reads_cnt, cmds_cnt, edits_cnt)
 
     force_multiplier, effective_output_sec, denom_sec = calculate_force_multiplier(
@@ -923,7 +907,7 @@ def print_efficiency(conn):
         FILE_VIEW_TOOLS,
     ).fetchone()
     total_views = view_row[0] if view_row else 0
-    re_read_rate = (total_re_reads / max(1, total_views)) * 100
+    re_read_rate = min(100.0, max(0.0, (total_re_reads / max(1, total_views)) * 100))
     wasted_tokens = total_re_reads * 750
 
     print(f" Total File Views Tracked    : {total_views:,}")
@@ -1029,8 +1013,7 @@ def print_velocity(conn):
     autonomy = total_tools / max(1, total_prompts)
     success_rate = ((total_tools - total_fails) / max(1, total_tools)) * 100
 
-    te_non_inh = non_inherited_sql(cur, "tool_executions")
-    reads_cnt, cmds_cnt, edits_cnt = _query_saved_action_counts(cur, te_non_inh)
+    _, reads_cnt, cmds_cnt, edits_cnt = query_saved_action_counts(cur)
 
     saved_seconds = calculate_saved_seconds(reads_cnt, cmds_cnt, edits_cnt)
     saved_hours = saved_seconds / 3600
@@ -1370,7 +1353,7 @@ def generate_global_report(
 
     te_non_inh = non_inherited_sql(cur, "tool_executions")
     step_non_inh = non_inherited_sql(cur, "steps")
-    reads_cnt, cmds_cnt, edits_cnt = _query_saved_action_counts(cur, te_non_inh)
+    _, reads_cnt, cmds_cnt, edits_cnt = query_saved_action_counts(cur)
 
     saved_seconds = calculate_saved_seconds(reads_cnt, cmds_cnt, edits_cnt)
     saved_hours = saved_seconds / 3600
@@ -1574,6 +1557,24 @@ def generate_global_report(
     return report_text
 
 
+def print_models(conn):
+    print("\n" + "=" * 75)
+    print(" ANTIGRAVITY MODEL DISTRIBUTION & COMPARISON (STEP-LEVEL EXACT)")
+    print("=" * 75)
+    cur = conn.cursor()
+    sorted_models = _get_model_distribution(cur)
+    tot_model_tokens = sum(info["tokens"] for _, info in sorted_models)
+    print(f"  {'Model Name':<30} | {'Steps':<10} | {'Tokens':<12} | {'Share':<6}")
+    print("  " + "-" * 66)
+    for mname, info in sorted_models:
+        toks = info["tokens"]
+        share = (toks / tot_model_tokens * 100) if tot_model_tokens else 0.0
+        print(
+            f"  {mname:<30} | {info['step_count']:<10,}| {format_tokens(toks):<12} | {share:5.1f}%"
+        )
+    print("=" * 75 + "\n")
+
+
 generate_analytics_report = generate_global_report
 
 
@@ -1668,6 +1669,8 @@ def main():
             print_hot_files(conn)
         elif args.timeline is not None:
             print_timeline(conn, args.timeline)
+        elif args.models:
+            print_models(conn)
         elif args.report:
             generate_global_report(conn)
         elif args.json:
