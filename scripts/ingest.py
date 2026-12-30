@@ -82,6 +82,10 @@ from context_monitor.quota import (  # noqa: E402
 )
 from context_monitor.settings import should_generate_artifacts  # noqa: E402
 from context_monitor.timings import compute_session_timings  # noqa: E402
+from context_monitor.tools import (  # noqa: E402
+    count_edited_lines,
+    extract_tool_target_path,
+)
 from context_monitor.velocity import (  # noqa: E402
     compute_active_velocity,
     safe_float_metric,
@@ -554,18 +558,8 @@ def analyze_transcript(
                     primary_tool_name = tool_names[0] if tool_names else ""
                     detail = f"Tools called: {', '.join(tool_names)}"
                     for tc_name, tc_args in pending_tool_calls:
-                        target_p = (
-                            tc_args.get("Path")
-                            or tc_args.get("path")
-                            or tc_args.get("TargetFile")
-                            or tc_args.get("target_file")
-                            or tc_args.get("AbsolutePath")
-                            or tc_args.get("SearchPath")
-                            or tc_args.get("DirectoryPath")
-                            or ""
-                        )
                         project_tracker.observe_tool_args(tc_args)
-                        clean_path = str(target_p).strip("\"'") if target_p else None
+                        clean_path = extract_tool_target_path(tc_args)
                         raw_cmd = tc_args.get("CommandLine")
                         cmd_line = (
                             str(raw_cmd).strip("\"'")
@@ -614,12 +608,7 @@ def analyze_transcript(
                             "multi_replace_file_content",
                         ):
                             if not is_inherited:
-                                rep = (
-                                    tc_args.get("Replacement")
-                                    or tc_args.get("ReplacementContent")
-                                    or ""
-                                )
-                                lines_edited += len(str(rep).splitlines())
+                                lines_edited += count_edited_lines(tc_args)
 
                         mcp_server = None
                         mcp_tool = None

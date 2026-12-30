@@ -266,3 +266,107 @@ def test_ingest_self_heals_legacy_pre_fix_fork_rows(tmp_path: Path) -> None:
         assert [(r["step_index"], r["is_inherited"]) for r in flags] == [(1, 1), (2, 1), (3, 0), (4, 0)]
         assert flags[1]["billed_cost"] == 0.0
         assert flags[3]["billed_cost"] > 0.0
+
+
+def test_ingest_captures_find_by_name_search_dir_and_multi_hunk_edits(tmp_path: Path) -> None:
+    db_file = tmp_path / "analytics.db"
+    init_db(db_file)
+    brain_dir = tmp_path / "brain"
+    convs_dir = tmp_path / "conversations"
+
+    parent_cid = "55555555-5555-4555-8555-555555555555"
+    fork_cid = "66666666-6666-4666-8666-666666666666"
+    _write_fork_parent_ref(convs_dir, fork_cid, parent_cid, fork_step=2)
+
+    steps = [
+        {
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "source": "user",
+            "created_at": "2026-12-11T15:00:00Z",
+            "content": "Inherited task",
+            "est_tokens": 50,
+        },
+        {
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "source": "assistant",
+            "created_at": "2026-12-11T15:00:10Z",
+            "content": "Inherited multi-hunk edit",
+            "est_tokens": 80,
+            "input_tokens": 1000,
+            "output_tokens": 80,
+            "tool_calls": [
+                {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": "/repo/src/inherited.py",
+                        "Edits": [
+                            {"Target": "a", "Replacement": "b\nc\nd"},
+                            {"Target": "e", "Replacement": "f\ng"},
+                        ],
+                    },
+                },
+            ],
+        },
+        {
+            "step_index": 3,
+            "type": "USER_INPUT",
+            "source": "user",
+            "created_at": "2026-12-21T17:00:00Z",
+            "content": "Search and edit files",
+            "est_tokens": 50,
+        },
+        {
+            "step_index": 4,
+            "type": "PLANNER_RESPONSE",
+            "source": "assistant",
+            "created_at": "2026-12-21T17:00:10Z",
+            "content": "Running find and multi-hunk edits",
+            "est_tokens": 100,
+            "input_tokens": 1200,
+            "output_tokens": 100,
+            "tool_calls": [
+                {
+                    "name": "find_by_name",
+                    "args": {"SearchDirectory": "/repo/src", "Pattern": "*.py"},
+                },
+                {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": "/repo/src/a.py",
+                        "Edits": [
+                            {"Target": "x", "Replacement": "y\nz"},
+                            {"Target": "p", "Replacement": "q"},
+                        ],
+                    },
+                },
+                {
+                    "name": "multi_replace_file_content",
+                    "args": {
+                        "TargetFile": "/repo/src/b.py",
+                        "ReplacementChunks": [{"ReplacementContent": "r\ns"}],
+                    },
+                },
+            ],
+        },
+    ]
+
+    transcript = brain_dir / fork_cid / ".system_generated" / "logs" / "transcript.jsonl"
+    _write_jsonl(transcript, steps)
+
+    analysis = analyze_transcript(transcript, "Gemini 3.1 Pro", cid=fork_cid, conversations_dir=convs_dir)
+    sync_to_sqlite(fork_cid, "Gemini 3.1 Pro", analysis, db_path=db_file, conversations_dir=convs_dir, brain_dir=brain_dir)
+
+    with get_db_connection(db_file) as conn:
+        find_row = conn.execute(
+            "SELECT target_path FROM tool_executions WHERE conversation_id = ? AND tool_name = 'find_by_name'",
+            (fork_cid,),
+        ).fetchone()
+        conv_row = conn.execute(
+            "SELECT lines_edited FROM conversations WHERE id = ?",
+            (fork_cid,),
+        ).fetchone()
+        assert find_row is not None
+        assert find_row["target_path"] == "/repo/src"
+        assert conv_row["lines_edited"] == 5
