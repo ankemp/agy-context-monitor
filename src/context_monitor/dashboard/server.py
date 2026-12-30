@@ -14,7 +14,7 @@ import webbrowser
 import threading
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 from datetime import datetime
 from jinja2 import Environment, FileSystemLoader
 
@@ -497,9 +497,32 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 elif path == "/api/conversations":
                     limit = int(qs.get("limit", [200])[0])
                     view_mode = qs.get("view", qs.get("mode", ["hierarchy"]))[0]
+                    include_subagents = qs.get("include_subagents", ["true"])[
+                        0
+                    ].lower() not in ("false", "0", "no")
                     return api_routes.query_conversations_list(
-                        conn, limit, target_tz, project_param, view_mode
+                        conn,
+                        limit,
+                        target_tz,
+                        project_param,
+                        view_mode,
+                        include_subagents=include_subagents,
                     )
+                elif path.startswith("/api/conversations/") and path.rstrip(
+                    "/"
+                ).endswith("/subagents"):
+                    parts = path.rstrip("/").split("/")
+                    if len(parts) < 5:
+                        return ("error", 400, "Missing conversation root_id")
+                    root_id = unquote(parts[-2]).strip()
+                    if not root_id or root_id == "conversations":
+                        return ("error", 400, "Missing conversation root_id")
+                    subagents = api_routes.query_conversation_subagents(
+                        conn, root_id, target_tz
+                    )
+                    if subagents is None:
+                        return ("error", 404, "Conversation not found")
+                    return subagents
                 elif path.startswith("/api/session/") or (
                     path.startswith("/api/conversations/")
                     and path.rstrip("/") != "/api/conversations"
@@ -662,6 +685,16 @@ def export_standalone_html(
         if (urlStr.includes('/api/mcp')) return {{ json: async () => STATIC_DATA.mcp }};
         if (urlStr.includes('/api/hot-files')) return {{ json: async () => STATIC_DATA.hot_files }};
         if (urlStr.includes('/api/activity-matrix')) return {{ json: async () => STATIC_DATA.activity_matrix }};
+        const cleanUrl = urlStr.split('?')[0];
+        let trimmedUrl = cleanUrl;
+        while (trimmedUrl.endsWith('/')) trimmedUrl = trimmedUrl.slice(0, -1);
+        if (trimmedUrl.includes('/api/conversations/') && trimmedUrl.endsWith('/subagents')) {{
+          const parts = trimmedUrl.split('/');
+          const rawId = parts.length >= 2 ? parts[parts.length - 2] : '';
+          const rootId = rawId ? decodeURIComponent(rawId) : '';
+          const c = (STATIC_DATA.conversations || []).find(item => item && item.id === rootId);
+          return {{ json: async () => (c ? (c.subagents || []) : []) }};
+        }}
         if (urlStr.includes('/api/conversations')) return {{ json: async () => STATIC_DATA.conversations }};
         if (urlStr.includes('/api/projects')) return {{ json: async () => [] }};
         return {{ json: async () => ({{}}) }};

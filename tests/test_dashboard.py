@@ -9656,6 +9656,104 @@ def test_build_static_bundle_syncs_quota_before_summary(tmp_path: Path, monkeypa
     assert summary_idx > 0
 
 
+def test_http_conversation_subagents_route_and_include_subagents_param(tmp_path: Path):
+    """Verifies /api/conversations?include_subagents=0 and /api/conversations/<root_id>/subagents routes."""
+    import urllib.error
+
+    db_file = tmp_path / "test_http_lazy_subagents.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                active_agent_seconds, active_pairing_seconds
+            ) VALUES
+            ('http-root-1', 'HTTP Root Session', 'proj-http', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T10:00:00Z', '2026-10-14T10:30:00Z',
+             5, 10000, 1.50, 8000, 2000,
+             NULL, 'http-root-1', 0, NULL, NULL, NULL, 100.0, 50.0),
+            ('http-sub-1', 'HTTP Subagent Worker', 'proj-http', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T10:05:00Z', '2026-10-14T10:20:00Z',
+             3, 5000, 0.75, 4000, 1000,
+             'http-root-1', 'http-root-1', 1, 'Worker', 'self', 2, 60.0, 0.0)
+            """
+        )
+        conn.commit()
+
+    with (
+        patch(
+            "context_monitor.dashboard.server.get_db_connection",
+            lambda *args, **kwargs: get_db_connection(db_file),
+        ),
+        patch(
+            "context_monitor.quota.discover_language_server_credentials",
+            return_value=(None, None),
+        ),
+    ):
+        httpd = server.DashboardServer(("127.0.0.1", 0), server.DashboardHTTPHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            # 1. Compact root rows when include_subagents=0
+            with urllib.request.urlopen(
+                f"{base_url}/api/conversations?view=hierarchy&include_subagents=0",
+                timeout=5,
+            ) as resp:
+                assert resp.status == 200
+                rows = json.loads(resp.read().decode("utf-8"))
+                assert len(rows) == 1
+                root = rows[0]
+                assert root["id"] == "http-root-1"
+                assert root["subagents"] == []
+                assert root["subagents_loaded"] is False
+                assert root["subagent_count"] == 1
+
+            # 2. Lazy subagents endpoint returns HTTP 200 with descendant list
+            with urllib.request.urlopen(
+                f"{base_url}/api/conversations/http-root-1/subagents",
+                timeout=5,
+            ) as resp:
+                assert resp.status == 200
+                descs = json.loads(resp.read().decode("utf-8"))
+                assert isinstance(descs, list)
+                assert len(descs) == 1
+                assert descs[0]["id"] == "http-sub-1"
+
+            # 3. Nonexistent root_id returns HTTP 404
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(
+                    f"{base_url}/api/conversations/nonexistent-id/subagents",
+                    timeout=5,
+                )
+            assert exc_info.value.code == 404
+
+            # 4. /api/conversations/<root_id> still routes to query_session_details
+            with urllib.request.urlopen(
+                f"{base_url}/api/conversations/http-root-1",
+                timeout=5,
+            ) as resp:
+                assert resp.status == 200
+                details = json.loads(resp.read().decode("utf-8"))
+                assert "steps" in details
+                assert details["conversation"]["id"] == "http-root-1"
+        finally:
+            httpd.shutdown()
+            thread.join(timeout=2)
+
+
+
+
+
+
+
+
+
+
 
 
 

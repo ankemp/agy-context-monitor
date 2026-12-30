@@ -2663,6 +2663,126 @@ def test_discover_brain_dispatched_subagents(tmp_path):
     assert discover_brain_dispatched_subagents(tmp_path / "missing", coord_id) == []
 
 
+def test_conversations_hierarchy_lazy_subagents_parity_and_endpoint(tmp_path):
+    """Verify include_subagents=False matches eager fleet rollups, preserves metadata, and matches query_conversation_subagents."""
+    from context_monitor.dashboard.api_routes import query_conversation_subagents
+
+    db_file = tmp_path / "test_lazy_subagents.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    try:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, models_used, created_at, updated_at,
+                total_steps, total_tokens, duration_seconds, active_agent_seconds, active_pairing_seconds,
+                billed_cost, billed_input_tokens, billed_output_tokens,
+                cache_read_tokens, cache_savings_cost,
+                parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                compaction_count, pruned_tokens
+            ) VALUES
+            ('root-lazy', 'Root Orchestrator', 'proj-a', 'Gemini 3.8 Pro', 'Gemini 3.8 Pro',
+             '2026-10-06T10:00:00Z', '2026-10-06T10:40:00Z',
+             10, 5000, 2400, 120.4, 300.0,
+             1.234, 1000, 200, 400, 0.01234,
+             NULL, 'root-lazy', 0, NULL, NULL, NULL, 1, 500),
+            ('child-auth', 'Auth Migrator', 'proj-a', 'Claude Sonnet 4', 'Claude Sonnet 4 → Gemini 3.8 Pro',
+             '2026-10-06T10:05:00Z', '2026-10-06T10:25:00Z',
+             15, 8000, 1200, 80.3, 0.0,
+             0.334, 2000, 300, 1500, 0.00444,
+             'root-lazy', 'root-lazy', 1, 'Migrator Lead', 'self', 2, 0, 0),
+            ('grandchild-dto', 'DTO Migrator', 'proj-a', 'inherit', 'default, Gemini 3.8 Flash',
+             '2026-10-06T10:10:00Z', '2026-10-06T10:20:00Z',
+             6, 3000, 600, 40.2, 0.0,
+             0.334, 500, 100, 200, 0.00444,
+             'child-auth', 'root-lazy', 2, 'DTO Worker', 'research', 4, 2, 1200),
+            ('solo-lazy', 'Solo Conversation', 'proj-a', 'Gemini 3.8 Flash', 'Gemini 3.8 Flash',
+             '2026-10-06T11:00:00Z', '2026-10-06T11:10:00Z',
+             4, 1000, 600, 20.0, 60.0,
+             0.10, 300, 50, 0, 0.0,
+             NULL, 'solo-lazy', 0, NULL, NULL, NULL, 0, 0)
+            """
+        )
+        conn.commit()
+
+        eager = query_conversations_list(conn, view_mode="hierarchy", include_subagents=True)
+        lazy = query_conversations_list(conn, view_mode="hierarchy", include_subagents=False)
+
+        eager_by_id = {c["id"]: c for c in eager}
+        lazy_by_id = {c["id"]: c for c in lazy}
+        assert set(eager_by_id.keys()) == {"root-lazy", "solo-lazy"}
+        assert set(lazy_by_id.keys()) == {"root-lazy", "solo-lazy"}
+
+        rollup_fields = (
+            "subagent_count",
+            "fleet_cost",
+            "fleet_tokens",
+            "fleet_steps",
+            "fleet_billed_input_tokens",
+            "fleet_cache_read_tokens",
+            "fleet_cache_hit_rate",
+            "fleet_cache_savings_cost",
+            "fleet_weekly_quota_pct",
+            "fleet_5h_quota_pct",
+            "fleet_compaction_count",
+            "fleet_pruned_tokens",
+            "fleet_agent_seconds",
+        )
+
+        e_root = eager_by_id["root-lazy"]
+        l_root = lazy_by_id["root-lazy"]
+        for field in rollup_fields:
+            assert l_root[field] == e_root[field], f"Mismatch for {field}: {l_root[field]} != {e_root[field]}"
+
+        # Verify per-descendant 2-decimal rounding parity:
+        # round(1.234, 2) + round(0.334, 2) + round(0.334, 2) = 1.23 + 0.33 + 0.33 = 1.89
+        # (vs unrounded sum round(1.902, 2) = 1.90)
+        assert l_root["fleet_cost"] == 1.89
+        # Verify unrounded 4-decimal cache savings parity:
+        # 0.01234 + 0.00444 + 0.00444 = 0.02122 -> round(..., 4) = 0.0212
+        assert l_root["fleet_cache_savings_cost"] == 0.0212
+
+        assert l_root["subagents"] == []
+        assert l_root["subagents_loaded"] is False
+        assert e_root["subagents_loaded"] is True
+
+        # Split canonical models excluding 'inherit' / 'default'
+        assert l_root["subagent_models"] == [
+            "Claude Sonnet 4",
+            "Gemini 3.8 Flash",
+            "Gemini 3.8 Pro",
+        ]
+        assert e_root["subagent_models"] == l_root["subagent_models"]
+
+        # Search index preserves intact multi-word phrases and model families
+        assert "dto migrator" in l_root["subagent_search_index"]
+        assert "auth migrator" in l_root["subagent_search_index"]
+        assert "claude sonnet 4" in l_root["subagent_search_index"]
+        assert e_root["subagent_search_index"] == l_root["subagent_search_index"]
+
+        # Root without children is already loaded
+        l_solo = lazy_by_id["solo-lazy"]
+        assert l_solo["subagents"] == []
+        assert l_solo["subagents_loaded"] is True
+        assert l_solo["subagent_models"] == []
+        assert l_solo["subagent_search_index"] == ""
+
+        # Lazy endpoint helper returns identical descendant dicts (including nested fleet_agent_seconds)
+        fetched = query_conversation_subagents(conn, "root-lazy")
+        assert fetched == e_root["subagents"]
+        assert len(fetched) == 2
+        assert fetched[0]["id"] == "child-auth"
+        assert fetched[0]["fleet_agent_seconds"] == 120.5  # 80.3 + 40.2
+        assert fetched[1]["id"] == "grandchild-dto"
+        assert fetched[1]["fleet_agent_seconds"] == 40.2
+
+        # Solo root returns empty list, nonexistent root returns None
+        assert query_conversation_subagents(conn, "solo-lazy") == []
+        assert query_conversation_subagents(conn, "does-not-exist") is None
+    finally:
+        conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
 
