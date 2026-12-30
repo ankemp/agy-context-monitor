@@ -10180,6 +10180,100 @@ def test_http_conversation_subagents_route_and_include_subagents_param(tmp_path:
             thread.join(timeout=2)
 
 
+def test_index_html_defers_non_critical_scripts_and_keeps_static_export_valid(
+    test_db: Path, tmp_path: Path
+):
+    """Verifies index.html preconnect hints, deferred scripts, sync Tailwind, and static export parity."""
+    index_path = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "context_monitor"
+        / "dashboard"
+        / "templates"
+        / "index.html"
+    )
+    template_html = index_path.read_text(encoding="utf-8")
+
+    # 1. Non-CORS preconnect hints for all three CDN origins (no crossorigin attribute).
+    for origin in (
+        "https://cdn.tailwindcss.com",
+        "https://cdn.jsdelivr.net",
+        "https://unpkg.com",
+    ):
+        matches = re.findall(
+            rf'<link\b[^>]*rel="preconnect"[^>]*href="{re.escape(origin)}"[^>]*>',
+            template_html,
+        )
+        assert matches, f"Missing preconnect link for {origin}"
+        assert all("crossorigin" not in tag.lower() for tag in matches), (
+            f"Preconnect for {origin} must omit crossorigin to match non-CORS <script> tags: {matches}"
+        )
+
+    # 2. Preconnect hints appear before CDN <script> tags.
+    tailwind_script_match = re.search(
+        r'<script\b[^>]*src="https://cdn\.tailwindcss\.com"[^>]*></script>',
+        template_html,
+    )
+    assert tailwind_script_match is not None
+    for origin in (
+        "https://cdn.tailwindcss.com",
+        "https://cdn.jsdelivr.net",
+        "https://unpkg.com",
+    ):
+        link_pos = template_html.index(f'<link rel="preconnect" href="{origin}">')
+        assert link_pos < tailwind_script_match.start()
+
+    # 3. Tailwind Play CDN remains synchronous (no defer/async) to prevent FOUC before tailwind.config.
+    tailwind_tag = tailwind_script_match.group(0)
+    assert not re.search(r"\b(?:defer|async)\b", tailwind_tag), tailwind_tag
+
+    # 4. Chart.js and Lucide CDN scripts have defer.
+    chart_match = re.search(
+        r'<script\b[^>]*src="https://cdn\.jsdelivr\.net/npm/chart\.js"[^>]*></script>',
+        template_html,
+    )
+    assert chart_match is not None
+    assert re.search(r"\bdefer\b", chart_match.group(0)), chart_match.group(0)
+
+    lucide_match = re.search(
+        r'<script\b[^>]*src="https://unpkg\.com/lucide@latest"[^>]*></script>',
+        template_html,
+    )
+    assert lucide_match is not None
+    assert re.search(r"\bdefer\b", lucide_match.group(0)), lucide_match.group(0)
+
+    # 5. Live script tag has defer.
+    assert '<script src="/static/script.js" defer></script>' in template_html
+
+    # 6. Static export remains valid with IS_STATIC_EXPORT = true, deferred CDNs, and ensureChartInitialized.
+    out_file = tmp_path / "out.html"
+    with (
+        patch(
+            "context_monitor.dashboard.server.init_db",
+            lambda: init_db(test_db),
+        ),
+        patch(
+            "context_monitor.dashboard.server.get_db_connection",
+            lambda *args, **kwargs: get_db_connection(test_db),
+        ),
+        patch(
+            "context_monitor.quota.discover_language_server_credentials",
+            return_value=(None, None),
+        ),
+    ):
+        server.export_standalone_html(out_file, include_conversations=True)
+
+    assert out_file.exists()
+    exported_html = out_file.read_text(encoding="utf-8")
+    assert "IS_STATIC_EXPORT = true" in exported_html
+    assert (
+        '<script src="https://cdn.jsdelivr.net/npm/chart.js" defer></script>'
+        in exported_html
+    )
+    assert '<script src="https://unpkg.com/lucide@latest" defer></script>' in exported_html
+    assert "function ensureChartInitialized" in exported_html
+
+
 
 
 
