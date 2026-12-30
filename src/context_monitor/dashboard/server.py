@@ -7,6 +7,7 @@ import gzip
 import os
 import sys
 import json
+import time
 import sqlite3
 import argparse
 import webbrowser
@@ -39,6 +40,77 @@ _ACTIVE_DB = None
 _INFLIGHT_LOCK = threading.Lock()
 _INFLIGHT_KEYS = {}
 
+_BG_QUOTA_LOCK = threading.Lock()
+_BG_QUOTA_INFLIGHT = False
+_BG_QUOTA_LAST_ATTEMPT: float = 0.0
+_BG_QUOTA_COOLDOWN_SECONDS: float = 15.0
+
+
+def _snapshot_quota_rows(rows: list[dict]) -> tuple:
+    return tuple(
+        sorted(
+            (
+                str(r.get("bucket_id") or ""),
+                r.get("remaining_fraction"),
+                r.get("reset_time"),
+                r.get("calibrated_capacity"),
+            )
+            for r in rows
+        )
+    )
+
+
+def trigger_background_quota_refresh(
+    db_path: Path | str | None = None, *, force: bool = False
+) -> bool:
+    """Runs a single-flight background live quota sync and broadcasts SSE on change."""
+    global _BG_QUOTA_INFLIGHT, _BG_QUOTA_LAST_ATTEMPT
+    now = time.monotonic()
+    with _BG_QUOTA_LOCK:
+        if _BG_QUOTA_INFLIGHT:
+            return False
+        if not force and (now - _BG_QUOTA_LAST_ATTEMPT) < _BG_QUOTA_COOLDOWN_SECONDS:
+            return False
+        _BG_QUOTA_INFLIGHT = True
+        _BG_QUOTA_LAST_ATTEMPT = now
+
+    def _worker():
+        global _BG_QUOTA_INFLIGHT
+        try:
+            if db_path is None:
+                return
+            conn = get_db_connection(db_path)
+            try:
+                from context_monitor.quota import sync_and_get_quota_state
+
+                before_snap = _snapshot_quota_rows(
+                    api_routes._get_cached_quota_state(conn)
+                )
+                sync_and_get_quota_state(conn)
+                after_snap = _snapshot_quota_rows(
+                    api_routes._get_cached_quota_state(conn)
+                )
+                changed = before_snap != after_snap
+                if changed:
+                    clear_api_cache()
+                fresh_quota = api_routes.query_quota_data(conn, allow_live_sync=False)
+            finally:
+                conn.close()
+
+            with sse_stream.SSE_LOCK:
+                has_clients = bool(sse_stream.SSE_CLIENTS)
+            if has_clients and (changed or force):
+                sse_stream.broadcast_sse("quota_update", {"quota": fresh_quota})
+        except Exception as exc:
+            sys.stderr.write(f"[quota-refresh] Background sync failed: {exc}\n")
+        finally:
+            with _BG_QUOTA_LOCK:
+                _BG_QUOTA_INFLIGHT = False
+
+    thread = threading.Thread(target=_worker, name="bg-quota-refresh", daemon=True)
+    thread.start()
+    return True
+
 
 def clear_api_cache():
     """Explicitly clears the in-memory API cache and resets tracked data versions."""
@@ -52,9 +124,13 @@ def clear_api_cache():
             if not _INFLIGHT_KEYS[key].locked():
                 del _INFLIGHT_KEYS[key]
     try:
-        from context_monitor.quota import invalidate_activity_profile_cache
+        from context_monitor.quota import (
+            invalidate_activity_profile_cache,
+            invalidate_weekly_cycle_cache,
+        )
 
         invalidate_activity_profile_cache()
+        invalidate_weekly_cycle_cache()
     except Exception:
         pass
     try:
@@ -273,8 +349,12 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
 
             try:
                 conn_quota = get_db_connection()
+                active_db_path = None
                 try:
-                    quota_initial = api_routes.query_quota_data(conn_quota)
+                    active_db_path = _extract_db_path(conn_quota)
+                    quota_initial = api_routes.query_quota_data(
+                        conn_quota, allow_live_sync=False
+                    )
                 except Exception:
                     quota_initial = None
                 finally:
@@ -286,6 +366,9 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 init_msg = f"event: connected\ndata: {json.dumps(init_data)}\n\n"
                 self.wfile.write(init_msg.encode("utf-8"))
                 self.wfile.flush()
+
+                if active_db_path:
+                    trigger_background_quota_refresh(db_path=active_db_path)
 
                 while True:
                     try:
@@ -306,6 +389,11 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         if path == "/api/quota":
             model_param = qs.get("model", [None])[0]
             cost_param = qs.get("cost", qs.get("billed_cost", [0.0]))[0]
+            allow_live_sync = qs.get("cached", ["0"])[0].lower() not in (
+                "1",
+                "true",
+                "yes",
+            )
             try:
                 cost_val = float(cost_param) if cost_param is not None else 0.0
             except (ValueError, TypeError):
@@ -313,7 +401,10 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             conn = get_db_connection()
             try:
                 data = api_routes.query_quota_data(
-                    conn, model_name=model_param, billed_cost=cost_val
+                    conn,
+                    model_name=model_param,
+                    billed_cost=cost_val,
+                    allow_live_sync=allow_live_sync,
                 )
                 serialized = json.dumps(data).encode("utf-8")
                 self._send_bytes(
@@ -448,6 +539,11 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 else:
                     return ("error", 404, "Not found")
 
+            if path == "/api/summary":
+                active_db_path = _extract_db_path(conn)
+                if active_db_path:
+                    trigger_background_quota_refresh(db_path=active_db_path)
+
             res = get_cached_api_response(conn, cache_key, compute)
             if isinstance(res, tuple) and res[0] == "error":
                 self.send_error(res[1], res[2])
@@ -480,6 +576,7 @@ def build_static_bundle(
 ) -> dict:
     """Builds the comprehensive offline static data dictionary for standalone HTML exports."""
     target_tz = api_routes.get_target_tz(target_tz)
+    quota = api_routes.query_quota_data(conn)
     summary = api_routes.query_summary_data(conn, target_tz, project)
     timeline = api_routes.query_timeline_data(conn, None, target_tz, project)
     timeline_cycle = api_routes.query_timeline_data(
@@ -495,7 +592,6 @@ def build_static_bundle(
         if include_conversations
         else []
     )
-    quota = api_routes.query_quota_data(conn)
     quota_resets = api_routes.query_quota_resets(conn, target_tz)
     return {
         "summary": summary,

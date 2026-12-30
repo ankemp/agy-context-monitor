@@ -9382,6 +9382,281 @@ def test_timeline_per_cycle_and_per_bucket_quota_pct(tmp_path: Path):
     assert out["segGem"] == "10.00% wk quota"
 
 
+def test_dashboard_read_queries_do_not_block_on_live_quota_sync(tmp_path: Path, monkeypatch):
+    """Dashboard read paths must use cached SQLite quota_state without triggering live RPC sync."""
+    import sqlite3
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("must not sync live quota on read path")
+
+    monkeypatch.setattr(api_routes, "sync_and_get_quota_state", _boom)
+
+    db_file = tmp_path / "cached_reads.db"
+    init_db(db_file)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_db_connection(db_file) as conn:
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.72,
+                    "reset_time": "2026-10-21T02:27:22Z",
+                    "calibrated_capacity": 800.0,
+                    "fetched_at": now_iso,
+                },
+                {
+                    "bucket_id": "gemini-5h",
+                    "group_name": "Gemini Models",
+                    "window": "5h",
+                    "remaining_fraction": 0.88,
+                    "reset_time": "2026-10-14T18:00:00Z",
+                    "calibrated_capacity": 240.0,
+                    "fetched_at": now_iso,
+                },
+            ],
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                root_id, depth
+            ) VALUES (
+                'conv-cached-1', 'Cached Read Conv', 'proj-a', 'Gemini 3.8 Flash (High)',
+                ?, ?, 1, 1000, 8.0, 800, 200, 'conv-cached-1', 0
+            )
+            """,
+            (now_iso, now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, phase, category, activity,
+                tool_or_source, model_name, est_tokens, detail, created_at,
+                billed_cost, billed_input_tokens, billed_output_tokens
+            ) VALUES (
+                'conv-cached-1', 0, 'coding', 'code', 'edit', 'write_file',
+                'Gemini 3.8 Flash (High)', 1000, '', ?, 8.0, 800, 200
+            )
+            """,
+            (now_iso,),
+        )
+        conn.commit()
+
+        q_data = api_routes.query_quota_data(conn, allow_live_sync=False)
+        assert q_data["gemini-weekly"]["calibrated_capacity"] == 800.0
+        q_none = api_routes.query_quota_data(None, allow_live_sync=False)
+        assert "gemini-weekly" in q_none
+
+        summary = api_routes.query_summary_data(conn)
+        assert summary["quota"]["gemini-weekly"]["calibrated_capacity"] == 800.0
+
+        convs = api_routes.query_conversations_list(conn)
+        assert len(convs) == 1
+        assert convs[0]["weekly_quota_pct"] == 1.0
+
+        details = api_routes.query_session_details(conn, "conv-cached-1")
+        assert details is not None
+        assert details["weekly_quota_pct"] == 1.0
+
+    # Legacy DB without quota_state table must also succeed cleanly
+    legacy_db = tmp_path / "no_quota_table.db"
+    init_db(legacy_db)
+    conn_legacy = sqlite3.connect(legacy_db)
+    conn_legacy.row_factory = sqlite3.Row
+    try:
+        conn_legacy.execute("DROP TABLE IF EXISTS quota_state")
+        conn_legacy.execute(
+            """
+            INSERT INTO conversations (id, title, project, model_name, created_at, updated_at, total_steps, total_tokens, root_id, depth)
+            VALUES ('legacy-conv', 'Legacy', 'proj', 'Gemini 3.8 Flash (High)', ?, ?, 1, 500, 'legacy-conv', 0)
+            """,
+            (now_iso, now_iso),
+        )
+        conn_legacy.execute(
+            """
+            INSERT INTO steps (conversation_id, step_index, phase, category, activity, tool_or_source, model_name, est_tokens, detail, created_at)
+            VALUES ('legacy-conv', 0, 'coding', 'code', 'edit', 'write_file', 'Gemini 3.8 Flash (High)', 500, '', ?)
+            """,
+            (now_iso,),
+        )
+        conn_legacy.commit()
+
+        assert api_routes._get_cached_quota_state(conn_legacy) == []
+        assert "gemini-weekly" in api_routes.query_quota_data(
+            conn_legacy, allow_live_sync=False
+        )
+        assert api_routes.query_summary_data(conn_legacy)["total_convs"] == 1
+        assert len(api_routes.query_conversations_list(conn_legacy)) == 1
+        assert api_routes.query_session_details(conn_legacy, "legacy-conv") is not None
+    finally:
+        conn_legacy.close()
+
+
+def test_trigger_background_quota_refresh_single_flight_and_broadcasts_sse(
+    tmp_path: Path, monkeypatch
+):
+    """Background quota refresh deduplicates concurrent calls, clears cache on change, and pushes SSE."""
+    from context_monitor.dashboard import sse_stream
+    import context_monitor.quota as quota_mod
+
+    db_file = tmp_path / "bg_quota.db"
+    init_db(db_file)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_db_connection(db_file) as conn:
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.80,
+                    "reset_time": "2026-10-21T02:27:22Z",
+                    "calibrated_capacity": 700.0,
+                    "fetched_at": now_iso,
+                }
+            ],
+        )
+
+    started = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+    clear_calls: list[int] = []
+
+    def _fake_sync(conn):
+        started.set()
+        release.wait(timeout=5)
+        rows = [
+            {
+                "bucket_id": "gemini-weekly",
+                "group_name": "Gemini Models",
+                "window": "weekly",
+                "remaining_fraction": 0.65,
+                "reset_time": "2026-10-21T02:27:22Z",
+                "calibrated_capacity": 750.0,
+                "fetched_at": now_iso,
+            }
+        ]
+        upsert_quota_state(conn, rows)
+        return rows
+
+    orig_clear = server.clear_api_cache
+
+    def _spy_clear():
+        clear_calls.append(1)
+        orig_clear()
+
+    client_q = sse_stream.queue.Queue(maxsize=10)
+    with sse_stream.SSE_LOCK:
+        sse_stream.SSE_CLIENTS.add(client_q)
+
+    monkeypatch.setattr(quota_mod, "sync_and_get_quota_state", _fake_sync)
+    monkeypatch.setattr(server, "clear_api_cache", _spy_clear)
+
+    try:
+        assert server.trigger_background_quota_refresh(db_file, force=True) is True
+        assert started.wait(timeout=2)
+        # Concurrent call while in flight must return False
+        assert server.trigger_background_quota_refresh(db_file, force=True) is False
+        release.set()
+
+        # Wait for SSE push
+        msg = client_q.get(timeout=5)
+        assert msg["event"] == "quota_update"
+        assert "quota" in msg["data"]
+        assert msg["data"]["quota"]["gemini-weekly"]["calibrated_capacity"] == 750.0
+
+        # Wait until _BG_QUOTA_INFLIGHT resets
+        deadline = threading.Event()
+        for _ in range(50):
+            with server._BG_QUOTA_LOCK:
+                if not server._BG_QUOTA_INFLIGHT:
+                    done.set()
+                    break
+            deadline.wait(0.05)
+        assert done.is_set()
+        assert len(clear_calls) >= 1
+
+        # Verify exception inside worker is caught and resets _BG_QUOTA_INFLIGHT = False
+        err_started = threading.Event()
+
+        def _failing_sync(conn):
+            err_started.set()
+            raise RuntimeError("boom in background sync")
+
+        monkeypatch.setattr(quota_mod, "sync_and_get_quota_state", _failing_sync)
+        assert server.trigger_background_quota_refresh(db_file, force=True) is True
+        assert err_started.wait(timeout=2)
+        reset_ok = False
+        for _ in range(50):
+            with server._BG_QUOTA_LOCK:
+                if not server._BG_QUOTA_INFLIGHT:
+                    reset_ok = True
+                    break
+            deadline.wait(0.05)
+        assert reset_ok is True
+    finally:
+        release.set()
+        with sse_stream.SSE_LOCK:
+            sse_stream.SSE_CLIENTS.discard(client_q)
+
+
+def test_clear_api_cache_invalidates_weekly_cycle_cache(monkeypatch):
+    """server.clear_api_cache() must invalidate quota.invalidate_weekly_cycle_cache."""
+    import context_monitor.quota as quota_mod
+
+    called = []
+    monkeypatch.setattr(
+        quota_mod, "invalidate_weekly_cycle_cache", lambda: called.append(True)
+    )
+    server.clear_api_cache()
+    assert len(called) == 1
+
+
+def test_build_static_bundle_syncs_quota_before_summary(tmp_path: Path, monkeypatch):
+    """build_static_bundle must call query_quota_data (live sync) before query_summary_data."""
+    db_file = tmp_path / "bundle_order.db"
+    init_db(db_file)
+    call_order: list[tuple[str, bool | None]] = []
+
+    orig_qqd = api_routes.query_quota_data
+    orig_qsd = api_routes.query_summary_data
+
+    def _spy_qqd(conn, model_name=None, billed_cost=0.0, *, allow_live_sync=True):
+        call_order.append(("quota", allow_live_sync))
+        return orig_qqd(
+            conn,
+            model_name=model_name,
+            billed_cost=billed_cost,
+            allow_live_sync=allow_live_sync,
+        )
+
+    def _spy_qsd(conn, tz=None, project=None, *, sync_quota=False):
+        call_order.append(("summary", sync_quota))
+        return orig_qsd(conn, tz=tz, project=project, sync_quota=sync_quota)
+
+    monkeypatch.setattr(api_routes, "query_quota_data", _spy_qqd)
+    monkeypatch.setattr(api_routes, "query_summary_data", _spy_qsd)
+    monkeypatch.setattr(
+        "context_monitor.quota.discover_language_server_credentials",
+        lambda *args, **kwargs: (None, None),
+    )
+
+    with get_db_connection(db_file) as conn:
+        bundle = server.build_static_bundle(conn)
+
+    assert "summary" in bundle
+    assert "quota" in bundle
+    assert call_order[0] == ("quota", True)
+    summary_idx = next(i for i, item in enumerate(call_order) if item[0] == "summary")
+    assert summary_idx > 0
+
+
+
 
 
 

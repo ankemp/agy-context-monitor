@@ -389,10 +389,28 @@ def parse_to_local_dt(iso_str, tz=None):
         return None
 
 
+def _get_cached_quota_state(conn) -> list[dict]:
+    """Reads cached quota_state rows from SQLite without triggering live RPC sync."""
+    if conn is None:
+        return []
+    try:
+        rows = get_quota_state(conn)
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
+
+
 def query_quota_data(
-    conn, model_name: str | None = None, billed_cost: float = 0.0
+    conn,
+    model_name: str | None = None,
+    billed_cost: float = 0.0,
+    *,
+    allow_live_sync: bool = True,
 ) -> dict:
-    quota_state = sync_and_get_quota_state(conn)
+    if allow_live_sync:
+        quota_state = sync_and_get_quota_state(conn)
+    else:
+        quota_state = _get_cached_quota_state(conn)
     activity_profile = get_hourly_activity_profile(conn) if conn is not None else None
     metrics = calculate_quota_metrics(
         billed_cost=billed_cost,
@@ -536,7 +554,7 @@ def _compute_cache_hit_rate(
     return round((cached / billed_in) * 100.0, 1)
 
 
-def query_summary_data(conn, tz=None, project=None):
+def query_summary_data(conn, tz=None, project=None, *, sync_quota: bool = False):
     cur = conn.cursor()
 
     step_non_inh = non_inherited_sql(cur, "steps")
@@ -861,7 +879,9 @@ def query_summary_data(conn, tz=None, project=None):
     tz_info = get_target_tz(tz)
     tz_label = datetime.now(tz_info).strftime("%Z (%z)")
 
-    q_data = query_quota_data(conn, billed_cost=total_billed_cost)
+    q_data = query_quota_data(
+        conn, billed_cost=total_billed_cost, allow_live_sync=sync_quota
+    )
 
     active_vel = compute_active_velocity(
         est_tokens=row["total_tokens"] or 0,
@@ -2290,7 +2310,7 @@ def query_conversations_list(
             tuple(params),
         ).fetchall()
 
-    quota_state = sync_and_get_quota_state(conn)
+    quota_state = _get_cached_quota_state(conn)
     bucket_caps = _extract_bucket_capacities(quota_state)
 
     convs = []
@@ -2850,7 +2870,7 @@ def query_session_details(conn, cid, tz=None):
         blocks_by_step[idx].append(b_dict)
 
     target_tz = get_target_tz(tz)
-    quota_state = sync_and_get_quota_state(conn)
+    quota_state = _get_cached_quota_state(conn)
     bucket_caps = _extract_bucket_capacities(quota_state)
     activity_profile = get_hourly_activity_profile(conn) if conn is not None else None
     conv_model = conv["model_name"] or "Gemini"
