@@ -4335,9 +4335,9 @@ def test_frontend_lazy_heatmap_and_abort_execution():
       // Advance past trailing timer
       await new Promise(r => setTimeout(r, 2050));
 
-      // Exactly 9 fetches for the single collapsed Promise.allSettled fetch (active timeline + quota-resets)
-      if (fetchCount !== beforeBurstFetches + 9) {
-        throw new Error(`Expected exactly 9 fetches after debounce window, got ${fetchCount - beforeBurstFetches}`);
+      // Exactly 4 Tier 1 fetches for the single collapsed SSE refresh (no Tier 2 anchors intersecting)
+      if (fetchCount !== beforeBurstFetches + 4) {
+        throw new Error(`Expected exactly 4 Tier 1 fetches after debounce window, got ${fetchCount - beforeBurstFetches}`);
       }
 
       // 9. Test AbortError rejection handling: should not throw unhandled rejection
@@ -4368,7 +4368,9 @@ def test_frontend_lazy_heatmap_and_abort_execution():
     data = json.loads(json_line)
     assert data["status"] == "ok"
     assert data["calls"]["year"] == 1
-    assert data["calls"]["hourly"] == 2
+    # 2 from switch+refresh in steps 5-6, +1 from step 7's initial progressive /api/activity-matrix render;
+    # step 8's SSE refresh skips Tier 2 /api/activity-matrix so it stays 3.
+    assert data["calls"]["hourly"] == 3
     assert data["signalsCaptured"] > 0
     assert data.get("debounceVerified") is True
 
@@ -6728,6 +6730,10 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
       convFilterCount: createMockElement(),
       convTableBody: createMockElement(),
       projectFilter: createMockElement(),
+      hotFilesTableBody: createMockElement(),
+      projectCostChart: createMockElement(),
+      toolsChart: createMockElement(),
+      mcpServerChart: createMockElement(),
     };
     mockElements.syncText.textContent = 'Live Sync: SSE Active';
 
@@ -6749,6 +6755,19 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
       history: { pushState: () => {} }
     };
 
+    let ioCallback = null;
+    const ioObserved = [];
+    class MockIntersectionObserver {
+      constructor(cb) {
+        ioCallback = cb;
+      }
+      observe(el) {
+        ioObserved.push(el);
+      }
+      disconnect() {}
+    }
+    global.IntersectionObserver = MockIntersectionObserver;
+
     let eventSourceCount = 0;
     const sseListeners = {};
     class MockEventSource {
@@ -6768,10 +6787,14 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
     };
 
     let deferNextFetch = false;
+    let deferProjects = false;
+    let pendingProjectsResolvers = [];
+    let pendingByUrl = {};
     let pendingResolvers = [];
     let failTools500 = false;
     let failSummary500 = false;
     let streakVal = 2;
+    let hotFilesName = 'alpha.py';
     const fetchUrls = [];
 
     function makeResponseForUrl(u) {
@@ -6835,18 +6858,39 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
       if (u.includes('/api/cost-by-project')) {
         return { json: async () => ({ total_cost: 1.25, projects: [] }) };
       }
-      if (u.includes('/api/timeline') || u.includes('/api/mcp') || u.includes('/api/hot-files') || u.includes('/api/quota-resets')) {
+      if (u.includes('/api/hot-files')) {
+        return {
+          json: async () => ([
+            { name: hotFilesName, path: `/repo/${hotFilesName}`, type: '.py', touches: 5, views: 3, edits: 2, sessions: 1, is_dir: false }
+          ])
+        };
+      }
+      if (u.includes('/api/timeline') || u.includes('/api/mcp') || u.includes('/api/quota-resets')) {
         return { json: async () => [] };
       }
       return { json: async () => ({}) };
     }
 
+    let customFetchHandler = null;
     const mockFetch = (url, opts) => {
       const u = String(url || '');
       fetchUrls.push(u);
+      if (customFetchHandler) {
+        const customRes = customFetchHandler(u, opts);
+        if (customRes !== undefined) return customRes;
+      }
+      if (deferProjects && u.includes('/api/projects')) {
+        return new Promise((resolve) => {
+          pendingProjectsResolvers.push(() => resolve(makeResponseForUrl(u)));
+        });
+      }
       if (deferNextFetch && !u.includes('/api/projects')) {
         return new Promise((resolve) => {
-          pendingResolvers.push(() => resolve(makeResponseForUrl(u)));
+          const resolver = () => resolve(makeResponseForUrl(u));
+          pendingResolvers.push(resolver);
+          const key = u.split('?')[0];
+          if (!pendingByUrl[key]) pendingByUrl[key] = [];
+          pendingByUrl[key].push(resolver);
         });
       }
       return Promise.resolve(makeResponseForUrl(u));
@@ -6859,6 +6903,11 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
         fetchJson,
         fetchDashboardData,
         initLiveSyncSSE,
+        handleProjectChange: window.handleProjectChange,
+        refreshTier2Endpoint: typeof refreshTier2Endpoint === 'function' ? refreshTier2Endpoint : null,
+        initTier2VisibilityObserver: typeof initTier2VisibilityObserver === 'function' ? initTier2VisibilityObserver : null,
+        getVisibleTier2Keys: () => (typeof visibleTier2Keys !== 'undefined' ? Array.from(visibleTier2Keys) : []),
+        getStaleTier2Keys: () => (typeof staleTier2Keys !== 'undefined' ? Array.from(staleTier2Keys) : []),
         getAbortController: () => dashboardAbortController,
         getIsInFlight: () => isDashboardFetchInFlight,
         getPendingSse: () => pendingSseRefresh
@@ -6881,13 +6930,34 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
         throw new Error(`Expected upsertChart to return null when Chart is undefined, got ${chartRes}`);
       }
 
-      // 2. SSE coalescing: in-flight fetch is NOT aborted and queues a single follow-up refresh
+      // 2. SSE coalescing + progressive render + tiered SSE refresh (9 initial + 4 Tier 1 = 13)
       deferNextFetch = true;
+      pendingByUrl = {};
+      fetchUrls.length = 0;
       const pInitial = api.fetchDashboardData();
       const ctrl1 = api.getAbortController();
       if (!ctrl1 || ctrl1.signal.aborted) throw new Error('Expected active AbortController for initial fetch');
       if (!api.getIsInFlight()) throw new Error('Expected isDashboardFetchInFlight === true while pending');
       if (fetchUrls.length !== 9) throw new Error(`Expected 9 initial fetches, got ${fetchUrls.length}`);
+      const initConvUrl = fetchUrls.find(u => u.includes('/api/conversations'));
+      if (!initConvUrl || !initConvUrl.includes('include_subagents=0')) {
+        throw new Error(`Expected initial /api/conversations to include include_subagents=0, got ${initConvUrl}`);
+      }
+
+      // Progressive render: resolve conversations and activity-matrix while /api/summary stays pending
+      streakVal = 5;
+      (pendingByUrl['/api/conversations'] || []).splice(0).forEach(r => r());
+      (pendingByUrl['/api/activity-matrix'] || []).splice(0).forEach(r => r());
+      await flush();
+      if (mockElements.convTableBody.children.length !== 1) {
+        throw new Error(`Expected #convTableBody painted before /api/summary resolved, got ${mockElements.convTableBody.children.length}`);
+      }
+      if (mockElements.streakCurrent.textContent !== '5 days') {
+        throw new Error(`Expected #streakCurrent painted before /api/summary resolved, got ${mockElements.streakCurrent.textContent}`);
+      }
+      if (mockElements.kpiConvs.textContent === '3') {
+        throw new Error('Expected /api/summary KPIs still unpainted while /api/summary is pending');
+      }
 
       await api.fetchDashboardData({ source: 'sse' });
       await api.fetchDashboardData({ source: 'sse' });
@@ -6895,18 +6965,84 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
       if (fetchUrls.length !== 9) throw new Error(`Coalesced SSE must not start concurrent fetches while in-flight, got ${fetchUrls.length}`);
       if (!api.getPendingSse()) throw new Error('Expected pendingSseRefresh === true');
 
-      // Resolve initial 9 fetches -> triggers exactly one coalesced follow-up refresh (9 more fetches)
+      // Resolve remaining initial fetches -> triggers exactly one coalesced Tier 1 follow-up refresh (4 more fetches -> 13 total)
       deferNextFetch = false;
-      const batch1 = pendingResolvers.splice(0, pendingResolvers.length);
-      batch1.forEach(r => r());
+      streakVal = 2;
+      pendingResolvers.splice(0, pendingResolvers.length).forEach(r => r());
       await pInitial;
       await flush();
 
-      if (fetchUrls.length !== 18) {
-        throw new Error(`Expected exactly 18 total fetches after 1 coalesced SSE follow-up, got ${fetchUrls.length}`);
+      if (fetchUrls.length !== 13) {
+        throw new Error(`Expected exactly 13 total fetches (9 initial + 4 Tier 1 SSE follow-up), got ${fetchUrls.length}: ${JSON.stringify(fetchUrls)}`);
       }
       if (api.getIsInFlight() || api.getPendingSse()) {
         throw new Error('Expected in-flight and pending SSE flags cleared after coalesced follow-up settled');
+      }
+
+      // 2b. IntersectionObserver reveals stale Tier 2 anchor -> triggers 1 targeted fetch, hiding removes it
+      if (!api.initTier2VisibilityObserver) {
+        throw new Error('Expected initTier2VisibilityObserver to be defined');
+      }
+      api.initTier2VisibilityObserver();
+      if (typeof ioCallback !== 'function') {
+        throw new Error('Expected IntersectionObserver callback to be registered');
+      }
+      const beforeIoFetches = fetchUrls.length;
+      hotFilesName = 'revealed.py';
+      ioCallback([{ target: mockElements.hotFilesTableBody, isIntersecting: true }]);
+      await flush();
+      if (fetchUrls.length !== beforeIoFetches + 1 || !fetchUrls[fetchUrls.length - 1].includes('/api/hot-files')) {
+        throw new Error(`Expected 1 targeted /api/hot-files fetch on reveal, got ${JSON.stringify(fetchUrls.slice(beforeIoFetches))}`);
+      }
+      if (!api.getVisibleTier2Keys().includes('hotFiles')) {
+        throw new Error(`Expected hotFiles in visibleTier2Keys, got ${JSON.stringify(api.getVisibleTier2Keys())}`);
+      }
+      ioCallback([{ target: mockElements.hotFilesTableBody, isIntersecting: false }]);
+      if (api.getVisibleTier2Keys().includes('hotFiles')) {
+        throw new Error(`Expected hotFiles removed from visibleTier2Keys when not intersecting, got ${JSON.stringify(api.getVisibleTier2Keys())}`);
+      }
+      const beforeHiddenSseFetches = fetchUrls.length;
+      await api.fetchDashboardData({ source: 'sse' });
+      await flush();
+      if (fetchUrls.length !== beforeHiddenSseFetches + 4) {
+        throw new Error(`Expected subsequent SSE refresh to skip hidden Tier 2 anchor (4 fetches), got ${fetchUrls.length - beforeHiddenSseFetches}`);
+      }
+
+      // 2c. Stale refreshTier2Endpoint response from prior project is discarded after handleProjectChange()
+      if (!api.refreshTier2Endpoint) {
+        throw new Error('Expected refreshTier2Endpoint to be defined');
+      }
+      let resolveStaleHotFiles = null;
+      const beforeStaleTest = mockElements.hotFilesTableBody.children.length;
+      customFetchHandler = (u) => {
+        if (u.includes('/api/hot-files') && !u.includes('project=proj-b')) {
+          return new Promise((resolve) => {
+            resolveStaleHotFiles = () => resolve({
+              ok: true,
+              status: 200,
+              json: async () => ([{ name: 'STALE_OLD_PROJECT.py', path: '/old/STALE_OLD_PROJECT.py', type: '.py', touches: 99, views: 1, edits: 1, sessions: 1, is_dir: false }])
+            });
+          });
+        }
+        return undefined;
+      };
+      const stalePromise = api.refreshTier2Endpoint('hotFiles');
+      hotFilesName = 'new_project.py';
+      api.handleProjectChange('proj-b', false);
+      await flush();
+      if (!resolveStaleHotFiles) {
+        throw new Error('Expected stale /api/hot-files request to be captured');
+      }
+      resolveStaleHotFiles();
+      await stalePromise;
+      await flush();
+      customFetchHandler = null;
+      const renderedHtml = mockElements.hotFilesTableBody.children.map(c => c.innerHTML).join('');
+      if (renderedHtml.includes('STALE_OLD_PROJECT.py')) {
+        throw new Error('Stale refreshTier2Endpoint response from prior project must be discarded');
+      }
+      if (!renderedHtml.includes('new_project.py') && beforeStaleTest >= 0) {
+        throw new Error(`Expected new_project.py rendered after project switch, got: ${renderedHtml}`);
       }
 
       // 3. User-initiated fetch DOES abort prior in-flight controller
@@ -6966,24 +7102,36 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
       await api.fetchDashboardData();
       omitSyncText = false;
 
-      // 6. DOMContentLoaded starts initLiveSyncSSE() only after fetchDashboardData() settles
+      // 6. DOMContentLoaded runs /api/projects concurrently without blocking fetchDashboardData,
+      // and starts initLiveSyncSSE() strictly after fetchDashboardData() settles
       if (typeof docListeners['DOMContentLoaded'] !== 'function') {
         throw new Error('Expected DOMContentLoaded listener registered');
       }
       eventSourceCount = 0;
+      deferProjects = true;
       deferNextFetch = true;
+      fetchUrls.length = 0;
       const domP = docListeners['DOMContentLoaded']();
       await flush();
+      if (!fetchUrls.some(u => u.includes('/api/projects'))) {
+        throw new Error('Expected DOMContentLoaded to launch /api/projects');
+      }
+      if (!fetchUrls.some(u => u.includes('/api/summary'))) {
+        throw new Error('Expected fetchDashboardData to start concurrently without waiting for /api/projects');
+      }
       if (eventSourceCount !== 0) {
         throw new Error(`Expected initLiveSyncSSE NOT started before initial fetch settles, got count=${eventSourceCount}`);
       }
       deferNextFetch = false;
       pendingResolvers.splice(0, pendingResolvers.length).forEach(r => r());
-      await domP;
       await flush();
       if (eventSourceCount !== 1) {
-        throw new Error(`Expected initLiveSyncSSE started once after initial fetch settles, got count=${eventSourceCount}`);
+        throw new Error(`Expected initLiveSyncSSE started once after initial fetch settles (even while /api/projects is pending), got count=${eventSourceCount}`);
       }
+      deferProjects = false;
+      pendingProjectsResolvers.splice(0, pendingProjectsResolvers.length).forEach(r => r());
+      await domP;
+      await flush();
 
       console.error = origConsoleError;
       console.log(JSON.stringify({ status: 'ok', totalFetches: fetchUrls.length, eventSourceCount }));
@@ -7003,6 +7151,292 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
     data = json.loads(res.stdout.strip().splitlines()[-1])
     assert data["status"] == "ok"
     assert data["eventSourceCount"] == 1
+
+
+def test_dashboard_frontend_lazy_subagent_expand_and_search():
+    """Verifies lazy subagent search/model filtering, single-flight expand, cache preservation, error retry guard, and deferred Chart init."""
+    node_script = """
+    const fs = require('fs');
+    const code = fs.readFileSync('src/context_monitor/dashboard/static/script.js', 'utf8');
+
+    function createMockElement(id = '') {
+      let _html = '';
+      const classes = new Set();
+      return {
+        id,
+        className: '',
+        textContent: '',
+        title: '',
+        value: '',
+        style: {},
+        children: [],
+        getContext: () => ({}),
+        get innerHTML() { return _html; },
+        set innerHTML(val) {
+          _html = String(val);
+          if (_html === '') this.children = [];
+        },
+        appendChild(child) { this.children.push(child); },
+        addEventListener: () => {},
+        classList: {
+          add(cls) { classes.add(cls); },
+          remove(cls) { classes.delete(cls); },
+          contains(cls) { return classes.has(cls); }
+        }
+      };
+    }
+
+    const elements = {
+      convSearch: createMockElement('convSearch'),
+      convModelFilter: createMockElement('convModelFilter'),
+      convFilterCount: createMockElement('convFilterCount'),
+      convTableBody: createMockElement('convTableBody'),
+    };
+    const mockDocument = {
+      getElementById: (id) => elements[id] || null,
+      createElement: () => createMockElement(),
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    };
+    const mockWindow = {
+      location: { search: '' },
+      addEventListener: () => {},
+      history: { pushState: () => {} }
+    };
+
+    let subagentFetchCount = 0;
+    let subagentFetchUrls = [];
+    let shouldFailSubagents = false;
+    let pendingSubagentResolve = null;
+
+    const mockFetch = (url) => {
+      const u = String(url || '');
+      if (u.includes('/subagents')) {
+        subagentFetchCount++;
+        subagentFetchUrls.push(u);
+        if (shouldFailSubagents) {
+          return Promise.resolve({
+            ok: false,
+            status: 500,
+            json: async () => { throw new Error('HTTP 500'); }
+          });
+        }
+        return new Promise((resolve) => {
+          pendingSubagentResolve = () => resolve({
+            ok: true,
+            status: 200,
+            json: async () => ([
+              {
+                id: 'sub-a',
+                title: 'Auth Migrator',
+                subagent_role: 'Worker',
+                depth: 1,
+                model_name: 'Claude Sonnet 4',
+                models_used: 'Claude Sonnet 4',
+                total_steps: 4,
+                tokens: 12000,
+                billed_cost: 0.40
+              },
+              {
+                id: 'sub-b',
+                title: 'DTO Migrator',
+                subagent_role: 'Worker',
+                depth: 1,
+                model_name: 'Claude Sonnet 4',
+                models_used: 'Claude Sonnet 4',
+                total_steps: 6,
+                tokens: 18000,
+                billed_cost: 0.60
+              }
+            ])
+          });
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+    };
+
+    const origConsoleError = console.error;
+    console.error = () => {};
+
+    // Evaluate with Chart === undefined to test deferred Chart initialization
+    const fn = new Function('window', 'document', 'lucide', 'fetch', `
+      ${code}
+      return {
+        renderConversations,
+        filterConversations,
+        toggleSubagents: window.toggleSubagents,
+        retryConversationSubagents: window.retryConversationSubagents,
+        ensureChartInitialized: typeof ensureChartInitialized === 'function' ? ensureChartInitialized : null,
+        upsertChart,
+        getAllConversations: () => allConversations,
+        getLoadedCache: () => (typeof loadedSubagentsCache !== 'undefined' ? loadedSubagentsCache : null)
+      };
+    `);
+
+    const api = fn(mockWindow, mockDocument, { createIcons: () => {} }, mockFetch);
+
+    async function flush() {
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve();
+      }
+      await new Promise(r => setTimeout(r, 10));
+    }
+
+    async function runTests() {
+      // 1. Subagent model filter, search auto-expand, single-flight lazy fetch, and cache preservation
+      const makeSummaryRoot = () => ({
+        id: 'root-lazy',
+        title: 'Main Campaign',
+        created_at: '2026-11-20 10:00',
+        updated_at: '2026-11-20 10:30',
+        model_name: 'Gemini 4 Carbon (Medium)',
+        models_used: 'Gemini 4 Carbon (Medium)',
+        total_steps: 10,
+        fleet_steps: 20,
+        tokens: 50000,
+        fleet_tokens: 80000,
+        billed_cost: 1.00,
+        fleet_cost: 2.00,
+        subagent_count: 2,
+        subagents: [],
+        subagents_loaded: false,
+        subagent_models: ['Claude Sonnet 4'],
+        subagent_search_index: 'auth migrator | dto migrator | worker | claude sonnet 4 | anthropic'
+      });
+
+      api.renderConversations([makeSummaryRoot()]);
+      if (!elements.convModelFilter.innerHTML.includes('Claude Sonnet 4')) {
+        throw new Error(`Expected #convModelFilter to include subagent model Claude Sonnet 4, got: ${elements.convModelFilter.innerHTML}`);
+      }
+
+      // Search matches subagent_search_index -> auto-expands and shows loading row while single-flight fetch is pending
+      elements.convSearch.value = 'DTO Migrator';
+      api.filterConversations();
+      api.filterConversations(); // second render while in-flight must NOT fire a duplicate request
+      if (subagentFetchCount !== 1) {
+        throw new Error(`Expected exactly 1 single-flight subagent fetch, got ${subagentFetchCount}`);
+      }
+      if (!subagentFetchUrls[0].includes('/api/conversations/root-lazy/subagents')) {
+        throw new Error(`Unexpected subagent URL: ${subagentFetchUrls[0]}`);
+      }
+      const loadingHtml = elements.convTableBody.children.map(c => c.innerHTML).join('');
+      if (!loadingHtml.toLowerCase().includes('loading')) {
+        throw new Error(`Expected loading row while subagents fetch is pending, got: ${loadingHtml}`);
+      }
+
+      pendingSubagentResolve();
+      await flush();
+
+      const expandedHtml = elements.convTableBody.children.map(c => c.innerHTML).join('');
+      if (!expandedHtml.includes('Auth Migrator') || !expandedHtml.includes('DTO Migrator')) {
+        throw new Error(`Expected loaded child subagent rows rendered, got: ${expandedHtml}`);
+      }
+
+      // SSE renderConversations with unchanged signature preserves cached subagents without re-fetching
+      api.renderConversations([makeSummaryRoot()]);
+      await flush();
+      if (subagentFetchCount !== 1) {
+        throw new Error(`Expected cache hit with 0 extra fetches on unchanged SSE update, got ${subagentFetchCount}`);
+      }
+      const afterSseHtml = elements.convTableBody.children.map(c => c.innerHTML).join('');
+      if (!afterSseHtml.includes('DTO Migrator')) {
+        throw new Error(`Expected cached subagents preserved after SSE update, got: ${afterSseHtml}`);
+      }
+
+      // 2. Error non-looping guard and window.retryConversationSubagents
+      subagentFetchCount = 0;
+      subagentFetchUrls = [];
+      shouldFailSubagents = true;
+      const errRoot = {
+        id: 'root-err',
+        title: 'Failing Campaign',
+        total_steps: 5,
+        fleet_steps: 8,
+        tokens: 10000,
+        fleet_tokens: 15000,
+        billed_cost: 0.50,
+        fleet_cost: 0.90,
+        subagent_count: 1,
+        subagents: [],
+        subagents_loaded: false,
+        subagent_models: [],
+        subagent_search_index: 'broken worker'
+      };
+      elements.convSearch.value = '';
+      api.renderConversations([errRoot]);
+      api.toggleSubagents('root-err');
+      await flush();
+      if (subagentFetchCount !== 1) {
+        throw new Error(`Expected 1 fetch on initial expand failure, got ${subagentFetchCount}`);
+      }
+      const errHtml = elements.convTableBody.children.map(c => c.innerHTML).join('');
+      if (!errHtml.includes('retryConversationSubagents')) {
+        throw new Error(`Expected retry button calling retryConversationSubagents, got: ${errHtml}`);
+      }
+      // Re-rendering must NOT loop fetches
+      api.filterConversations();
+      await flush();
+      if (subagentFetchCount !== 1) {
+        throw new Error(`Expected no retry loop on re-render after error, got ${subagentFetchCount}`);
+      }
+
+      // Explicit retry clears error flag and refetches cleanly
+      shouldFailSubagents = false;
+      if (typeof api.retryConversationSubagents !== 'function') {
+        throw new Error('Expected window.retryConversationSubagents to be defined');
+      }
+      api.retryConversationSubagents('root-err');
+      await flush();
+      if (subagentFetchCount !== 2) {
+        throw new Error(`Expected retryConversationSubagents to trigger refetch (count=2), got ${subagentFetchCount}`);
+      }
+      pendingSubagentResolve();
+      await flush();
+
+      // 3. Deferred Chart initialization: Chart was undefined at eval time; assigning now must disable animations and register plugin once
+      if (typeof api.ensureChartInitialized !== 'function') {
+        throw new Error('Expected ensureChartInitialized to be defined');
+      }
+      const registeredPlugins = [];
+      function MockChart(ctx, cfg) {
+        this.config = cfg;
+        this.data = cfg.data;
+        this.options = cfg.options;
+        this.update = () => {};
+        this.destroy = () => {};
+      }
+      MockChart.defaults = {};
+      MockChart.register = (p) => { registeredPlugins.push(p && p.id); };
+      global.Chart = MockChart;
+
+      api.ensureChartInitialized();
+      api.upsertChart(null, createMockElement('c'), { type: 'bar', data: { labels: [], datasets: [] } });
+      if (MockChart.defaults.animation !== false || MockChart.defaults.animations !== false) {
+        throw new Error(`Expected Chart.defaults animations disabled, got ${JSON.stringify(MockChart.defaults)}`);
+      }
+      const qCount = registeredPlugins.filter(id => id === 'quotaResetLines').length;
+      if (qCount !== 1) {
+        throw new Error(`Expected quotaResetLinesPlugin registered exactly once, got ${JSON.stringify(registeredPlugins)}`);
+      }
+      delete global.Chart;
+
+      console.error = origConsoleError;
+      console.log(JSON.stringify({ status: 'ok', registeredPlugins }));
+    }
+
+    runTests().catch(err => {
+      console.error = origConsoleError;
+      console.error(err);
+      process.exit(1);
+    });
+    """
+
+    res = subprocess.run(
+        ["node", "-e", node_script], capture_output=True, text=True, cwd=Path.cwd()
+    )
+    assert res.returncode == 0, f"Node script failed: {res.stderr}\nstdout: {res.stdout}"
+    data = json.loads(res.stdout.strip().splitlines()[-1])
+    assert data["status"] == "ok"
 
 
 def test_query_quota_resets_timezone_and_scope(tmp_path: Path):

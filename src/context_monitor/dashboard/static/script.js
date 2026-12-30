@@ -1,12 +1,39 @@
 // Completely disable animations globally to prevent spamming animations on live SSE updates
-    if (typeof Chart !== 'undefined') {
-      Chart.defaults.animation = false;
-      Chart.defaults.animations = false;
-      Chart.defaults.transitions = {
-        active: { animation: { duration: 0 } },
-        resize: { animation: { duration: 0 } }
-      };
+    let _chartDefaultsApplied = false;
+    let _quotaResetLinesPlugin = null;
+    let _quotaResetPluginRegistered = false;
+
+    function isStaticExportMode() {
+      return typeof IS_STATIC_EXPORT !== 'undefined' && Boolean(IS_STATIC_EXPORT);
     }
+
+    function ensureChartInitialized() {
+      if (typeof Chart === 'undefined') return false;
+      if (!_chartDefaultsApplied && Chart.defaults) {
+        Chart.defaults.animation = false;
+        Chart.defaults.animations = false;
+        Chart.defaults.transitions = {
+          active: { animation: { duration: 0 } },
+          resize: { animation: { duration: 0 } }
+        };
+        _chartDefaultsApplied = true;
+      }
+      if (_quotaResetLinesPlugin && !_quotaResetPluginRegistered && typeof Chart.register === 'function') {
+        const alreadyRegistered = Boolean(
+          Chart.registry &&
+          Chart.registry.plugins &&
+          typeof Chart.registry.plugins.get === 'function' &&
+          Chart.registry.plugins.get('quotaResetLines')
+        );
+        if (!alreadyRegistered) {
+          Chart.register(_quotaResetLinesPlugin);
+        }
+        _quotaResetPluginRegistered = true;
+      }
+      return true;
+    }
+
+    ensureChartInitialized();
 
     let timelineChart = null;
     let velocityChart = null;
@@ -69,6 +96,7 @@
 
     function upsertChart(existingChart, canvas, config) {
       if (typeof Chart === 'undefined') return null;
+      ensureChartInitialized();
       if (!canvas || typeof canvas.getContext !== 'function') return null;
       trackCanvasPointer(canvas);
 
@@ -302,9 +330,10 @@
       try {
         const clientTz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
         let params = [`view=${encodeURIComponent(mode)}`];
+        if (mode === 'hierarchy' && !isStaticExportMode()) params.push('include_subagents=0');
         if (clientTz) params.push(`tz=${encodeURIComponent(clientTz)}`);
         if (currentProject !== 'all') params.push(`project=${encodeURIComponent(currentProject)}`);
-        const convs = await fetch(`/api/conversations?${params.join('&')}`).then(r => r.json());
+        const convs = await fetchJson(`/api/conversations?${params.join('&')}`);
         if (convs) {
           renderConversations(convs);
         }
@@ -314,12 +343,20 @@
     };
 
     window.toggleSubagents = function(convId) {
+      const target = Array.isArray(allConversations) ? allConversations.find(c => c && c.id === convId) : null;
+      if (target) {
+        target.subagents_load_error = false;
+      }
       if (expandedConvs.has(convId)) {
         expandedConvs.delete(convId);
+        filterConversations();
       } else {
         expandedConvs.add(convId);
+        filterConversations();
+        if (target && target.subagent_count > 0 && target.subagents_loaded === false) {
+          loadConversationSubagents(convId);
+        }
       }
-      filterConversations();
     };
 
     window.handleProjectChange = function(val, updateUrl = true) {
@@ -726,6 +763,156 @@
     let pendingSseRefresh = false;
     let activeDashboardFetchId = 0;
     let summaryFetchFailed = false;
+    let lastSummaryHasTz = false;
+
+    const TIER2_SSE_COOLDOWN_MS = 15000;
+    const visibleTier2Keys = new Set();
+    const staleTier2Keys = new Set();
+    const lastTier2FetchAt = {};
+    const inFlightTier2Keys = new Set();
+    let tier2VisibilityObserver = null;
+
+    const TIER2_SECTIONS = {
+      costByProject: {
+        anchorId: 'projectCostChart',
+        getUrl: (q) => `/api/cost-by-project${q.queryStr}`,
+        render: (data) => {
+          allProjectCostData = data || { total_cost: 0, projects: [] };
+          renderProjectCostSection(allProjectCostData, currentProject);
+        }
+      },
+      tools: {
+        anchorId: 'toolsChart',
+        getUrl: (q) => `/api/tools${q.queryStr}`,
+        render: (data) => {
+          allToolsData = Array.isArray(data) ? data : [];
+          renderToolsChart(allToolsData);
+        }
+      },
+      mcp: {
+        anchorId: 'mcpServerChart',
+        getUrl: (q) => `/api/mcp${q.queryStr}`,
+        render: (data) => {
+          allMcpData = Array.isArray(data) ? data : [];
+          renderMcpSection(allMcpData);
+        }
+      },
+      hotFiles: {
+        anchorId: 'hotFilesTableBody',
+        getUrl: (q) => `/api/hot-files${q.queryStr}`,
+        render: (data) => {
+          renderHotFiles(data);
+        }
+      },
+      activityMatrix: {
+        anchorId: 'heatmapOpsCount',
+        getUrl: (q) => `/api/activity-matrix${q.queryStr}`,
+        render: (matrixRes) => {
+          if (!matrixRes) return;
+          if (matrixRes.timezone_abbr) {
+            localTimezoneAbbr = matrixRes.timezone_abbr;
+            const tzEl = document.getElementById('tzLabel');
+            if (tzEl && !lastSummaryHasTz) {
+              tzEl.textContent = matrixRes.timezone_abbr;
+            }
+          }
+          cachedActivityMatrix = matrixRes;
+          renderHeatmapAllViews(matrixRes);
+        }
+      }
+    };
+
+    function buildDashboardQueryParams() {
+      const clientTz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+      let baseQuery = [];
+      if (clientTz) baseQuery.push(`tz=${encodeURIComponent(clientTz)}`);
+      if (currentProject !== 'all') baseQuery.push(`project=${encodeURIComponent(currentProject)}`);
+      const queryStr = baseQuery.length > 0 ? `?${baseQuery.join('&')}` : '';
+
+      const cycleQueryStr = getCycleTimelineQuery(clientTz, currentProject);
+
+      let convQuery = [...baseQuery, `view=${encodeURIComponent(currentConvViewMode)}`];
+      if (currentConvViewMode === 'hierarchy' && !isStaticExportMode()) {
+        convQuery.push('include_subagents=0');
+      }
+      const convQueryStr = convQuery.length > 0 ? `?${convQuery.join('&')}` : '';
+
+      const isCycleActive = (typeof currentTimelineDays === 'string' && currentTimelineDays.toLowerCase().trim() === 'cycle');
+      const activeTimelineUrl = isCycleActive ? `/api/timeline${cycleQueryStr}` : `/api/timeline${queryStr}`;
+      const tzOnlyQueryStr = clientTz ? `?tz=${encodeURIComponent(clientTz)}` : '';
+
+      return {
+        queryStr,
+        cycleQueryStr,
+        convQueryStr,
+        activeTimelineUrl,
+        tzOnlyQueryStr,
+        isCycleActive
+      };
+    }
+
+    function initTier2VisibilityObserver() {
+      if (typeof IntersectionObserver === 'undefined' || isStaticExportMode()) return;
+      if (tier2VisibilityObserver && typeof tier2VisibilityObserver.disconnect === 'function') {
+        try { tier2VisibilityObserver.disconnect(); } catch (e) {}
+      }
+      const targetToKeys = new Map();
+      tier2VisibilityObserver = new IntersectionObserver((entries) => {
+        for (const entry of entries || []) {
+          const keys = targetToKeys.get(entry.target) || [];
+          for (const key of keys) {
+            if (entry.isIntersecting) {
+              visibleTier2Keys.add(key);
+              if (staleTier2Keys.has(key)) {
+                staleTier2Keys.delete(key);
+                refreshTier2Endpoint(key);
+              }
+            } else {
+              visibleTier2Keys.delete(key);
+            }
+          }
+        }
+      }, { rootMargin: '200px 0px' });
+
+      for (const [key, section] of Object.entries(TIER2_SECTIONS)) {
+        const el = document.getElementById(section.anchorId);
+        if (!el) continue;
+        const target = el.closest ? (el.closest('.card') || el) : el;
+        if (!targetToKeys.has(target)) {
+          targetToKeys.set(target, []);
+          tier2VisibilityObserver.observe(target);
+        }
+        targetToKeys.get(target).push(key);
+      }
+    }
+
+    function refreshTier2Endpoint(key) {
+      const section = TIER2_SECTIONS[key];
+      if (!section || inFlightTier2Keys.has(key) || isStaticExportMode()) {
+        return Promise.resolve();
+      }
+      const expectedProject = currentProject;
+      const expectedFetchId = activeDashboardFetchId;
+      const q = buildDashboardQueryParams();
+      const url = section.getUrl(q);
+      inFlightTier2Keys.add(key);
+
+      return fetchJson(url)
+        .then((data) => {
+          if (currentProject !== expectedProject || activeDashboardFetchId !== expectedFetchId) {
+            return;
+          }
+          lastTier2FetchAt[key] = Date.now();
+          section.render(data);
+        })
+        .catch((err) => {
+          if (err && (err.name === 'AbortError' || err.code === 20)) return;
+          console.error(`Failed to load ${url}`, err);
+        })
+        .finally(() => {
+          inFlightTier2Keys.delete(key);
+        });
+    }
 
     async function fetchJson(url, fetchOpts) {
       const res = await fetch(url, fetchOpts);
@@ -750,6 +937,7 @@
       }
       if (!isSse) {
         pendingSseRefresh = false;
+        staleTier2Keys.clear();
       }
 
       dashboardAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -763,151 +951,138 @@
       }
 
       try {
-        const clientTz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
-        let baseQuery = [];
-        if (clientTz) baseQuery.push(`tz=${encodeURIComponent(clientTz)}`);
-        if (currentProject !== 'all') baseQuery.push(`project=${encodeURIComponent(currentProject)}`);
-        const queryStr = baseQuery.length > 0 ? `?${baseQuery.join('&')}` : '';
-
-        const cycleQueryStr = getCycleTimelineQuery(clientTz, currentProject);
-
-        let convQuery = [...baseQuery, `view=${encodeURIComponent(currentConvViewMode)}`];
-        const convQueryStr = convQuery.length > 0 ? `?${convQuery.join('&')}` : '';
-
+        const q = buildDashboardQueryParams();
         const fetchOpts = signal ? { signal } : {};
-        const isCycleActive = (typeof currentTimelineDays === 'string' && currentTimelineDays.toLowerCase().trim() === 'cycle');
-        const activeTimelineUrl = isCycleActive ? `/api/timeline${cycleQueryStr}` : `/api/timeline${queryStr}`;
-        const tzOnlyQueryStr = clientTz ? `?tz=${encodeURIComponent(clientTz)}` : '';
-
-        const endpointNames = [
-          '/api/summary',
-          activeTimelineUrl,
-          '/api/cost-by-project',
-          '/api/tools',
-          '/api/mcp',
-          '/api/hot-files',
-          '/api/activity-matrix',
-          '/api/conversations',
-          '/api/quota-resets'
-        ];
-        const settled = await Promise.allSettled([
-          fetchJson(`/api/summary${queryStr}`, fetchOpts),
-          fetchJson(activeTimelineUrl, fetchOpts),
-          fetchJson(`/api/cost-by-project${queryStr}`, fetchOpts),
-          fetchJson(`/api/tools${queryStr}`, fetchOpts),
-          fetchJson(`/api/mcp${queryStr}`, fetchOpts),
-          fetchJson(`/api/hot-files${queryStr}`, fetchOpts),
-          fetchJson(`/api/activity-matrix${queryStr}`, fetchOpts),
-          fetchJson(`/api/conversations${convQueryStr}`, fetchOpts),
-          fetchJson(`/api/quota-resets${tzOnlyQueryStr}`, fetchOpts)
-        ]);
-
-        if (signal && signal.aborted) return;
-
         const isAbortErr = (err) => Boolean(err && (err.name === 'AbortError' || err.code === 20));
-        settled.forEach((res, idx) => {
-          if (res.status === 'rejected' && !isAbortErr(res.reason)) {
-            console.error(`Failed to load ${endpointNames[idx]}`, res.reason);
+        const isStale = () => Boolean((signal && signal.aborted) || fetchId !== activeDashboardFetchId);
+
+        let summarySetTz = false;
+        let timelineResolved = false;
+
+        const tasks = [
+          // Tier 1: critical above-the-fold endpoints
+          fetchJson(`/api/summary${q.queryStr}`, fetchOpts)
+            .then((summaryRes) => {
+              if (isStale() || !summaryRes) return;
+              const tzEl = document.getElementById('tzLabel');
+              if (tzEl && summaryRes.timezone_label) {
+                tzEl.textContent = summaryRes.timezone_label;
+                summarySetTz = true;
+                lastSummaryHasTz = true;
+              }
+              const syncTextEl = document.getElementById('syncText');
+              if (summaryFetchFailed) {
+                summaryFetchFailed = false;
+                if (syncTextEl) {
+                  syncTextEl.textContent = 'Live Sync: SSE Active';
+                }
+              }
+              renderKPIs(summaryRes);
+              if (summaryRes.quota || summaryRes.quota_summary) {
+                renderQuotaSection(summaryRes.quota || summaryRes.quota_summary);
+              }
+              renderModelsChart(summaryRes.models);
+              renderCategoryChart(summaryRes.categories);
+              renderPhaseChart(summaryRes.phases);
+            })
+            .catch((err) => {
+              if (isStale() || isAbortErr(err)) return;
+              console.error('Failed to load /api/summary', err);
+              summaryFetchFailed = true;
+              const syncTextEl = document.getElementById('syncText');
+              if (syncTextEl) {
+                syncTextEl.textContent = 'Live Sync: Summary unavailable (partial view)';
+              }
+            }),
+
+          fetchJson(q.activeTimelineUrl, fetchOpts)
+            .then((timelineActiveRes) => {
+              if (isStale()) return;
+              if (q.isCycleActive) {
+                cycleTimelineData = Array.isArray(timelineActiveRes) ? timelineActiveRes : [];
+                cachedCycleProject = currentProject;
+              } else {
+                allTimelineData = Array.isArray(timelineActiveRes) ? timelineActiveRes : [];
+              }
+              timelineResolved = true;
+              setTimelineRange(currentTimelineDays);
+            })
+            .catch((err) => {
+              if (isStale() || isAbortErr(err)) return;
+              console.error(`Failed to load ${q.activeTimelineUrl}`, err);
+            }),
+
+          fetchJson(`/api/quota-resets${q.tzOnlyQueryStr}`, fetchOpts)
+            .then((resetsRes) => {
+              if (isStale()) return;
+              if (Array.isArray(resetsRes)) {
+                allQuotaResets = resetsRes;
+                const activeTimeline = q.isCycleActive ? cycleTimelineData : allTimelineData;
+                if (timelineResolved || (Array.isArray(activeTimeline) && activeTimeline.length > 0)) {
+                  setTimelineRange(currentTimelineDays);
+                }
+              }
+            })
+            .catch((err) => {
+              if (isStale() || isAbortErr(err)) return;
+              console.error('Failed to load /api/quota-resets', err);
+            }),
+
+          fetchJson(`/api/conversations${q.convQueryStr}`, fetchOpts)
+            .then((convsRes) => {
+              if (isStale() || !convsRes) return;
+              renderConversations(convsRes);
+            })
+            .catch((err) => {
+              if (isStale() || isAbortErr(err)) return;
+              console.error('Failed to load /api/conversations', err);
+            })
+        ];
+
+        // Tier 2: below-the-fold endpoints (always on initial/user loads; visible+cooldown gated on SSE)
+        const now = Date.now();
+        const tier2Order = ['costByProject', 'tools', 'mcp', 'hotFiles', 'activityMatrix'];
+        for (const key of tier2Order) {
+          const shouldFetch = !isSse || (
+            visibleTier2Keys.has(key) &&
+            (now - (lastTier2FetchAt[key] || 0) >= TIER2_SSE_COOLDOWN_MS)
+          );
+          if (!shouldFetch) {
+            staleTier2Keys.add(key);
+            continue;
           }
-        });
-
-        const [
-          summarySettled,
-          timelineSettled,
-          costProjSettled,
-          toolsSettled,
-          mcpSettled,
-          hotFilesSettled,
-          matrixSettled,
-          convsSettled,
-          resetsSettled
-        ] = settled;
-
-        const summaryRes = summarySettled.status === 'fulfilled' ? summarySettled.value : null;
-        const matrixRes = matrixSettled.status === 'fulfilled' ? matrixSettled.value : null;
-
-        const tzEl = document.getElementById('tzLabel');
-        if (tzEl) {
-          if (summaryRes && summaryRes.timezone_label) {
-            tzEl.textContent = summaryRes.timezone_label;
-          } else if (matrixRes && matrixRes.timezone_abbr) {
-            tzEl.textContent = matrixRes.timezone_abbr;
-          }
-        }
-        if (matrixRes && matrixRes.timezone_abbr) {
-          localTimezoneAbbr = matrixRes.timezone_abbr;
-        }
-
-        const syncTextEl = document.getElementById('syncText');
-        if (summarySettled.status === 'fulfilled' && summaryRes) {
-          if (summaryFetchFailed) {
-            summaryFetchFailed = false;
-            if (syncTextEl) {
-              syncTextEl.textContent = 'Live Sync: SSE Active';
-            }
-          }
-          renderKPIs(summaryRes);
-          if (summaryRes.quota || summaryRes.quota_summary) {
-            renderQuotaSection(summaryRes.quota || summaryRes.quota_summary);
-          }
-          renderModelsChart(summaryRes.models);
-          renderCategoryChart(summaryRes.categories);
-          renderPhaseChart(summaryRes.phases);
-        } else if (summarySettled.status === 'rejected' && !isAbortErr(summarySettled.reason)) {
-          summaryFetchFailed = true;
-          if (syncTextEl) {
-            syncTextEl.textContent = 'Live Sync: Summary unavailable (partial view)';
-          }
+          staleTier2Keys.delete(key);
+          const section = TIER2_SECTIONS[key];
+          const url = section.getUrl(q);
+          tasks.push(
+            fetchJson(url, fetchOpts)
+              .then((data) => {
+                if (isStale()) return;
+                lastTier2FetchAt[key] = Date.now();
+                if (key === 'activityMatrix') {
+                  if (data && data.timezone_abbr) {
+                    localTimezoneAbbr = data.timezone_abbr;
+                    const tzEl = document.getElementById('tzLabel');
+                    if (tzEl && !summarySetTz) {
+                      tzEl.textContent = data.timezone_abbr;
+                    }
+                  }
+                  if (data) {
+                    cachedActivityMatrix = data;
+                    renderHeatmapAllViews(data);
+                  }
+                } else {
+                  section.render(data);
+                }
+              })
+              .catch((err) => {
+                if (isStale() || isAbortErr(err)) return;
+                console.error(`Failed to load ${url.split('?')[0]}`, err);
+              })
+          );
         }
 
-        const resetsUpdated = resetsSettled.status === 'fulfilled' && Array.isArray(resetsSettled.value);
-        if (resetsUpdated) {
-          allQuotaResets = resetsSettled.value;
-        }
-
-        if (timelineSettled.status === 'fulfilled') {
-          const timelineActiveRes = timelineSettled.value;
-          if (isCycleActive) {
-            cycleTimelineData = Array.isArray(timelineActiveRes) ? timelineActiveRes : [];
-            cachedCycleProject = currentProject;
-          } else {
-            allTimelineData = Array.isArray(timelineActiveRes) ? timelineActiveRes : [];
-          }
-          setTimelineRange(currentTimelineDays);
-        } else if (resetsUpdated) {
-          const activeTimeline = isCycleActive ? cycleTimelineData : allTimelineData;
-          if (Array.isArray(activeTimeline) && activeTimeline.length > 0) {
-            setTimelineRange(currentTimelineDays);
-          }
-        }
-
-        if (costProjSettled.status === 'fulfilled') {
-          allProjectCostData = costProjSettled.value || { total_cost: 0, projects: [] };
-          renderProjectCostSection(allProjectCostData, currentProject);
-        }
-
-        if (toolsSettled.status === 'fulfilled') {
-          allToolsData = Array.isArray(toolsSettled.value) ? toolsSettled.value : [];
-          renderToolsChart(allToolsData);
-        }
-
-        if (mcpSettled.status === 'fulfilled') {
-          allMcpData = Array.isArray(mcpSettled.value) ? mcpSettled.value : [];
-          renderMcpSection(allMcpData);
-        }
-
-        if (matrixSettled.status === 'fulfilled' && matrixRes) {
-          cachedActivityMatrix = matrixRes;
-          renderHeatmapAllViews(matrixRes);
-        }
-
-        if (hotFilesSettled.status === 'fulfilled') {
-          renderHotFiles(hotFilesSettled.value);
-        }
-
-        if (convsSettled.status === 'fulfilled' && convsSettled.value) {
-          renderConversations(convsSettled.value);
-        }
+        await Promise.allSettled(tasks);
       } catch (err) {
         if (err && (err.name === 'AbortError' || err.code === 20 || (signal && signal.aborted))) {
           return;
@@ -2438,17 +2613,8 @@
       }
     };
 
-    if (typeof Chart !== 'undefined' && typeof Chart.register === 'function') {
-      const alreadyRegistered = Boolean(
-        Chart.registry &&
-        Chart.registry.plugins &&
-        typeof Chart.registry.plugins.get === 'function' &&
-        Chart.registry.plugins.get('quotaResetLines')
-      );
-      if (!alreadyRegistered) {
-        Chart.register(quotaResetLinesPlugin);
-      }
-    }
+    _quotaResetLinesPlugin = quotaResetLinesPlugin;
+    ensureChartInitialized();
 
     function setTimelineResetMode(mode) {
       const normalized = (mode === 'all' || mode === 'off' || mode === 'weekly') ? mode : 'weekly';
@@ -4050,6 +4216,68 @@
       return result;
     }
 
+    const loadedSubagentsCache = new Map();
+    const inFlightSubagentFetches = new Map();
+
+    function getSubagentCacheSig(c) {
+      return `${c?.subagent_count ?? 0}:${c?.fleet_steps ?? 0}:${c?.fleet_cost ?? 0}`;
+    }
+
+    function loadConversationSubagents(convId) {
+      if (!convId || isStaticExportMode() || inFlightSubagentFetches.has(convId)) {
+        return inFlightSubagentFetches.get(convId) || Promise.resolve();
+      }
+      const clientTz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+      const tzOnlyQueryStr = clientTz ? `?tz=${encodeURIComponent(clientTz)}` : '';
+      const url = `/api/conversations/${encodeURIComponent(convId)}/subagents${tzOnlyQueryStr}`;
+
+      const p = fetchJson(url)
+        .then((data) => {
+          const subagents = Array.isArray(data) ? data : [];
+          const target = Array.isArray(allConversations)
+            ? allConversations.find(c => c && c.id === convId)
+            : null;
+          if (target) {
+            loadedSubagentsCache.set(convId, {
+              sig: getSubagentCacheSig(target),
+              subagents
+            });
+            target.subagents = subagents;
+            target.subagents_loaded = true;
+            target.subagents_load_error = false;
+          }
+          populateConvModelFilter(allConversations);
+          filterConversations();
+        })
+        .catch((err) => {
+          console.error(`Failed to load subagents for ${convId}`, err);
+          const target = Array.isArray(allConversations)
+            ? allConversations.find(c => c && c.id === convId)
+            : null;
+          if (target) {
+            target.subagents_load_error = true;
+          }
+          filterConversations();
+        })
+        .finally(() => {
+          inFlightSubagentFetches.delete(convId);
+        });
+
+      inFlightSubagentFetches.set(convId, p);
+      return p;
+    }
+
+    window.retryConversationSubagents = function(convId) {
+      const target = Array.isArray(allConversations)
+        ? allConversations.find(c => c && c.id === convId)
+        : null;
+      if (target) {
+        target.subagents_load_error = false;
+      }
+      filterConversations();
+      return loadConversationSubagents(convId);
+    };
+
     function populateConvModelFilter(conversations) {
       const selectEl = document.getElementById('convModelFilter');
       if (!selectEl) return;
@@ -4060,6 +4288,14 @@
         for (const m of _extractItemModelList(c)) {
           if (m.toLowerCase() !== 'inherit' && m.toLowerCase() !== 'default') {
             modelSet.add(m);
+          }
+        }
+        if (Array.isArray(c?.subagent_models)) {
+          for (const rawModel of c.subagent_models) {
+            const clean = String(rawModel || '').trim();
+            if (clean && clean.toLowerCase() !== 'inherit' && clean.toLowerCase() !== 'default') {
+              modelSet.add(clean);
+            }
           }
         }
         if (Array.isArray(c?.subagents)) {
@@ -4117,6 +4353,16 @@
 
     function renderConversations(convs) {
       allConversations = Array.isArray(convs) ? convs : [];
+      for (const c of allConversations) {
+        if (c && c.subagents_loaded === false) {
+          const cached = loadedSubagentsCache.get(c.id);
+          if (cached && cached.sig === getSubagentCacheSig(c)) {
+            c.subagents = cached.subagents;
+            c.subagents_loaded = true;
+            c.subagents_load_error = false;
+          }
+        }
+      }
       populateConvModelFilter(allConversations);
       filterConversations();
     }
@@ -4137,9 +4383,18 @@
       const filtered = convList.filter(c => {
         const subs = Array.isArray(c?.subagents) ? c.subagents : [];
         const rootMatchesQuery = _convItemMatchesQuery(c, q);
-        const subMatchesQuery = Boolean(q) && subs.some(sub => _convItemMatchesQuery(sub, q));
         const rootMatchesModel = _convItemMatchesModel(c, selectedModel);
-        const subMatchesModel = Boolean(selectedModel) && subs.some(sub => _convItemMatchesModel(sub, selectedModel));
+        let subMatchesQuery = false;
+        let subMatchesModel = false;
+        if (c && c.subagents_loaded === false) {
+          subMatchesQuery = Boolean(q) && String(c.subagent_search_index || '').toLowerCase().includes(q);
+          subMatchesModel = Boolean(selectedModel) && (Array.isArray(c.subagent_models) ? c.subagent_models : []).some(
+            m => String(m || '').toLowerCase() === selectedModel.toLowerCase()
+          );
+        } else {
+          subMatchesQuery = Boolean(q) && subs.some(sub => _convItemMatchesQuery(sub, q));
+          subMatchesModel = Boolean(selectedModel) && subs.some(sub => _convItemMatchesModel(sub, selectedModel));
+        }
 
         const matchesQuery = !q || rootMatchesQuery || subMatchesQuery;
         const matchesModel = !selectedModel || rootMatchesModel || subMatchesModel;
@@ -4257,8 +4512,28 @@
         `;
         tbody.appendChild(tr);
 
-        // If expanded in hierarchy view, render child rows
-        if (currentConvViewMode === 'hierarchy' && isExpanded && c.subagents && c.subagents.length > 0) {
+        // If expanded in hierarchy view, render lazy loading/error row or loaded child rows
+        if (currentConvViewMode === 'hierarchy' && isExpanded && c.subagent_count > 0 && c.subagents_loaded === false) {
+          const stateTr = document.createElement('tr');
+          stateTr.className = 'bg-dark-900/40 border-l-2 border-pink-500/50';
+          if (c.subagents_load_error) {
+            stateTr.innerHTML = `
+              <td colspan="8" class="py-2 px-3 pl-8 text-xs text-rose-300 font-mono">
+                Failed to load ${c.subagent_count} sub-agent${c.subagent_count === 1 ? '' : 's'}.
+                <button onclick="retryConversationSubagents('${c.id}')" class="ml-2 px-2 py-0.5 rounded bg-rose-600/80 hover:bg-rose-600 text-[10px] font-medium text-white transition">Retry</button>
+              </td>
+            `;
+            tbody.appendChild(stateTr);
+          } else {
+            stateTr.innerHTML = `
+              <td colspan="8" class="py-2 px-3 pl-8 text-xs text-gray-400 font-mono">
+                Loading ${c.subagent_count} sub-agent${c.subagent_count === 1 ? '' : 's'}...
+              </td>
+            `;
+            tbody.appendChild(stateTr);
+            loadConversationSubagents(c.id);
+          }
+        } else if (currentConvViewMode === 'hierarchy' && isExpanded && c.subagents && c.subagents.length > 0) {
           for (const sub of c.subagents) {
             const childTr = document.createElement('tr');
             childTr.className = 'bg-dark-900/40 hover:bg-dark-800/40 transition border-l-2 border-pink-500/50';
@@ -5647,9 +5922,7 @@
       connect();
     }
 
-    document.addEventListener('DOMContentLoaded', async () => {
-      updateProjectFilterUI(currentProject);
-
+    async function loadProjectsFilter() {
       try {
         const projects = await fetchJson('/api/projects');
         const filterSelect = document.getElementById('projectFilter');
@@ -5668,11 +5941,18 @@
       } catch (e) {
         console.error('Failed to load projects', e);
       }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      ensureChartInitialized();
+      initTier2VisibilityObserver();
+      updateProjectFilterUI(currentProject);
+      loadProjectsFilter();
       if (typeof lucide !== 'undefined' && lucide.createIcons) {
         lucide.createIcons();
       }
       fetchDashboardData().finally(() => {
-        if (typeof IS_STATIC_EXPORT === "undefined" || !IS_STATIC_EXPORT) {
+        if (!isStaticExportMode()) {
           initLiveSyncSSE();
         }
       });
