@@ -1501,7 +1501,7 @@
         const total = (data.total_code_lines || 0).toLocaleString();
         const written = (data.lines_written || 0).toLocaleString();
         const edited = (data.lines_edited || 0).toLocaleString();
-        cardCodeLines.title = `Total code authored: ${total} lines\n• +${written} new lines written to created files (write_to_file)\n• ~${edited} modified lines replaced in existing files (replace_file_content)`;
+        cardCodeLines.title = `Total code authored: ${total} lines\n• +${written} new lines written to created files (write_file, write_to_file)\n• ~${edited} modified lines replaced in existing files (edit_file, replace_file_content)`;
       }
 
       const elTimeSaved = document.getElementById('kpiTimeSaved');
@@ -1515,7 +1515,7 @@
           const hours = (data.saved_hours || 0).toLocaleString();
           cardTimeSaved.title = `Calculated from automated developer actions (~${hours}h saved):\n• ${reads} file reads/searches (30s each)\n• ${cmds} command executions (45s each)\n• ${edits} code edits/writes (120s each)`;
         } else {
-          cardTimeSaved.title = `Calculated from automated developer actions: 30s per file read/search (view_file, grep_search, find_by_name, list_dir), 45s per command execution (run_command), and 120s per code write/edit (write_to_file, replace_file_content).`;
+          cardTimeSaved.title = `Calculated from automated developer actions: 30s per file read/search (read_file, view_file, grep_search, find_by_name, list_dir), 45s per command execution (run_command), and 120s per code write/edit (write_file, edit_file, write_to_file, replace_file_content).`;
         }
       }
 
@@ -4906,7 +4906,7 @@
           const written = (conv.lines_written || 0).toLocaleString();
           const edited = (conv.lines_edited || 0).toLocaleString();
           const total = ((conv.lines_written || 0) + (conv.lines_edited || 0)).toLocaleString();
-          cardModalCodeLines.title = `Code authored in this session: ${total} total lines\n• +${written} new lines written (write_to_file)\n• ~${edited} modified lines replaced (replace_file_content)`;
+          cardModalCodeLines.title = `Code authored in this session: ${total} total lines\n• +${written} new lines written (write_file, write_to_file)\n• ~${edited} modified lines replaced (edit_file, replace_file_content)`;
         }
 
         const modalBilledIn = Number(conv.billed_input_tokens || 0);

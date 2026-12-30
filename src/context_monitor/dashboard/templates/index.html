@@ -248,7 +248,7 @@
         </div>
       </div>
 
-      <div id="cardCodeLines" class="card p-3.5 flex items-center space-x-3.5 border-l-4 border-l-emerald-500 cursor-help" title="Total code authored: Combined count of new lines written to created files (write_to_file) and modified lines replaced in existing files (replace_file_content).">
+      <div id="cardCodeLines" class="card p-3.5 flex items-center space-x-3.5 border-l-4 border-l-emerald-500 cursor-help" title="Total code authored: Combined count of new lines written to created files (write_file, write_to_file) and modified lines replaced in existing files (edit_file, replace_file_content).">
         <div class="p-2.5 rounded-lg bg-emerald-500/10 text-emerald-400">
           <i data-lucide="code-2" class="w-5 h-5"></i>
         </div>
@@ -259,7 +259,7 @@
         </div>
       </div>
 
-      <div id="cardTimeSaved" class="card p-3.5 flex items-center space-x-3.5 border-l-4 border-l-amber-500 cursor-help" title="Calculated from automated developer actions: 30s per file read/search (view_file, grep_search, find_by_name, list_dir), 45s per command execution (run_command), and 120s per code write/edit (write_to_file, replace_file_content).">
+      <div id="cardTimeSaved" class="card p-3.5 flex items-center space-x-3.5 border-l-4 border-l-amber-500 cursor-help" title="Calculated from automated developer actions: 30s per file read/search (read_file, view_file, grep_search, find_by_name, list_dir), 45s per command execution (run_command), and 120s per code write/edit (write_file, edit_file, write_to_file, replace_file_content).">
         <div class="p-2.5 rounded-lg bg-amber-500/10 text-amber-400">
           <i data-lucide="hourglass" class="w-5 h-5"></i>
         </div>
@@ -1067,7 +1067,7 @@
             <span class="text-gray-400 block text-[10px] uppercase font-medium">Re-Read Health</span>
             <span id="modalReReads" class="font-semibold text-amber-400 font-mono mt-0.5 block">--</span>
           </div>
-          <div id="modalCodeLinesCard" class="p-2 rounded bg-dark-900/60 border border-dark-700/50 cursor-help" title="Total code authored in this session: new lines written to created files (write_to_file) and modified lines replaced in existing files (replace_file_content).">
+          <div id="modalCodeLinesCard" class="p-2 rounded bg-dark-900/60 border border-dark-700/50 cursor-help" title="Total code authored in this session: new lines written to created files (write_file, write_to_file) and modified lines replaced in existing files (edit_file, replace_file_content).">
             <span class="text-gray-400 block text-[10px] uppercase font-medium">Code Authored</span>
             <span id="modalCodeLines" class="font-semibold text-emerald-400 font-mono mt-0.5 block">--</span>
           </div>
