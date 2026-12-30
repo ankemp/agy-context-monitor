@@ -317,9 +317,12 @@
 
     let currentConvViewMode = 'hierarchy'; // 'hierarchy' | 'flat'
     let expandedConvs = new Set();
+    let activeConvViewReqId = 0;
 
     window.setConvViewMode = async function(mode) {
       currentConvViewMode = mode;
+      const reqId = ++activeConvViewReqId;
+      const expectedProject = currentProject;
       const btnHierarchy = document.getElementById('btnConvHierarchy');
       const btnFlat = document.getElementById('btnConvFlat');
       const activeCls = 'px-2.5 py-1 rounded-md bg-brand-600 text-white font-medium shadow transition text-[11px] whitespace-nowrap inline-flex items-center space-x-1.5 shrink-0';
@@ -334,10 +337,16 @@
         if (clientTz) params.push(`tz=${encodeURIComponent(clientTz)}`);
         if (currentProject !== 'all') params.push(`project=${encodeURIComponent(currentProject)}`);
         const convs = await fetchJson(`/api/conversations?${params.join('&')}`);
+        if (reqId !== activeConvViewReqId || mode !== currentConvViewMode || currentProject !== expectedProject) {
+          return;
+        }
         if (convs) {
           renderConversations(convs);
         }
       } catch (err) {
+        if (reqId !== activeConvViewReqId || mode !== currentConvViewMode || currentProject !== expectedProject) {
+          return;
+        }
         console.error('Failed to switch conversation view mode', err);
       }
     };
@@ -767,14 +776,66 @@
 
     const TIER2_SSE_COOLDOWN_MS = 15000;
     const visibleTier2Keys = new Set();
+    const visibleTargetsByKey = new Map();
     const staleTier2Keys = new Set();
+    const tier2CooldownTimers = new Map();
+    const tier2StaleSeq = {};
+    const inFlightTier2Tokens = new Map();
+    let nextTier2Token = 0;
+    let nonSseFetchGeneration = 0;
     const lastTier2FetchAt = {};
     const inFlightTier2Keys = new Set();
     let tier2VisibilityObserver = null;
 
+    function clearTier2CooldownTimer(key) {
+      const timerId = tier2CooldownTimers.get(key);
+      if (timerId != null) {
+        clearTimeout(timerId);
+        tier2CooldownTimers.delete(key);
+      }
+    }
+
+    function clearAllTier2CooldownTimers() {
+      for (const timerId of tier2CooldownTimers.values()) {
+        clearTimeout(timerId);
+      }
+      tier2CooldownTimers.clear();
+    }
+
+    function markTier2Stale(key) {
+      staleTier2Keys.add(key);
+      tier2StaleSeq[key] = (tier2StaleSeq[key] || 0) + 1;
+    }
+
+    function beginTier2Flight(key) {
+      const token = ++nextTier2Token;
+      inFlightTier2Tokens.set(key, token);
+      inFlightTier2Keys.add(key);
+      return token;
+    }
+
+    function endTier2Flight(key, token) {
+      if (inFlightTier2Tokens.get(key) === token) {
+        inFlightTier2Tokens.delete(key);
+        inFlightTier2Keys.delete(key);
+      }
+    }
+
+    function scheduleTier2CooldownFlush(key, now) {
+      if (!visibleTier2Keys.has(key) || tier2CooldownTimers.has(key)) return;
+      const delay = Math.max(0, TIER2_SSE_COOLDOWN_MS - (now - (lastTier2FetchAt[key] || 0)));
+      const timerId = setTimeout(() => {
+        tier2CooldownTimers.delete(key);
+        if (staleTier2Keys.has(key) && visibleTier2Keys.has(key)) {
+          refreshTier2Endpoint(key);
+        }
+      }, delay);
+      tier2CooldownTimers.set(key, timerId);
+    }
+
     const TIER2_SECTIONS = {
       costByProject: {
-        anchorId: 'projectCostChart',
+        anchorIds: ['projectCostChart', 'topCostDriversBody'],
         getUrl: (q) => `/api/cost-by-project${q.queryStr}`,
         render: (data) => {
           allProjectCostData = data || { total_cost: 0, projects: [] };
@@ -782,7 +843,7 @@
         }
       },
       tools: {
-        anchorId: 'toolsChart',
+        anchorIds: ['toolsChart'],
         getUrl: (q) => `/api/tools${q.queryStr}`,
         render: (data) => {
           allToolsData = Array.isArray(data) ? data : [];
@@ -790,7 +851,7 @@
         }
       },
       mcp: {
-        anchorId: 'mcpServerChart',
+        anchorIds: ['mcpServerChart', 'mcpToolsTableBody'],
         getUrl: (q) => `/api/mcp${q.queryStr}`,
         render: (data) => {
           allMcpData = Array.isArray(data) ? data : [];
@@ -798,14 +859,14 @@
         }
       },
       hotFiles: {
-        anchorId: 'hotFilesTableBody',
+        anchorIds: ['hotFilesTableBody'],
         getUrl: (q) => `/api/hot-files${q.queryStr}`,
         render: (data) => {
           renderHotFiles(data);
         }
       },
       activityMatrix: {
-        anchorId: 'heatmapOpsCount',
+        anchorIds: ['heatmapOpsCount'],
         getUrl: (q) => `/api/activity-matrix${q.queryStr}`,
         render: (matrixRes) => {
           if (!matrixRes) return;
@@ -856,33 +917,49 @@
       if (tier2VisibilityObserver && typeof tier2VisibilityObserver.disconnect === 'function') {
         try { tier2VisibilityObserver.disconnect(); } catch (e) {}
       }
+      visibleTargetsByKey.clear();
       const targetToKeys = new Map();
       tier2VisibilityObserver = new IntersectionObserver((entries) => {
         for (const entry of entries || []) {
           const keys = targetToKeys.get(entry.target) || [];
           for (const key of keys) {
+            let targets = visibleTargetsByKey.get(key);
+            if (!targets) {
+              targets = new Set();
+              visibleTargetsByKey.set(key, targets);
+            }
             if (entry.isIntersecting) {
+              targets.add(entry.target);
               visibleTier2Keys.add(key);
               if (staleTier2Keys.has(key)) {
-                staleTier2Keys.delete(key);
                 refreshTier2Endpoint(key);
               }
             } else {
-              visibleTier2Keys.delete(key);
+              targets.delete(entry.target);
+              if (targets.size === 0) {
+                visibleTier2Keys.delete(key);
+                clearTier2CooldownTimer(key);
+              }
             }
           }
         }
       }, { rootMargin: '200px 0px' });
 
       for (const [key, section] of Object.entries(TIER2_SECTIONS)) {
-        const el = document.getElementById(section.anchorId);
-        if (!el) continue;
-        const target = el.closest ? (el.closest('.card') || el) : el;
-        if (!targetToKeys.has(target)) {
-          targetToKeys.set(target, []);
-          tier2VisibilityObserver.observe(target);
+        const anchorIds = Array.isArray(section.anchorIds) ? section.anchorIds : [];
+        for (const anchorId of anchorIds) {
+          const el = document.getElementById(anchorId);
+          if (!el) continue;
+          const target = el.closest ? (el.closest('.card') || el) : el;
+          if (!targetToKeys.has(target)) {
+            targetToKeys.set(target, []);
+            tier2VisibilityObserver.observe(target);
+          }
+          const keysForTarget = targetToKeys.get(target);
+          if (!keysForTarget.includes(key)) {
+            keysForTarget.push(key);
+          }
         }
-        targetToKeys.get(target).push(key);
       }
     }
 
@@ -891,26 +968,46 @@
       if (!section || inFlightTier2Keys.has(key) || isStaticExportMode()) {
         return Promise.resolve();
       }
+      clearTier2CooldownTimer(key);
       const expectedProject = currentProject;
-      const expectedFetchId = activeDashboardFetchId;
+      const expectedGen = nonSseFetchGeneration;
+      const startedSeq = tier2StaleSeq[key] || 0;
+      const flightToken = beginTier2Flight(key);
+      let succeeded = false;
       const q = buildDashboardQueryParams();
       const url = section.getUrl(q);
-      inFlightTier2Keys.add(key);
 
       return fetchJson(url)
         .then((data) => {
-          if (currentProject !== expectedProject || activeDashboardFetchId !== expectedFetchId) {
+          if (currentProject !== expectedProject || nonSseFetchGeneration !== expectedGen) {
             return;
           }
+          succeeded = true;
           lastTier2FetchAt[key] = Date.now();
+          if ((tier2StaleSeq[key] || 0) === startedSeq) {
+            staleTier2Keys.delete(key);
+          }
           section.render(data);
         })
         .catch((err) => {
+          if (currentProject !== expectedProject || nonSseFetchGeneration !== expectedGen) {
+            return;
+          }
+          staleTier2Keys.add(key);
           if (err && (err.name === 'AbortError' || err.code === 20)) return;
           console.error(`Failed to load ${url}`, err);
         })
         .finally(() => {
-          inFlightTier2Keys.delete(key);
+          endTier2Flight(key, flightToken);
+          if (
+            succeeded &&
+            currentProject === expectedProject &&
+            nonSseFetchGeneration === expectedGen &&
+            staleTier2Keys.has(key) &&
+            visibleTier2Keys.has(key)
+          ) {
+            scheduleTier2CooldownFlush(key, Date.now());
+          }
         });
     }
 
@@ -937,7 +1034,9 @@
       }
       if (!isSse) {
         pendingSseRefresh = false;
+        nonSseFetchGeneration++;
         staleTier2Keys.clear();
+        clearAllTier2CooldownTimers();
       }
 
       dashboardAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -965,10 +1064,14 @@
             .then((summaryRes) => {
               if (isStale() || !summaryRes) return;
               const tzEl = document.getElementById('tzLabel');
-              if (tzEl && summaryRes.timezone_label) {
-                tzEl.textContent = summaryRes.timezone_label;
+              if (summaryRes.timezone_label) {
+                if (tzEl) {
+                  tzEl.textContent = summaryRes.timezone_label;
+                }
                 summarySetTz = true;
                 lastSummaryHasTz = true;
+              } else {
+                lastSummaryHasTz = false;
               }
               const syncTextEl = document.getElementById('syncText');
               if (summaryFetchFailed) {
@@ -1045,13 +1148,19 @@
         for (const key of tier2Order) {
           const shouldFetch = !isSse || (
             visibleTier2Keys.has(key) &&
+            !inFlightTier2Keys.has(key) &&
             (now - (lastTier2FetchAt[key] || 0) >= TIER2_SSE_COOLDOWN_MS)
           );
           if (!shouldFetch) {
-            staleTier2Keys.add(key);
+            markTier2Stale(key);
+            if (isSse && !inFlightTier2Keys.has(key)) {
+              scheduleTier2CooldownFlush(key, now);
+            }
             continue;
           }
-          staleTier2Keys.delete(key);
+          clearTier2CooldownTimer(key);
+          const startedSeq = tier2StaleSeq[key] || 0;
+          const flightToken = beginTier2Flight(key);
           const section = TIER2_SECTIONS[key];
           const url = section.getUrl(q);
           tasks.push(
@@ -1059,11 +1168,14 @@
               .then((data) => {
                 if (isStale()) return;
                 lastTier2FetchAt[key] = Date.now();
+                if ((tier2StaleSeq[key] || 0) === startedSeq) {
+                  staleTier2Keys.delete(key);
+                }
                 if (key === 'activityMatrix') {
                   if (data && data.timezone_abbr) {
                     localTimezoneAbbr = data.timezone_abbr;
                     const tzEl = document.getElementById('tzLabel');
-                    if (tzEl && !summarySetTz) {
+                    if (tzEl && !summarySetTz && !lastSummaryHasTz) {
                       tzEl.textContent = data.timezone_abbr;
                     }
                   }
@@ -1077,7 +1189,11 @@
               })
               .catch((err) => {
                 if (isStale() || isAbortErr(err)) return;
+                staleTier2Keys.add(key);
                 console.error(`Failed to load ${url.split('?')[0]}`, err);
+              })
+              .finally(() => {
+                endTier2Flight(key, flightToken);
               })
           );
         }
@@ -3743,7 +3859,7 @@
         if (topSessions.length === 0) {
           tbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-gray-500 font-mono text-xs">No sessions recorded</td></tr>';
         } else {
-          const isStatic = (typeof IS_STATIC_EXPORT !== "undefined" && IS_STATIC_EXPORT);
+          const isStatic = isStaticExportMode();
           topSessions.forEach(s => {
             const tr = document.createElement('tr');
             tr.className = 'hover:bg-dark-800/60 transition';
@@ -4218,49 +4334,71 @@
 
     const loadedSubagentsCache = new Map();
     const inFlightSubagentFetches = new Map();
+    const MAX_AUTO_EXPAND_SUBAGENT_FETCHES = 4;
+    let convSearchDebounceTimer = null;
+
+    window.onConvSearchInput = function() {
+      clearTimeout(convSearchDebounceTimer);
+      convSearchDebounceTimer = setTimeout(() => filterConversations(), 150);
+    };
 
     function getSubagentCacheSig(c) {
-      return `${c?.subagent_count ?? 0}:${c?.fleet_steps ?? 0}:${c?.fleet_cost ?? 0}`;
+      return `${c?.subagent_count ?? 0}:${c?.fleet_steps ?? 0}:${c?.fleet_cost ?? 0}:${c?.fleet_tokens ?? 0}:${c?.fleet_agent_seconds ?? 0}:${c?.fleet_compaction_count ?? 0}`;
     }
 
     function loadConversationSubagents(convId) {
       if (!convId || isStaticExportMode() || inFlightSubagentFetches.has(convId)) {
         return inFlightSubagentFetches.get(convId) || Promise.resolve();
       }
+      const initialTarget = Array.isArray(allConversations)
+        ? allConversations.find(c => c && c.id === convId)
+        : null;
+      const expectedSig = initialTarget ? getSubagentCacheSig(initialTarget) : null;
+      let needsRefetch = false;
       const clientTz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
       const tzOnlyQueryStr = clientTz ? `?tz=${encodeURIComponent(clientTz)}` : '';
       const url = `/api/conversations/${encodeURIComponent(convId)}/subagents${tzOnlyQueryStr}`;
 
       const p = fetchJson(url)
         .then((data) => {
+          if (currentConvViewMode !== 'hierarchy') return;
           const subagents = Array.isArray(data) ? data : [];
           const target = Array.isArray(allConversations)
             ? allConversations.find(c => c && c.id === convId)
             : null;
-          if (target) {
+          if (!target || !(target.subagent_count > 0)) return;
+          if (expectedSig !== null) {
             loadedSubagentsCache.set(convId, {
-              sig: getSubagentCacheSig(target),
+              sig: expectedSig,
               subagents
             });
-            target.subagents = subagents;
-            target.subagents_loaded = true;
-            target.subagents_load_error = false;
           }
+          if (expectedSig !== null && getSubagentCacheSig(target) !== expectedSig) {
+            needsRefetch = true;
+            return;
+          }
+          target.subagents = subagents;
+          target.subagents_loaded = true;
+          target.subagents_load_error = false;
           populateConvModelFilter(allConversations);
           filterConversations();
         })
         .catch((err) => {
+          if (currentConvViewMode !== 'hierarchy') return;
           console.error(`Failed to load subagents for ${convId}`, err);
           const target = Array.isArray(allConversations)
             ? allConversations.find(c => c && c.id === convId)
             : null;
-          if (target) {
+          if (target && target.subagent_count > 0) {
             target.subagents_load_error = true;
           }
           filterConversations();
         })
         .finally(() => {
           inFlightSubagentFetches.delete(convId);
+          if (needsRefetch && currentConvViewMode === 'hierarchy') {
+            loadConversationSubagents(convId);
+          }
         });
 
       inFlightSubagentFetches.set(convId, p);
@@ -4268,6 +4406,7 @@
     }
 
     window.retryConversationSubagents = function(convId) {
+      expandedConvs.add(convId);
       const target = Array.isArray(allConversations)
         ? allConversations.find(c => c && c.id === convId)
         : null;
@@ -4422,6 +4561,7 @@
         }
       }
 
+      let autoExpandedSlotIndex = 0;
       for (const c of displayed) {
         const tr = document.createElement('tr');
         tr.className = 'hover:bg-dark-800/60 transition';
@@ -4507,31 +4647,49 @@
             <span class="text-[10px] text-gray-500 block font-mono">(${formatDuration(wallSec)})</span>
           </td>
           <td class="py-2.5 px-3 text-center">
-            ${(typeof IS_STATIC_EXPORT !== "undefined" && IS_STATIC_EXPORT) ? "" : `<button onclick="inspectSession('${c.id}')" class="px-2.5 py-1 rounded bg-brand-600/80 hover:bg-brand-600 text-[11px] font-medium text-white transition">Inspect</button>`}
+            ${isStaticExportMode() ? "" : `<button onclick="inspectSession('${c.id}')" class="px-2.5 py-1 rounded bg-brand-600/80 hover:bg-brand-600 text-[11px] font-medium text-white transition">Inspect</button>`}
           </td>
         `;
         tbody.appendChild(tr);
 
         // If expanded in hierarchy view, render lazy loading/error row or loaded child rows
+        let autoExpandSlotIdx = -1;
+        if (currentConvViewMode === 'hierarchy' && !expandedConvs.has(c.id) && isExpanded && c.subagent_count > 0) {
+          autoExpandSlotIdx = autoExpandedSlotIndex++;
+        }
         if (currentConvViewMode === 'hierarchy' && isExpanded && c.subagent_count > 0 && c.subagents_loaded === false) {
           const stateTr = document.createElement('tr');
           stateTr.className = 'bg-dark-900/40 border-l-2 border-pink-500/50';
+          const escapedConvId = escapeModelText(c.id);
           if (c.subagents_load_error) {
             stateTr.innerHTML = `
               <td colspan="8" class="py-2 px-3 pl-8 text-xs text-rose-300 font-mono">
                 Failed to load ${c.subagent_count} sub-agent${c.subagent_count === 1 ? '' : 's'}.
-                <button onclick="retryConversationSubagents('${c.id}')" class="ml-2 px-2 py-0.5 rounded bg-rose-600/80 hover:bg-rose-600 text-[10px] font-medium text-white transition">Retry</button>
+                <button data-conv-id="${escapedConvId}" onclick="retryConversationSubagents(this.dataset.convId)" class="ml-2 px-2 py-0.5 rounded bg-rose-600/80 hover:bg-rose-600 text-[10px] font-medium text-white transition">Retry</button>
               </td>
             `;
             tbody.appendChild(stateTr);
-          } else {
+          } else if (
+            expandedConvs.has(c.id) ||
+            inFlightSubagentFetches.has(c.id) ||
+            autoExpandSlotIdx < MAX_AUTO_EXPAND_SUBAGENT_FETCHES
+          ) {
             stateTr.innerHTML = `
               <td colspan="8" class="py-2 px-3 pl-8 text-xs text-gray-400 font-mono">
                 Loading ${c.subagent_count} sub-agent${c.subagent_count === 1 ? '' : 's'}...
               </td>
             `;
             tbody.appendChild(stateTr);
-            loadConversationSubagents(c.id);
+            if (!inFlightSubagentFetches.has(c.id)) {
+              loadConversationSubagents(c.id);
+            }
+          } else {
+            stateTr.innerHTML = `
+              <td colspan="8" class="py-2 px-3 pl-8 text-xs text-gray-400 font-mono">
+                <button data-conv-id="${escapedConvId}" onclick="retryConversationSubagents(this.dataset.convId)" class="px-2 py-0.5 rounded bg-dark-700 hover:bg-dark-600 text-[10px] font-medium text-gray-200 transition">Load ${c.subagent_count} sub-agent${c.subagent_count === 1 ? '' : 's'}</button>
+              </td>
+            `;
+            tbody.appendChild(stateTr);
           }
         } else if (currentConvViewMode === 'hierarchy' && isExpanded && c.subagents && c.subagents.length > 0) {
           for (const sub of c.subagents) {
@@ -4589,7 +4747,7 @@
                 ${hasChildFleetDiff ? `<span class="text-[10px] text-pink-300 font-mono font-medium block">Fleet: ${formatDuration(childFleetSec)}</span>` : ''}
               </td>
               <td class="py-2 px-3 text-center">
-                ${(typeof IS_STATIC_EXPORT !== "undefined" && IS_STATIC_EXPORT) ? "" : `<button onclick="inspectSession('${sub.id}')" class="px-2 py-0.5 rounded bg-pink-600/70 hover:bg-pink-600 text-[10px] font-medium text-white transition">Inspect</button>`}
+                ${isStaticExportMode() ? "" : `<button onclick="inspectSession('${sub.id}')" class="px-2 py-0.5 rounded bg-pink-600/70 hover:bg-pink-600 text-[10px] font-medium text-white transition">Inspect</button>`}
               </td>
             `;
             tbody.appendChild(childTr);
@@ -5047,7 +5205,7 @@
       }
 
       treeEl.innerHTML = '';
-      const isStatic = (typeof IS_STATIC_EXPORT !== "undefined" && IS_STATIC_EXPORT);
+      const isStatic = isStaticExportMode();
 
       function renderNodeCardContent(node, depth = 0, isCurrent = false, showRank = false, rankIdx = 0) {
         const roleBadgeClass = depth === 0 
@@ -5350,7 +5508,7 @@
     async function loadTurnDiff(cid, stepA, stepB, cumulative) {
       try {
         let diffData = null;
-        if (typeof IS_STATIC_EXPORT !== 'undefined' && IS_STATIC_EXPORT) {
+        if (isStaticExportMode()) {
           diffData = computeLocalTurnDiff(currentSessionData.steps, stepA, stepB, cumulative);
         } else {
           const clientTz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';

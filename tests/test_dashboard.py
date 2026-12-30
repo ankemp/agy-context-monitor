@@ -10670,6 +10670,569 @@ def test_standalone_library_entrypoints_sync_quota(tmp_path, monkeypatch):
         conn.close()
 
 
+def test_frontend_tier2_trailing_cooldown_stale_retry_and_tz_guard():
+    """Verifies Tier 2 trailing cooldown flush, deferred stale clear on failure, non-SSE gen guard, multi-anchor observer, and #tzLabel SSE guard."""
+    import subprocess
+
+    node_script = r"""
+    const assert = require('assert');
+    const fs = require('fs');
+    const code = fs.readFileSync('src/context_monitor/dashboard/static/script.js', 'utf8');
+
+    // Zero polling invariant: substring setInterval must never appear anywhere (even in comments)
+    assert.ok(!code.includes('setInterval'), 'script.js must never contain substring setInterval');
+
+    function createMockElement(id = '') {
+      let _html = '';
+      const classes = new Set();
+      const attrs = {};
+      const el = {
+        id,
+        textContent: '',
+        value: '',
+        title: '',
+        style: {},
+        className: '',
+        options: [],
+        children: [],
+        appendChild(child) { this.children.push(child); },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getContext: () => ({}),
+        closest: (sel) => sel === '.card' ? el._card || el : null,
+        setAttribute(k, v) { attrs[k] = String(v); },
+        getAttribute(k) { return attrs[k]; },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        get innerHTML() { return _html; },
+        set innerHTML(val) {
+          _html = val;
+          if (val === '') this.children = [];
+        },
+        classList: {
+          add(...c) { c.forEach(x => classes.add(x)); },
+          remove(...c) { c.forEach(x => classes.delete(x)); },
+          contains(c) { return classes.has(c); }
+        }
+      };
+      return el;
+    }
+
+    const cardProjectCost = createMockElement('card-project-cost');
+    const cardTopCost = createMockElement('card-top-cost');
+    const cardHotFiles = createMockElement('card-hot-files');
+    const cardTools = createMockElement('card-tools');
+    const cardMcpServer = createMockElement('card-mcp-server');
+    const cardMcpTools = createMockElement('card-mcp-tools');
+    const cardHeatmap = createMockElement('card-heatmap');
+
+    const mockElements = {
+      tzLabel: createMockElement('tzLabel'),
+      syncText: createMockElement('syncText'),
+      liveSyncBadge: createMockElement('liveSyncBadge'),
+      projectCostChart: createMockElement('projectCostChart'),
+      topCostDriversBody: createMockElement('topCostDriversBody'),
+      hotFilesTableBody: createMockElement('hotFilesTableBody'),
+      toolsChart: createMockElement('toolsChart'),
+      mcpServerChart: createMockElement('mcpServerChart'),
+      mcpToolsTableBody: createMockElement('mcpToolsTableBody'),
+      heatmapOpsCount: createMockElement('heatmapOpsCount'),
+      convSearch: createMockElement('convSearch'),
+      convModelFilter: createMockElement('convModelFilter'),
+      convFilterCount: createMockElement('convFilterCount'),
+      convTableBody: createMockElement('convTableBody'),
+      projectFilter: createMockElement('projectFilter'),
+    };
+    mockElements.projectCostChart._card = cardProjectCost;
+    mockElements.topCostDriversBody._card = cardTopCost;
+    mockElements.hotFilesTableBody._card = cardHotFiles;
+    mockElements.toolsChart._card = cardTools;
+    mockElements.mcpServerChart._card = cardMcpServer;
+    mockElements.mcpToolsTableBody._card = cardMcpTools;
+    mockElements.heatmapOpsCount._card = cardHeatmap;
+
+    const mockDocument = {
+      getElementById: (id) => mockElements[id] || createMockElement(id),
+      createElement: () => createMockElement(),
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    };
+    const mockWindow = {
+      location: { search: '', href: 'http://localhost:8765/', pathname: '/', hash: '' },
+      addEventListener: () => {},
+      history: { pushState: () => {} }
+    };
+
+    let ioCallback = null;
+    const ioObserved = [];
+    class MockIntersectionObserver {
+      constructor(cb) { ioCallback = cb; }
+      observe(el) { ioObserved.push(el); }
+      disconnect() {}
+    }
+
+    let fakeNow = 1000000;
+    const origDateNow = Date.now;
+    Date.now = () => fakeNow;
+
+    let timerIdSeq = 1;
+    const timers = new Map();
+    const fakeSetTimeout = (fn, delay) => {
+      const id = timerIdSeq++;
+      timers.set(id, { fn, delay, cancelled: false });
+      return id;
+    };
+    const fakeClearTimeout = (id) => {
+      const t = timers.get(id);
+      if (t) {
+        t.cancelled = true;
+        timers.delete(id);
+      }
+    };
+
+    const fetchCalls = [];
+    let fetchImpl = async (url) => ({ ok: true, status: 200, json: async () => [] });
+    const mockFetch = (url, opts) => {
+      fetchCalls.push({ url, opts });
+      return fetchImpl(url, opts);
+    };
+
+    const vm = require('vm');
+    const context = {
+      console,
+      URLSearchParams,
+      Intl,
+      Date,
+      Math,
+      JSON,
+      Map,
+      Set,
+      Array,
+      Object,
+      Promise,
+      AbortController,
+      document: mockDocument,
+      window: mockWindow,
+      fetch: mockFetch,
+      IntersectionObserver: MockIntersectionObserver,
+      setTimeout: fakeSetTimeout,
+      clearTimeout: fakeClearTimeout,
+      EventSource: function() { this.addEventListener = () => {}; this.close = () => {}; },
+    };
+    vm.createContext(context);
+    const exportSnippet = `
+      ;globalThis.__test = {
+        fetchDashboardData,
+        refreshTier2Endpoint,
+        initTier2VisibilityObserver,
+        handleProjectChange: window.handleProjectChange,
+        visibleTier2Keys,
+        staleTier2Keys,
+        lastTier2FetchAt,
+        getLastSummaryHasTz: () => lastSummaryHasTz,
+      };
+    `;
+    vm.runInContext(code + exportSnippet, context);
+    const api = context.__test;
+
+    (async () => {
+      api.initTier2VisibilityObserver();
+      assert.ok(ioObserved.includes(cardTopCost), 'observer must observe #topCostDriversBody card');
+      assert.ok(ioObserved.includes(cardMcpTools), 'observer must observe #mcpToolsTableBody card');
+
+      // 1. Multi-anchor observer: #topCostDriversBody alone marks costByProject visible;
+      //    #projectCostChart leaving does not evict costByProject while #topCostDriversBody stays intersecting.
+      ioCallback([{ target: cardTopCost, isIntersecting: true }]);
+      assert.ok(api.visibleTier2Keys.has('costByProject'), 'costByProject visible when topCostDriversBody intersects');
+      ioCallback([{ target: cardProjectCost, isIntersecting: true }]);
+      ioCallback([{ target: cardProjectCost, isIntersecting: false }]);
+      assert.ok(api.visibleTier2Keys.has('costByProject'), 'costByProject stays visible while topCostDriversBody intersects');
+      ioCallback([{ target: cardTopCost, isIntersecting: false }]);
+      assert.ok(!api.visibleTier2Keys.has('costByProject'), 'costByProject evicted when all anchors leave');
+
+      // 2. Trailing cooldown flush for visible hotFiles skipped during 15s SSE cooldown
+      ioCallback([{ target: cardHotFiles, isIntersecting: true }]);
+      api.lastTier2FetchAt.hotFiles = fakeNow; // just fetched
+      fetchCalls.length = 0;
+      fetchImpl = async (url) => {
+        if (url.includes('/api/summary')) return { ok: true, status: 200, json: async () => ({ timezone_label: 'America/New_York (EST)' }) };
+        if (url.includes('/api/activity-matrix')) return { ok: true, status: 200, json: async () => ({ timezone_abbr: 'UTC', grid: [] }) };
+        return { ok: true, status: 200, json: async () => [] };
+      };
+      fakeNow += 2000; // within 15s cooldown
+      await api.fetchDashboardData({ source: 'sse' });
+      assert.ok(!fetchCalls.some(c => c.url.startsWith('/api/hot-files')), 'hotFiles should be skipped during cooldown');
+      assert.ok(api.staleTier2Keys.has('hotFiles'), 'hotFiles must be marked stale');
+      const hotTimers = Array.from(timers.values()).filter(t => !t.cancelled);
+      assert.ok(hotTimers.length >= 1, 'trailing setTimeout must be scheduled for skipped visible Tier 2 card');
+
+      // Trigger trailing timer -> flushes /api/hot-files
+      fetchCalls.length = 0;
+      const [firedId, firedTimer] = Array.from(timers.entries()).find(([, t]) => !t.cancelled);
+      timers.delete(firedId);
+      firedTimer.fn();
+      await new Promise(r => setImmediate(r));
+      assert.ok(fetchCalls.some(c => c.url.startsWith('/api/hot-files')), 'trailing cooldown timer must flush /api/hot-files');
+
+      // Cancel trailing timer when non-SSE load fires first
+      api.lastTier2FetchAt.hotFiles = fakeNow;
+      fakeNow += 1000;
+      await api.fetchDashboardData({ source: 'sse' });
+      assert.ok(Array.from(timers.values()).some(t => !t.cancelled), 'trailing timer scheduled again');
+      await api.fetchDashboardData({ source: 'user' });
+      assert.strictEqual(Array.from(timers.values()).filter(t => !t.cancelled).length, 0, 'non-SSE load must cancel trailing cooldown timers');
+
+      // 3. Deferred stale clear: failed refreshTier2Endpoint('hotFiles') leaves key in staleTier2Keys
+      api.staleTier2Keys.add('hotFiles');
+      fetchImpl = async (url) => {
+        if (url.startsWith('/api/hot-files')) throw new Error('network boom');
+        return { ok: true, status: 200, json: async () => [] };
+      };
+      await api.refreshTier2Endpoint('hotFiles');
+      assert.ok(api.staleTier2Keys.has('hotFiles'), 'failed refreshTier2Endpoint must keep hotFiles in staleTier2Keys');
+
+      // 4. Concurrent SSE fetchDashboardData does NOT discard in-flight refreshTier2Endpoint for same project,
+      //    while handleProjectChange() DOES discard it.
+      let resolveHot = null;
+      let hotFilesRendered = null;
+      fetchImpl = (url) => {
+        if (url.startsWith('/api/hot-files')) {
+          return new Promise(res => { resolveHot = res; });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+      };
+      api.lastTier2FetchAt.hotFiles = fakeNow;
+      const pRefresh = api.refreshTier2Endpoint('hotFiles');
+      await api.fetchDashboardData({ source: 'sse' });
+      const origHotNow = fakeNow;
+      fakeNow += 50;
+      resolveHot({ ok: true, status: 200, json: async () => [{ file_path: 'kept.py', total_ops: 5 }] });
+      await pRefresh;
+      assert.strictEqual(api.lastTier2FetchAt.hotFiles, fakeNow, 'concurrent SSE must NOT discard refreshTier2Endpoint');
+
+      // Now test handleProjectChange() discarding stale refreshTier2Endpoint
+      let resolveHotOld = null;
+      fetchImpl = (url) => {
+        if (url.startsWith('/api/hot-files')) {
+          return new Promise(res => { resolveHotOld = res; });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+      };
+      const prevHotFetchAt = api.lastTier2FetchAt.hotFiles;
+      const pOldProj = api.refreshTier2Endpoint('hotFiles');
+      api.handleProjectChange('proj-b', false);
+      fakeNow += 50;
+      resolveHotOld({ ok: true, status: 200, json: async () => [{ file_path: 'stale.py', total_ops: 1 }] });
+      await pOldProj;
+      assert.strictEqual(api.lastTier2FetchAt.hotFiles, prevHotFetchAt, 'handleProjectChange must discard stale refreshTier2Endpoint');
+
+      // 5. #tzLabel guard: activity-matrix resolving before /api/summary on SSE must NOT downgrade tzLabel
+      api.handleProjectChange('all', false);
+      mockElements.tzLabel.textContent = '';
+      let resolveSummary = null;
+      fetchImpl = (url) => {
+        if (url.includes('/api/summary')) {
+          return new Promise(res => { resolveSummary = res; });
+        }
+        if (url.includes('/api/activity-matrix')) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ timezone_abbr: 'UTC', grid: [] }) });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+      };
+      const pInit = api.fetchDashboardData({ source: 'user' });
+      resolveSummary({ ok: true, status: 200, json: async () => ({ timezone_label: 'America/New_York (EST)' }) });
+      await pInit;
+      assert.strictEqual(mockElements.tzLabel.textContent, 'America/New_York (EST)');
+      assert.strictEqual(api.getLastSummaryHasTz(), true);
+
+      // SSE where activity-matrix resolves BEFORE summary
+      ioCallback([{ target: cardHeatmap, isIntersecting: true }]);
+      api.lastTier2FetchAt.activityMatrix = 0;
+      let resolveSummary2 = null;
+      fetchImpl = (url) => {
+        if (url.includes('/api/summary')) {
+          return new Promise(res => { resolveSummary2 = res; });
+        }
+        if (url.includes('/api/activity-matrix')) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ timezone_abbr: 'FALLBACK_TZ', grid: [] }) });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+      };
+      const pSse = api.fetchDashboardData({ source: 'sse' });
+      await new Promise(r => setImmediate(r));
+      assert.strictEqual(mockElements.tzLabel.textContent, 'America/New_York (EST)', 'activity-matrix must NOT downgrade #tzLabel while lastSummaryHasTz is true');
+      resolveSummary2({ ok: true, status: 200, json: async () => ({ timezone_label: 'America/New_York (EST)' }) });
+      await pSse;
+
+      Date.now = origDateNow;
+      console.log('OK');
+    })().catch((err) => {
+      Date.now = origDateNow;
+      console.error(err);
+      process.exit(1);
+    });
+    """
+
+    proc = subprocess.run(
+        ["node", "-e", node_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+
+def test_frontend_lazy_subagent_race_storm_cap_xss_and_view_mode_guard():
+    """Verifies lazy subagent sig/mode race guards, auto-expand storm cap, retry XSS fix, setConvViewMode race guard, debounce wiring, and isStaticExportMode cleanup."""
+    import re
+    import subprocess
+
+    dashboard_dir = (
+        Path(__file__).resolve().parent.parent / "src" / "context_monitor" / "dashboard"
+    )
+    js_content = (dashboard_dir / "static" / "script.js").read_text(encoding="utf-8")
+    html_content = (dashboard_dir / "templates" / "index.html").read_text(encoding="utf-8")
+
+    # 1. index.html wires #convSearch to onConvSearchInput()
+    assert 'id="convSearch" oninput="onConvSearchInput()"' in html_content, (
+        "index.html must wire #convSearch to oninput=\"onConvSearchInput()\""
+    )
+
+    # 2. Zero raw IS_STATIC_EXPORT references outside isStaticExportMode()
+    raw_refs = re.findall(r"\bIS_STATIC_EXPORT\b", js_content)
+    helper_body = js_content.split("function isStaticExportMode()")[1].split("}")[0]
+    helper_refs = re.findall(r"\bIS_STATIC_EXPORT\b", helper_body)
+    assert len(raw_refs) == len(helper_refs), (
+        f"Found raw IS_STATIC_EXPORT references outside isStaticExportMode(): total={len(raw_refs)}, helper={len(helper_refs)}"
+    )
+
+    node_script = r"""
+    const assert = require('assert');
+    const fs = require('fs');
+    const code = fs.readFileSync('src/context_monitor/dashboard/static/script.js', 'utf8');
+
+    function createMockElement(id = '') {
+      let _html = '';
+      const classes = new Set();
+      const el = {
+        id,
+        textContent: '',
+        value: '',
+        title: '',
+        style: {},
+        className: '',
+        options: [],
+        children: [],
+        appendChild(child) { this.children.push(child); },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getContext: () => ({}),
+        setAttribute: () => {},
+        getAttribute: () => null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        get innerHTML() { return _html; },
+        set innerHTML(val) {
+          _html = val;
+          if (val === '') this.children = [];
+        },
+        classList: {
+          add(...c) { c.forEach(x => classes.add(x)); },
+          remove(...c) { c.forEach(x => classes.delete(x)); },
+          contains(c) { return classes.has(c); }
+        }
+      };
+      return el;
+    }
+
+    const mockElements = {
+      convSearch: createMockElement('convSearch'),
+      convModelFilter: createMockElement('convModelFilter'),
+      convFilterCount: createMockElement('convFilterCount'),
+      convTableBody: createMockElement('convTableBody'),
+      btnConvHierarchy: createMockElement('btnConvHierarchy'),
+      btnConvFlat: createMockElement('btnConvFlat'),
+    };
+
+    const mockDocument = {
+      getElementById: (id) => mockElements[id] || createMockElement(id),
+      createElement: () => createMockElement(),
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    };
+    const mockWindow = {
+      location: { search: '', href: 'http://localhost:8765/', pathname: '/', hash: '' },
+      addEventListener: () => {},
+      history: { pushState: () => {} }
+    };
+
+    const fetchCalls = [];
+    let fetchImpl = async () => ({ ok: true, status: 200, json: async () => [] });
+    const vm = require('vm');
+    const context = {
+      console,
+      URLSearchParams,
+      Intl,
+      Date,
+      Math,
+      JSON,
+      Map,
+      Set,
+      Array,
+      Object,
+      Promise,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      document: mockDocument,
+      window: mockWindow,
+      fetch: (url, opts) => { fetchCalls.push({ url, opts }); return fetchImpl(url, opts); },
+      EventSource: function() { this.addEventListener = () => {}; this.close = () => {}; },
+    };
+    vm.createContext(context);
+    const exportSnippet = `
+      ;globalThis.__test = {
+        renderConversations,
+        filterConversations,
+        loadConversationSubagents,
+        retryConversationSubagents: window.retryConversationSubagents,
+        setConvViewMode: window.setConvViewMode,
+        onConvSearchInput: window.onConvSearchInput,
+        getAllConversations: () => allConversations,
+        getLoadedSubagentsCache: () => loadedSubagentsCache,
+        getCurrentConvViewMode: () => currentConvViewMode,
+      };
+    `;
+    vm.runInContext(code + exportSnippet, context);
+    const api = context.__test;
+
+    (async () => {
+      // 1. Mid-flight SSE updating sig does NOT poison loadedSubagentsCache under newer sig and refetches
+      let firstResolve = null;
+      let subFetchCount = 0;
+      fetchImpl = (url) => {
+        if (url.includes('/api/conversations/root-race/subagents')) {
+          subFetchCount++;
+          if (subFetchCount === 1) {
+            return new Promise(res => { firstResolve = res; });
+          }
+          return Promise.resolve({ ok: true, status: 200, json: async () => [{ id: 'sub-fresh', title: 'Fresh' }] });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+      };
+
+      const oldRoot = {
+        id: 'root-race', title: 'Race', subagent_count: 1, fleet_steps: 10,
+        fleet_cost: 1.0, fleet_tokens: 100, fleet_agent_seconds: 5, fleet_compaction_count: 0,
+        subagents_loaded: false, subagents: []
+      };
+      api.renderConversations([oldRoot]);
+      const p1 = api.loadConversationSubagents('root-race');
+
+      // Mid-flight SSE updates only fleet_tokens (must invalidate sig!)
+      const newRoot = {
+        id: 'root-race', title: 'Race', subagent_count: 1, fleet_steps: 10,
+        fleet_cost: 1.0, fleet_tokens: 250, fleet_agent_seconds: 5, fleet_compaction_count: 0,
+        subagents_loaded: false, subagents: []
+      };
+      api.renderConversations([newRoot]);
+      firstResolve({ ok: true, status: 200, json: async () => [{ id: 'sub-stale', title: 'Stale' }] });
+      await p1;
+      await new Promise(r => setImmediate(r));
+      assert.strictEqual(subFetchCount, 2, 'sig change mid-flight must trigger clean refetch');
+      const cached = api.getLoadedSubagentsCache().get('root-race');
+      assert.ok(cached && cached.subagents[0].id === 'sub-fresh', 'cache must hold fresh subagents, not stale');
+
+      // 2. Switching hierarchy -> flat mid-flight must NOT mutate flat row
+      let flatResolve = null;
+      fetchImpl = (url) => {
+        if (url.includes('/api/conversations/root-mode/subagents')) {
+          return new Promise(res => { flatResolve = res; });
+        }
+        if (url.includes('view=flat')) {
+          return Promise.resolve({
+            ok: true, status: 200,
+            json: async () => [{ id: 'root-mode', title: 'ModeFlat', subagent_count: 1, subagents_loaded: false, subagents: [] }]
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+      };
+      api.renderConversations([{
+        id: 'root-mode', title: 'ModeHier', subagent_count: 1, fleet_steps: 2, fleet_cost: 0.1,
+        fleet_tokens: 10, fleet_agent_seconds: 1, fleet_compaction_count: 0, subagents_loaded: false, subagents: []
+      }]);
+      const pMode = api.loadConversationSubagents('root-mode');
+      await api.setConvViewMode('flat');
+      flatResolve({ ok: true, status: 200, json: async () => [{ id: 'sub-wrong-mode', title: 'Wrong' }] });
+      await pMode;
+      assert.strictEqual(api.getAllConversations()[0].subagents_loaded, false, 'stale hierarchy subagent fetch must not mutate flat row');
+
+      // 3. setConvViewMode race guard: slow flat then fast hierarchy ignores stale flat response
+      let resolveSlowFlat = null;
+      fetchImpl = (url) => {
+        if (url.includes('view=flat')) {
+          return new Promise(res => { resolveSlowFlat = res; });
+        }
+        if (url.includes('view=hierarchy')) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => [{ id: 'hier-win', title: 'HierWin' }] });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+      };
+      const pSlowFlat = api.setConvViewMode('flat');
+      const pFastHier = api.setConvViewMode('hierarchy');
+      await pFastHier;
+      resolveSlowFlat({ ok: true, status: 200, json: async () => [{ id: 'flat-lose', title: 'FlatLose' }] });
+      await pSlowFlat;
+      assert.strictEqual(api.getAllConversations()[0].id, 'hier-win', 'stale flat view response must be ignored');
+
+      // 4. Storm cap: searching 8 unloaded matching campaigns caps auto-expand fetches at 4
+      fetchCalls.length = 0;
+      fetchImpl = () => new Promise(() => {}); // keep in-flight
+      const eightConvs = Array.from({ length: 8 }, (_, i) => ({
+        id: `storm-${i}`, title: `Campaign ${i}`, subagent_count: 2,
+        subagents_loaded: false, subagents: [], subagent_search_index: 'needle-token'
+      }));
+      api.renderConversations(eightConvs);
+      mockElements.convSearch.value = 'needle-token';
+      api.filterConversations();
+      const subagentCalls = fetchCalls.filter(c => c.url.includes('/subagents'));
+      assert.strictEqual(subagentCalls.length, 4, `expected storm cap of 4 auto-expand fetches, got ${subagentCalls.length}`);
+      const allHtml = mockElements.convTableBody.children.map(tr => tr.innerHTML).join('\n');
+      assert.ok(allHtml.includes('Load 2 sub-agents'), 'overflow rows must render clickable Load N sub-agents button');
+
+      // 5. XSS fix: retry button with id="bad'id" uses data-conv-id and escapes quotes
+      api.renderConversations([{
+        id: "bad'id", title: 'BadId', subagent_count: 1,
+        subagents_loaded: false, subagents_load_error: true, subagents: [],
+        subagent_search_index: 'badneedle'
+      }]);
+      mockElements.convSearch.value = 'badneedle';
+      api.filterConversations();
+      const xssHtml = mockElements.convTableBody.children.map(tr => tr.innerHTML).join('\n');
+      assert.ok(xssHtml.includes('data-conv-id="bad&#39;id"'), 'retry button must escape id in data-conv-id');
+      assert.ok(xssHtml.includes('onclick="retryConversationSubagents(this.dataset.convId)"'), 'retry button must pass this.dataset.convId');
+      assert.ok(!xssHtml.includes("retryConversationSubagents('bad'id')"), 'must never interpolate raw conv id inside inline JS quotes');
+
+      // 6. onConvSearchInput exists as a function
+      assert.strictEqual(typeof api.onConvSearchInput, 'function', 'window.onConvSearchInput must be defined');
+
+      console.log('OK');
+    })().catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+    """
+
+    proc = subprocess.run(
+        ["node", "-e", node_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+
+
 
 
 
