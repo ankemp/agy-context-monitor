@@ -4284,16 +4284,18 @@
                                f.type === '.json' ? 'bg-emerald-900/60 text-emerald-300' :
                                f.type === '.md' ? 'bg-purple-900/60 text-purple-300' :
                                'bg-gray-800 text-gray-300';
-          typeBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-mono ${extBadgeClass}">${f.type || 'file'}</span>`;
+          typeBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-mono ${extBadgeClass}">${escapeModelText(f.type || 'file')}</span>`;
         }
 
+        const safePath = escapeModelText(f.path);
+        const safeName = escapeModelText(f.name);
         const col4Val = f.is_dir ? (f.searches || 0).toLocaleString() : (f.views || 0).toLocaleString();
-        const col5Val = f.is_dir ? '-' : (f.edits || 0).toLocaleString();
-        const col5Class = f.is_dir ? 'text-gray-500' : 'text-indigo-300 font-semibold';
+        const col5Val = f.is_dir ? (currentHotFilesFilter === 'dirs' ? (f.listings || 0).toLocaleString() : '-') : (f.edits || 0).toLocaleString();
+        const col5Class = f.is_dir ? (currentHotFilesFilter === 'dirs' ? 'text-gray-400' : 'text-gray-500') : 'text-indigo-300 font-semibold';
 
         tr.innerHTML = `
-          <td class="py-2.5 px-3 font-mono font-medium text-white max-w-xs truncate" title="${f.path}">
-            ${f.is_dir ? '📁 ' : '📄 '}${f.name}
+          <td class="py-2.5 px-3 font-mono font-medium text-white max-w-xs truncate" title="${safePath}">
+            ${f.is_dir ? '📁 ' : '📄 '}${safeName}
           </td>
           <td class="py-2.5 px-3">${typeBadge}</td>
           <td class="py-2.5 px-3 text-right font-semibold text-white">${f.touches.toLocaleString()}</td>

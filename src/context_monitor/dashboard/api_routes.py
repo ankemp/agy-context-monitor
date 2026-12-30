@@ -15,6 +15,7 @@ from context_monitor.db import (
     get_quota_state,
     has_column,
     non_inherited_sql,
+    query_saved_action_counts,
 )
 from context_monitor.pricing import (
     get_model_context_limit,
@@ -35,14 +36,14 @@ from context_monitor.quota import (
     sync_and_get_quota_state,
 )
 from context_monitor.timings import (
-    COMMAND_ACTION_TOOLS,
-    EDIT_ACTION_TOOLS,
-    FILE_SEARCH_TOOLS,
-    FILE_VIEW_TOOLS,
-    READ_ACTION_TOOLS,
-    SAVED_TIME_TOOLS,
     calculate_force_multiplier,
     calculate_saved_seconds,
+)
+from context_monitor.tools import (
+    DIR_LIST_TOOLS,
+    EDIT_ACTION_TOOLS,
+    FILE_PATTERN_SEARCH_TOOLS,
+    FILE_VIEW_TOOLS,
 )
 from context_monitor.velocity import compute_active_velocity, query_rolling_velocity
 
@@ -561,19 +562,15 @@ def query_summary_data(conn, tz=None, project=None, *, sync_quota: bool = False)
 
     step_non_inh = non_inherited_sql(cur, "steps")
     step_s_non_inh = non_inherited_sql(cur, "steps", "s")
-    te_non_inh = non_inherited_sql(cur, "tool_executions")
     where_conv = ""
     params_conv = ()
-    where_tool = te_non_inh
     where_step_and = step_non_inh
     if project:
         if project == "(unassigned)":
             where_conv = "WHERE (project IS NULL OR project = '')"
-            where_tool = f"AND conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = ''){te_non_inh}"
             where_step_and = f"AND conversation_id IN (SELECT id FROM conversations WHERE project IS NULL OR project = ''){step_non_inh}"
         else:
             where_conv = "WHERE project = ?"
-            where_tool = f"AND conversation_id IN (SELECT id FROM conversations WHERE project = ?){te_non_inh}"
             where_step_and = f"AND conversation_id IN (SELECT id FROM conversations WHERE project = ?){step_non_inh}"
             params_conv = (project,)
 
@@ -634,26 +631,14 @@ def query_summary_data(conn, tz=None, project=None, *, sync_quota: bool = False)
         ((total_tools - total_fails) / max(1, total_tools)) * 100, 1
     )
 
-    # Fast tool execution counts using covering index
-    placeholders = ", ".join("?" for _ in SAVED_TIME_TOOLS)
-    tool_rows = cur.execute(
-        f"""
-        SELECT tool_name, COUNT(*) as cnt
-        FROM tool_executions
-        WHERE tool_name IN ({placeholders}) {where_tool}
-        GROUP BY tool_name
-    """,
-        SAVED_TIME_TOOLS + params_conv,
-    ).fetchall()
-
-    tc_map = {r["tool_name"]: r["cnt"] for r in tool_rows}
-    total_views = sum(tc_map.get(t, 0) for t in FILE_VIEW_TOOLS)
-    reads_cnt = sum(tc_map.get(t, 0) for t in READ_ACTION_TOOLS)
-    cmds_cnt = sum(tc_map.get(t, 0) for t in COMMAND_ACTION_TOOLS)
-    edits_cnt = sum(tc_map.get(t, 0) for t in EDIT_ACTION_TOOLS)
+    total_views, reads_cnt, cmds_cnt, edits_cnt = query_saved_action_counts(
+        cur, project=project
+    )
 
     total_re_reads = row["total_re_reads"] or 0
-    re_read_rate = round((total_re_reads / max(1, total_views)) * 100, 1)
+    re_read_rate = min(
+        100.0, max(0.0, round((total_re_reads / max(1, total_views)) * 100, 1))
+    )
     re_read_waste_tokens = total_re_reads * 750
     saved_seconds = calculate_saved_seconds(reads_cnt, cmds_cnt, edits_cnt)
     saved_hours = round(saved_seconds / 3600)
@@ -1989,7 +1974,8 @@ def query_hot_files_data(conn, project=None):
 
     view_placeholders = ", ".join("?" for _ in FILE_VIEW_TOOLS)
     edit_placeholders = ", ".join("?" for _ in EDIT_ACTION_TOOLS)
-    search_placeholders = ", ".join("?" for _ in FILE_SEARCH_TOOLS)
+    search_placeholders = ", ".join("?" for _ in FILE_PATTERN_SEARCH_TOOLS)
+    list_placeholders = ", ".join("?" for _ in DIR_LIST_TOOLS)
 
     rows = cur.execute(
         f"""
@@ -1999,6 +1985,7 @@ def query_hot_files_data(conn, project=None):
             COUNT(CASE WHEN tool_name IN ({view_placeholders}) THEN 1 END) as views,
             COUNT(CASE WHEN tool_name IN ({edit_placeholders}) THEN 1 END) as edits,
             COUNT(CASE WHEN tool_name IN ({search_placeholders}) THEN 1 END) as searches,
+            COUNT(CASE WHEN tool_name IN ({list_placeholders}) THEN 1 END) as listings,
             COUNT(DISTINCT conversation_id) as sessions
         FROM tool_executions
         {where_clause}
@@ -2006,7 +1993,11 @@ def query_hot_files_data(conn, project=None):
         ORDER BY total_touches DESC
         LIMIT 150
     """,
-        FILE_VIEW_TOOLS + EDIT_ACTION_TOOLS + FILE_SEARCH_TOOLS + params,
+        FILE_VIEW_TOOLS
+        + EDIT_ACTION_TOOLS
+        + FILE_PATTERN_SEARCH_TOOLS
+        + DIR_LIST_TOOLS
+        + params,
     ).fetchall()
 
     items = []
@@ -2019,9 +2010,10 @@ def query_hot_files_data(conn, project=None):
         views = r["views"]
         edits = r["edits"]
         searches = r["searches"]
+        listings = r["listings"]
         touches = r["total_touches"]
 
-        if views == 0 and edits == 0 and (not ext or searches > 0):
+        if views == 0 and edits == 0 and (listings > 0 or (not ext and searches > 0)):
             is_dir = True
             type_label = "dir"
         elif ext:
@@ -2041,6 +2033,7 @@ def query_hot_files_data(conn, project=None):
                 "views": views,
                 "edits": edits,
                 "searches": searches,
+                "listings": listings,
                 "sessions": r["sessions"],
             }
         )

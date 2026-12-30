@@ -11370,6 +11370,198 @@ def test_frontend_lazy_subagent_race_storm_cap_xss_and_view_mode_guard():
     assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
 
 
+def test_query_summary_re_read_rate_clamped(tmp_path: Path):
+    """Verifies query_summary_data clamps re_read_rate to [0.0, 100.0] even when re-reads exceed views."""
+    db_file = tmp_path / "test_re_read_clamp.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, title, project, total_steps, total_tokens, redundant_file_reads) "
+            "VALUES ('c1', 'HighReRead', 'proj-one-view', 2, 1000, 10)"
+        )
+        conn.execute(
+            "INSERT INTO tool_executions (conversation_id, step_index, tool_name, target_path) "
+            "VALUES ('c1', 1, 'read_file', '/repo/a.py')"
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, title, project, total_steps, total_tokens, redundant_file_reads) "
+            "VALUES ('c2', 'ZeroViews', 'proj-zero-views', 1, 500, 5)"
+        )
+        conn.commit()
+
+        summary_one = api_routes.query_summary_data(conn, project="proj-one-view")
+        assert summary_one["re_read_rate"] == 100.0
+
+        summary_zero = api_routes.query_summary_data(conn, project="proj-zero-views")
+        assert summary_zero["re_read_rate"] == 100.0
+
+
+def test_query_hot_files_dir_classification_and_listings(tmp_path: Path):
+    """Verifies query_hot_files_data classifies dirs vs files accurately and separates searches from listings."""
+    db_file = tmp_path / "test_hot_files_dir_class.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, title, project, total_steps, total_tokens) "
+            "VALUES ('c1', 'DirTest', 'proj-dir', 6, 1000)"
+        )
+        conn.executemany(
+            "INSERT INTO tool_executions (conversation_id, step_index, tool_name, target_path) VALUES (?, ?, ?, ?)",
+            [
+                ("c1", 1, "grep_search", "/repo/only_searched.py"),
+                ("c1", 2, "mcp:sourcebot:read_file", "/repo/Makefile"),
+                ("c1", 3, "grep_search", "/repo/src"),
+                ("c1", 4, "list_dir", "/repo/src"),
+                ("c1", 5, "list_dir", "/repo/src"),
+                ("c1", 6, "list_dir", "/repo/.github"),
+            ],
+        )
+        conn.commit()
+
+        hot = api_routes.query_hot_files_data(conn, project="proj-dir")
+        by_path = {h["path"]: h for h in hot}
+
+        searched_py = by_path["/repo/only_searched.py"]
+        assert searched_py["is_dir"] is False
+        assert searched_py["type"] == ".py"
+        assert searched_py["searches"] == 1
+        assert searched_py["listings"] == 0
+
+        makefile = by_path["/repo/Makefile"]
+        assert makefile["is_dir"] is False
+        assert makefile["type"] == "file"
+        assert makefile["searches"] == 0
+        assert makefile["listings"] == 0
+
+        src_dir = by_path["/repo/src"]
+        assert src_dir["is_dir"] is True
+        assert src_dir["type"] == "dir"
+        assert src_dir["searches"] == 1
+        assert src_dir["listings"] == 2
+
+        github_dir = by_path["/repo/.github"]
+        assert github_dir["is_dir"] is True
+        assert github_dir["type"] == "dir"
+        assert github_dir["listings"] == 1
+
+
+def test_hot_files_frontend_escaping_and_listings():
+    """Verifies Hot Files rendering escapes HTML/quotes via escapeModelText and displays listings on dirs tab."""
+    node_script = r"""
+    const assert = require('assert');
+    const fs = require('fs');
+    const vm = require('vm');
+    const code = fs.readFileSync('src/context_monitor/dashboard/static/script.js', 'utf8');
+
+    function createMockElement(value = '') {
+      let _html = '';
+      return {
+        value,
+        className: '',
+        textContent: '',
+        title: '',
+        style: {},
+        children: [],
+        appendChild(child) { this.children.push(child); },
+        get innerHTML() { return _html; },
+        set innerHTML(val) {
+          _html = val;
+          if (val === '') this.children = [];
+        },
+        classList: { add() {}, remove() {} }
+      };
+    }
+
+    const mockElements = {
+      hfBtnFiles: createMockElement(),
+      hfBtnDirs: createMockElement(),
+      hfBtnAll: createMockElement(),
+      hfColViews: createMockElement(),
+      hfColEdits: createMockElement(),
+      hotFilesSearch: createMockElement(''),
+      hotFilesTableBody: createMockElement(),
+    };
+
+    const escapeMatch = code.match(/function escapeModelText\([\s\S]*?\n    \}/);
+    const renderMatch = code.match(/function renderHotFiles\([\s\S]*?\n    \}/);
+    const setFilterMatch = code.match(/function setHotFilesTypeFilter\([\s\S]*?\n    \}/);
+    const filterMatch = code.match(/function filterHotFiles\([\s\S]*?\n    \}/);
+    assert.ok(escapeMatch && renderMatch && setFilterMatch && filterMatch, 'expected hot files functions in script.js');
+
+    const ctx = {
+      allHotFiles: [],
+      currentHotFilesFilter: 'all',
+      document: {
+        getElementById(id) { return mockElements[id] || createMockElement(); },
+        createElement() { return createMockElement(); },
+      },
+      lucide: undefined,
+    };
+    vm.runInNewContext(
+      `${escapeMatch[0]}\n${renderMatch[0]}\n${setFilterMatch[0]}\n${filterMatch[0]}`,
+      ctx
+    );
+
+    const xssPayload = 'a"b<img src=x onerror=alert(1)>';
+    const items = [
+      {
+        name: xssPayload,
+        path: `/repo/${xssPayload}`,
+        is_dir: false,
+        type: '"><img src=x>',
+        touches: 2,
+        views: 1,
+        edits: 1,
+        searches: 0,
+        listings: 0,
+        sessions: 1,
+      },
+      {
+        name: 'src',
+        path: '/repo/src',
+        is_dir: true,
+        type: 'dir',
+        touches: 5,
+        views: 0,
+        edits: 0,
+        searches: 2,
+        listings: 3,
+        sessions: 1,
+      },
+    ];
+
+    ctx.renderHotFiles(items);
+    ctx.setHotFilesTypeFilter('all');
+    const allRows = mockElements.hotFilesTableBody.children;
+    assert.strictEqual(allRows.length, 2);
+    const xssHtml = allRows[0].innerHTML;
+    assert.ok(!xssHtml.includes('<img'), `raw <img leaked into innerHTML: ${xssHtml}`);
+    assert.ok(xssHtml.includes('&lt;img src=x onerror=alert(1)&gt;'), 'filename/path must escape HTML');
+    assert.ok(xssHtml.includes('&quot;'), 'quotes must be escaped');
+    assert.ok(xssHtml.includes('&quot;&gt;&lt;img src=x&gt;'), 'type badge must escape HTML');
+
+    const allDirCells = allRows[1].innerHTML.match(/<td[\s\S]*?<\/td>/g);
+    assert.ok(allDirCells && allDirCells.length === 6, 'expected 6 td cells for dir row');
+    assert.ok(allDirCells[4].includes('>-<'), `all tab must render '-' for dir col 5, got: ${allDirCells[4]}`);
+
+    ctx.setHotFilesTypeFilter('dirs');
+    const dirRows = mockElements.hotFilesTableBody.children;
+    assert.strictEqual(dirRows.length, 1);
+    const dirsTabCells = dirRows[0].innerHTML.match(/<td[\s\S]*?<\/td>/g);
+    assert.ok(dirsTabCells && dirsTabCells.length === 6, 'expected 6 td cells on dirs tab');
+    assert.ok(dirsTabCells[4].includes('>3<'), `dirs tab must render '3' for listings in col 5, got: ${dirsTabCells[4]}`);
+    console.log('OK');
+    """
+
+    proc = subprocess.run(
+        ["node", "-e", node_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+
 
 
 
