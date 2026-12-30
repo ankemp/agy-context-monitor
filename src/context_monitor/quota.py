@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from context_monitor.db import (
+    ensure_rollups_synced,
     get_db_connection,
     get_latest_quota_reset,
     get_quota_state,
@@ -55,6 +56,7 @@ __all__ = [
     "detect_quota_reset_event",
     "calibrate_capacity",
     "compute_weekly_cycle_capacities",
+    "get_cached_quota_state",
     "get_capacity_for_timestamp",
     "sync_and_get_quota_state",
     "calculate_quota_metrics",
@@ -71,6 +73,7 @@ __all__ = [
     "LAPLACE_ALPHA",
     "get_hourly_activity_profile",
     "invalidate_activity_profile_cache",
+    "invalidate_weekly_cycle_cache",
     "normalize_activity_profile",
     "_CACHED_LS_CREDS",
 ]
@@ -492,6 +495,102 @@ def _sum_window_billed_cost(
         return None
 
 
+def get_cached_quota_state(conn: sqlite3.Connection | None) -> list[dict[str, Any]]:
+    """Returns cached quota_state rows from SQLite without throwing on read failures."""
+    if conn is None:
+        return []
+    try:
+        return get_quota_state(conn)
+    except Exception:
+        return []
+
+
+def _sum_window_billed_cost_via_rollups(
+    conn: sqlite3.Connection,
+    start_dt: datetime,
+    end_dt: datetime,
+    is_3p: bool,
+) -> float | None:
+    """Sums billed_cost in [start_dt, end_dt] using hourly_model_rollups for full interior UTC hours.
+
+    Partial start/end boundary slices delegate to ``_sum_window_billed_cost`` for exact parity.
+    Falls back directly to ``_sum_window_billed_cost`` when no full interior hours exist or
+    when ``hourly_model_rollups`` is missing or empty.
+    """
+    s_utc = (
+        start_dt.astimezone(timezone.utc)
+        if start_dt.tzinfo is not None
+        else start_dt.replace(tzinfo=timezone.utc)
+    )
+    e_utc = (
+        end_dt.astimezone(timezone.utc)
+        if end_dt.tzinfo is not None
+        else end_dt.replace(tzinfo=timezone.utc)
+    )
+
+    start_on_hour = s_utc.minute == 0 and s_utc.second == 0 and s_utc.microsecond == 0
+    if start_on_hour:
+        start_hour_next = s_utc.replace(minute=0, second=0, microsecond=0)
+    else:
+        start_hour_next = s_utc.replace(minute=0, second=0, microsecond=0) + timedelta(
+            hours=1
+        )
+    end_hour_floor = e_utc.replace(minute=0, second=0, microsecond=0)
+
+    if start_hour_next >= end_hour_floor:
+        return _sum_window_billed_cost(conn, s_utc, e_utc, is_3p)
+
+    if not getattr(conn, "in_transaction", False):
+        try:
+            ensure_rollups_synced(conn)
+        except Exception:
+            pass
+
+    try:
+        has_rollups = (
+            conn.execute("SELECT 1 FROM hourly_model_rollups LIMIT 1").fetchone()
+            is not None
+        )
+    except sqlite3.OperationalError:
+        has_rollups = False
+
+    if not has_rollups:
+        return _sum_window_billed_cost(conn, s_utc, e_utc, is_3p)
+
+    interior_cost = 0.0
+    try:
+        cur = conn.execute(
+            "SELECT model_name, SUM(billed_cost) FROM hourly_model_rollups"
+            " WHERE hour_key >= ? AND hour_key < ? GROUP BY model_name",
+            (
+                start_hour_next.strftime("%Y-%m-%dT%H"),
+                end_hour_floor.strftime("%Y-%m-%dT%H"),
+            ),
+        )
+        for r in cur.fetchall():
+            m_name = r[0] or ""
+            cost = float(r[1] or 0.0)
+            pkey = get_pricing_key(m_name)
+            if is_3p and is_3p_pricing_key(pkey):
+                interior_cost += cost
+            elif not is_3p and not is_3p_pricing_key(pkey):
+                interior_cost += cost
+    except Exception:
+        return _sum_window_billed_cost(conn, s_utc, e_utc, is_3p)
+
+    left_cost: float | None = 0.0
+    if not start_on_hour:
+        left_cost = _sum_window_billed_cost(
+            conn, s_utc, start_hour_next - timedelta(seconds=1), is_3p
+        )
+
+    right_cost = _sum_window_billed_cost(conn, end_hour_floor, e_utc, is_3p)
+
+    if left_cost is None or right_cost is None:
+        return None
+    return round(interior_cost + left_cost + right_cost, 6)
+
+
 def is_reset_expired(
     reset_time_iso: str | datetime | None,
     now: datetime | str | None = None,
@@ -773,6 +872,30 @@ def calibrate_capacity(
 
 
 _RESET_DEDUP_WINDOW_SECONDS: float = 2 * 3600.0
+_WEEKLY_CYCLES_CACHE_LOCK = threading.Lock()
+_WEEKLY_CYCLES_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+_WEEKLY_CYCLES_CACHE_MAX_ENTRIES: int = 256
+
+
+def invalidate_weekly_cycle_cache(
+    db_path: str | Path | sqlite3.Connection | None = None,
+) -> None:
+    """Invalidates the in-memory weekly cycle capacity cache.
+
+    If ``db_path`` is provided (a database path or connection), removes entries
+    for that specific database across all buckets. Otherwise clears all entries.
+    """
+    with _WEEKLY_CYCLES_CACHE_LOCK:
+        if db_path is not None:
+            if isinstance(db_path, sqlite3.Connection):
+                extracted = _extract_db_path(db_path)
+                target_key = extracted if extracted else f"conn_{id(db_path)}"
+            else:
+                target_key = str(Path(db_path).resolve())
+            for k in [k for k in _WEEKLY_CYCLES_CACHE if k[0] == target_key]:
+                _WEEKLY_CYCLES_CACHE.pop(k, None)
+        else:
+            _WEEKLY_CYCLES_CACHE.clear()
 
 
 def compute_weekly_cycle_capacities(
@@ -796,6 +919,7 @@ def compute_weekly_cycle_capacities(
     is_3p = "3p" in bid or "claude" in bid or "gpt" in bid
     min_cap, max_cap = get_capacity_bounds(bid)
 
+    had_error = False
     try:
         raw_rows = conn.execute(
             """
@@ -808,7 +932,9 @@ def compute_weekly_cycle_capacities(
             """,
             (bid,),
         ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            had_error = True
         raw_rows = []
 
     dedup: list[dict[str, Any]] = []
@@ -851,45 +977,103 @@ def compute_weekly_cycle_capacities(
 
         dedup.append(entry)
 
-    cycles: list[dict[str, Any]] = []
-    for idx, ev in enumerate(dedup):
-        end_dt = ev["reset_dt"]
-        if idx == 0:
-            old_rt_dt = _to_utc_datetime(ev["old_reset_time"])
-            if old_rt_dt is not None and (old_rt_dt - timedelta(days=7)) < end_dt:
-                start_dt = old_rt_dt - timedelta(days=7)
-            else:
-                start_dt = end_dt - timedelta(days=7)
-            start_rem = 1.0
-        else:
-            start_dt = dedup[idx - 1]["reset_dt"]
-            start_rem = dedup[idx - 1]["new_remaining"]
-
-        if end_dt <= start_dt:
-            continue
-
-        end_rem = ev["old_remaining"]
-        used_fraction = max(0.0, start_rem - end_rem)
-        if used_fraction < (MIN_USED_FRACTION - 1e-9):
-            continue
-
-        cost = _sum_window_billed_cost(conn, start_dt, end_dt, is_3p)
-        if cost is None or cost < 0.50:
-            continue
-
-        raw_cap = cost / used_fraction
-        if not math.isfinite(raw_cap) or raw_cap <= 0:
-            continue
-
-        clamped_cap = round(max(min_cap, min(max_cap, raw_cap)), 2)
-        cycles.append(
-            {
-                "start": start_dt,
-                "end": end_dt,
-                "capacity": clamped_cap,
-                "is_active": False,
-            }
+    dedup_sig = tuple(
+        (
+            ev["reset_dt"].isoformat(),
+            ev["old_remaining"],
+            ev["new_remaining"],
+            ev["old_reset_time"],
+            ev["new_reset_time"],
         )
+        for ev in dedup
+    )
+    in_tx = bool(getattr(conn, "in_transaction", False))
+    db_path: str | None = None
+    fp: tuple[
+        int | None, int | None, int | None, int | None, int | None, int | None, int
+    ] | None = None
+    closed_cycles: list[dict[str, Any]] | None = None
+
+    if not in_tx:
+        try:
+            ensure_rollups_synced(conn)
+        except Exception:
+            pass
+        db_path = _extract_db_path(conn)
+        if db_path is not None:
+            fp = _get_conn_db_fingerprint(conn, db_path)
+            with _WEEKLY_CYCLES_CACHE_LOCK:
+                cached = _WEEKLY_CYCLES_CACHE.get((db_path, bid))
+                if (
+                    cached is not None
+                    and cached["dedup_sig"] == dedup_sig
+                    and cached["fp"] == fp
+                ):
+                    closed_cycles = [dict(c) for c in cached["closed_cycles"]]
+
+    if closed_cycles is None:
+        closed_cycles = []
+        for idx, ev in enumerate(dedup):
+            end_dt = ev["reset_dt"]
+            if idx == 0:
+                old_rt_dt = _to_utc_datetime(ev["old_reset_time"])
+                if old_rt_dt is not None and (old_rt_dt - timedelta(days=7)) < end_dt:
+                    start_dt = old_rt_dt - timedelta(days=7)
+                else:
+                    start_dt = end_dt - timedelta(days=7)
+                start_rem = 1.0
+            else:
+                start_dt = dedup[idx - 1]["reset_dt"]
+                start_rem = dedup[idx - 1]["new_remaining"]
+
+            if end_dt <= start_dt:
+                continue
+
+            end_rem = ev["old_remaining"]
+            used_fraction = max(0.0, start_rem - end_rem)
+            if used_fraction < (MIN_USED_FRACTION - 1e-9):
+                continue
+
+            cost = _sum_window_billed_cost_via_rollups(conn, start_dt, end_dt, is_3p)
+            if cost is None:
+                had_error = True
+                continue
+            if cost < 0.50:
+                continue
+
+            raw_cap = cost / used_fraction
+            if not math.isfinite(raw_cap) or raw_cap <= 0:
+                continue
+
+            clamped_cap = round(max(min_cap, min(max_cap, raw_cap)), 2)
+            closed_cycles.append(
+                {
+                    "start": start_dt,
+                    "end": end_dt,
+                    "capacity": clamped_cap,
+                    "is_active": False,
+                }
+            )
+
+        if not in_tx and not had_error and db_path is not None and fp is not None:
+            post_fp = _get_conn_db_fingerprint(conn, db_path)
+            if post_fp == fp:
+                cache_key = (db_path, bid)
+                with _WEEKLY_CYCLES_CACHE_LOCK:
+                    if (
+                        cache_key not in _WEEKLY_CYCLES_CACHE
+                        and len(_WEEKLY_CYCLES_CACHE)
+                        >= _WEEKLY_CYCLES_CACHE_MAX_ENTRIES
+                    ):
+                        oldest_key = next(iter(_WEEKLY_CYCLES_CACHE))
+                        _WEEKLY_CYCLES_CACHE.pop(oldest_key, None)
+                    _WEEKLY_CYCLES_CACHE[cache_key] = {
+                        "dedup_sig": dedup_sig,
+                        "fp": fp,
+                        "closed_cycles": [dict(c) for c in closed_cycles],
+                    }
+
+    cycles: list[dict[str, Any]] = list(closed_cycles)
 
     qs_rows = quota_state
     if qs_rows is None:
@@ -2035,6 +2219,40 @@ def _extract_db_path(conn: sqlite3.Connection) -> str | None:
     return None
 
 
+def _get_conn_db_fingerprint(
+    conn: sqlite3.Connection, db_path: str | None
+) -> tuple[int | None, int | None, int | None, int | None, int | None, int | None, int]:
+    """Returns file/WAL stat, SQLite data_version, and connection total_changes fingerprint."""
+    c_ino = c_mtime_ns = c_size = c_wal_mtime_ns = c_wal_size = None
+    if db_path:
+        try:
+            st = Path(db_path).stat()
+            c_ino = st.st_ino
+            c_mtime_ns = st.st_mtime_ns
+            c_size = st.st_size
+        except OSError:
+            pass
+
+        try:
+            st_wal = Path(str(db_path) + "-wal").stat()
+            c_wal_mtime_ns = st_wal.st_mtime_ns
+            c_wal_size = st_wal.st_size
+        except OSError:
+            pass
+
+    try:
+        c_dv = conn.execute("PRAGMA data_version;").fetchone()[0]
+    except Exception:
+        c_dv = None
+
+    try:
+        c_tc = getattr(conn, "total_changes", 0)
+    except Exception:
+        c_tc = 0
+
+    return c_ino, c_mtime_ns, c_size, c_wal_mtime_ns, c_wal_size, c_dv, c_tc
+
+
 def _copy_profile(profile: dict[str, Any]) -> dict[str, Any]:
     return {
         "matrix": [row[:] for row in profile["matrix"]],
@@ -2097,40 +2315,6 @@ def get_hourly_activity_profile(
 
     now = time.monotonic()
 
-    def _get_db_wal_stat_and_dv(
-        target_conn: sqlite3.Connection, target_db_path: str | None
-    ) -> tuple[
-        int | None, int | None, int | None, int | None, int | None, int | None, int
-    ]:
-        c_ino = c_mtime_ns = c_size = c_wal_mtime_ns = c_wal_size = None
-        if target_db_path:
-            try:
-                st = Path(target_db_path).stat()
-                c_ino = st.st_ino
-                c_mtime_ns = st.st_mtime_ns
-                c_size = st.st_size
-            except OSError:
-                pass
-
-            try:
-                st_wal = Path(str(target_db_path) + "-wal").stat()
-                c_wal_mtime_ns = st_wal.st_mtime_ns
-                c_wal_size = st_wal.st_size
-            except OSError:
-                pass
-
-        try:
-            c_dv = target_conn.execute("PRAGMA data_version;").fetchone()[0]
-        except Exception:
-            c_dv = None
-
-        try:
-            c_tc = getattr(target_conn, "total_changes", 0)
-        except Exception:
-            c_tc = 0
-
-        return c_ino, c_mtime_ns, c_size, c_wal_mtime_ns, c_wal_size, c_dv, c_tc
-
     (
         cur_ino,
         cur_mtime_ns,
@@ -2139,7 +2323,7 @@ def get_hourly_activity_profile(
         cur_wal_size,
         cur_dv,
         cur_tc,
-    ) = _get_db_wal_stat_and_dv(conn, db_path)
+    ) = _get_conn_db_fingerprint(conn, db_path)
 
     if not force_refresh and not in_tx:
         with _PROFILE_CACHE_LOCK:
@@ -2259,7 +2443,7 @@ def get_hourly_activity_profile(
             cur_wal_size,
             cur_dv,
             cur_tc,
-        ) = _get_db_wal_stat_and_dv(conn, db_path)
+        ) = _get_conn_db_fingerprint(conn, db_path)
 
         new_entry = _ProfileCacheEntry(
             timestamp=time.monotonic(),

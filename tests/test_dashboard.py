@@ -4335,9 +4335,9 @@ def test_frontend_lazy_heatmap_and_abort_execution():
       // Advance past trailing timer
       await new Promise(r => setTimeout(r, 2050));
 
-      // Exactly 9 fetches for the single collapsed Promise.allSettled fetch (active timeline + quota-resets)
-      if (fetchCount !== beforeBurstFetches + 9) {
-        throw new Error(`Expected exactly 9 fetches after debounce window, got ${fetchCount - beforeBurstFetches}`);
+      // Exactly 4 Tier 1 fetches for the single collapsed SSE refresh (no Tier 2 anchors intersecting)
+      if (fetchCount !== beforeBurstFetches + 4) {
+        throw new Error(`Expected exactly 4 Tier 1 fetches after debounce window, got ${fetchCount - beforeBurstFetches}`);
       }
 
       // 9. Test AbortError rejection handling: should not throw unhandled rejection
@@ -4368,7 +4368,9 @@ def test_frontend_lazy_heatmap_and_abort_execution():
     data = json.loads(json_line)
     assert data["status"] == "ok"
     assert data["calls"]["year"] == 1
-    assert data["calls"]["hourly"] == 2
+    # 2 from switch+refresh in steps 5-6, +1 from step 7's initial progressive /api/activity-matrix render;
+    # step 8's SSE refresh skips Tier 2 /api/activity-matrix so it stays 3.
+    assert data["calls"]["hourly"] == 3
     assert data["signalsCaptured"] > 0
     assert data.get("debounceVerified") is True
 
@@ -6728,6 +6730,10 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
       convFilterCount: createMockElement(),
       convTableBody: createMockElement(),
       projectFilter: createMockElement(),
+      hotFilesTableBody: createMockElement(),
+      projectCostChart: createMockElement(),
+      toolsChart: createMockElement(),
+      mcpServerChart: createMockElement(),
     };
     mockElements.syncText.textContent = 'Live Sync: SSE Active';
 
@@ -6749,6 +6755,19 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
       history: { pushState: () => {} }
     };
 
+    let ioCallback = null;
+    const ioObserved = [];
+    class MockIntersectionObserver {
+      constructor(cb) {
+        ioCallback = cb;
+      }
+      observe(el) {
+        ioObserved.push(el);
+      }
+      disconnect() {}
+    }
+    global.IntersectionObserver = MockIntersectionObserver;
+
     let eventSourceCount = 0;
     const sseListeners = {};
     class MockEventSource {
@@ -6768,10 +6787,14 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
     };
 
     let deferNextFetch = false;
+    let deferProjects = false;
+    let pendingProjectsResolvers = [];
+    let pendingByUrl = {};
     let pendingResolvers = [];
     let failTools500 = false;
     let failSummary500 = false;
     let streakVal = 2;
+    let hotFilesName = 'alpha.py';
     const fetchUrls = [];
 
     function makeResponseForUrl(u) {
@@ -6835,18 +6858,39 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
       if (u.includes('/api/cost-by-project')) {
         return { json: async () => ({ total_cost: 1.25, projects: [] }) };
       }
-      if (u.includes('/api/timeline') || u.includes('/api/mcp') || u.includes('/api/hot-files') || u.includes('/api/quota-resets')) {
+      if (u.includes('/api/hot-files')) {
+        return {
+          json: async () => ([
+            { name: hotFilesName, path: `/repo/${hotFilesName}`, type: '.py', touches: 5, views: 3, edits: 2, sessions: 1, is_dir: false }
+          ])
+        };
+      }
+      if (u.includes('/api/timeline') || u.includes('/api/mcp') || u.includes('/api/quota-resets')) {
         return { json: async () => [] };
       }
       return { json: async () => ({}) };
     }
 
+    let customFetchHandler = null;
     const mockFetch = (url, opts) => {
       const u = String(url || '');
       fetchUrls.push(u);
+      if (customFetchHandler) {
+        const customRes = customFetchHandler(u, opts);
+        if (customRes !== undefined) return customRes;
+      }
+      if (deferProjects && u.includes('/api/projects')) {
+        return new Promise((resolve) => {
+          pendingProjectsResolvers.push(() => resolve(makeResponseForUrl(u)));
+        });
+      }
       if (deferNextFetch && !u.includes('/api/projects')) {
         return new Promise((resolve) => {
-          pendingResolvers.push(() => resolve(makeResponseForUrl(u)));
+          const resolver = () => resolve(makeResponseForUrl(u));
+          pendingResolvers.push(resolver);
+          const key = u.split('?')[0];
+          if (!pendingByUrl[key]) pendingByUrl[key] = [];
+          pendingByUrl[key].push(resolver);
         });
       }
       return Promise.resolve(makeResponseForUrl(u));
@@ -6859,6 +6903,11 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
         fetchJson,
         fetchDashboardData,
         initLiveSyncSSE,
+        handleProjectChange: window.handleProjectChange,
+        refreshTier2Endpoint: typeof refreshTier2Endpoint === 'function' ? refreshTier2Endpoint : null,
+        initTier2VisibilityObserver: typeof initTier2VisibilityObserver === 'function' ? initTier2VisibilityObserver : null,
+        getVisibleTier2Keys: () => (typeof visibleTier2Keys !== 'undefined' ? Array.from(visibleTier2Keys) : []),
+        getStaleTier2Keys: () => (typeof staleTier2Keys !== 'undefined' ? Array.from(staleTier2Keys) : []),
         getAbortController: () => dashboardAbortController,
         getIsInFlight: () => isDashboardFetchInFlight,
         getPendingSse: () => pendingSseRefresh
@@ -6881,13 +6930,34 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
         throw new Error(`Expected upsertChart to return null when Chart is undefined, got ${chartRes}`);
       }
 
-      // 2. SSE coalescing: in-flight fetch is NOT aborted and queues a single follow-up refresh
+      // 2. SSE coalescing + progressive render + tiered SSE refresh (9 initial + 4 Tier 1 = 13)
       deferNextFetch = true;
+      pendingByUrl = {};
+      fetchUrls.length = 0;
       const pInitial = api.fetchDashboardData();
       const ctrl1 = api.getAbortController();
       if (!ctrl1 || ctrl1.signal.aborted) throw new Error('Expected active AbortController for initial fetch');
       if (!api.getIsInFlight()) throw new Error('Expected isDashboardFetchInFlight === true while pending');
       if (fetchUrls.length !== 9) throw new Error(`Expected 9 initial fetches, got ${fetchUrls.length}`);
+      const initConvUrl = fetchUrls.find(u => u.includes('/api/conversations'));
+      if (!initConvUrl || !initConvUrl.includes('include_subagents=0')) {
+        throw new Error(`Expected initial /api/conversations to include include_subagents=0, got ${initConvUrl}`);
+      }
+
+      // Progressive render: resolve conversations and activity-matrix while /api/summary stays pending
+      streakVal = 5;
+      (pendingByUrl['/api/conversations'] || []).splice(0).forEach(r => r());
+      (pendingByUrl['/api/activity-matrix'] || []).splice(0).forEach(r => r());
+      await flush();
+      if (mockElements.convTableBody.children.length !== 1) {
+        throw new Error(`Expected #convTableBody painted before /api/summary resolved, got ${mockElements.convTableBody.children.length}`);
+      }
+      if (mockElements.streakCurrent.textContent !== '5 days') {
+        throw new Error(`Expected #streakCurrent painted before /api/summary resolved, got ${mockElements.streakCurrent.textContent}`);
+      }
+      if (mockElements.kpiConvs.textContent === '3') {
+        throw new Error('Expected /api/summary KPIs still unpainted while /api/summary is pending');
+      }
 
       await api.fetchDashboardData({ source: 'sse' });
       await api.fetchDashboardData({ source: 'sse' });
@@ -6895,18 +6965,84 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
       if (fetchUrls.length !== 9) throw new Error(`Coalesced SSE must not start concurrent fetches while in-flight, got ${fetchUrls.length}`);
       if (!api.getPendingSse()) throw new Error('Expected pendingSseRefresh === true');
 
-      // Resolve initial 9 fetches -> triggers exactly one coalesced follow-up refresh (9 more fetches)
+      // Resolve remaining initial fetches -> triggers exactly one coalesced Tier 1 follow-up refresh (4 more fetches -> 13 total)
       deferNextFetch = false;
-      const batch1 = pendingResolvers.splice(0, pendingResolvers.length);
-      batch1.forEach(r => r());
+      streakVal = 2;
+      pendingResolvers.splice(0, pendingResolvers.length).forEach(r => r());
       await pInitial;
       await flush();
 
-      if (fetchUrls.length !== 18) {
-        throw new Error(`Expected exactly 18 total fetches after 1 coalesced SSE follow-up, got ${fetchUrls.length}`);
+      if (fetchUrls.length !== 13) {
+        throw new Error(`Expected exactly 13 total fetches (9 initial + 4 Tier 1 SSE follow-up), got ${fetchUrls.length}: ${JSON.stringify(fetchUrls)}`);
       }
       if (api.getIsInFlight() || api.getPendingSse()) {
         throw new Error('Expected in-flight and pending SSE flags cleared after coalesced follow-up settled');
+      }
+
+      // 2b. IntersectionObserver reveals stale Tier 2 anchor -> triggers 1 targeted fetch, hiding removes it
+      if (!api.initTier2VisibilityObserver) {
+        throw new Error('Expected initTier2VisibilityObserver to be defined');
+      }
+      api.initTier2VisibilityObserver();
+      if (typeof ioCallback !== 'function') {
+        throw new Error('Expected IntersectionObserver callback to be registered');
+      }
+      const beforeIoFetches = fetchUrls.length;
+      hotFilesName = 'revealed.py';
+      ioCallback([{ target: mockElements.hotFilesTableBody, isIntersecting: true }]);
+      await flush();
+      if (fetchUrls.length !== beforeIoFetches + 1 || !fetchUrls[fetchUrls.length - 1].includes('/api/hot-files')) {
+        throw new Error(`Expected 1 targeted /api/hot-files fetch on reveal, got ${JSON.stringify(fetchUrls.slice(beforeIoFetches))}`);
+      }
+      if (!api.getVisibleTier2Keys().includes('hotFiles')) {
+        throw new Error(`Expected hotFiles in visibleTier2Keys, got ${JSON.stringify(api.getVisibleTier2Keys())}`);
+      }
+      ioCallback([{ target: mockElements.hotFilesTableBody, isIntersecting: false }]);
+      if (api.getVisibleTier2Keys().includes('hotFiles')) {
+        throw new Error(`Expected hotFiles removed from visibleTier2Keys when not intersecting, got ${JSON.stringify(api.getVisibleTier2Keys())}`);
+      }
+      const beforeHiddenSseFetches = fetchUrls.length;
+      await api.fetchDashboardData({ source: 'sse' });
+      await flush();
+      if (fetchUrls.length !== beforeHiddenSseFetches + 4) {
+        throw new Error(`Expected subsequent SSE refresh to skip hidden Tier 2 anchor (4 fetches), got ${fetchUrls.length - beforeHiddenSseFetches}`);
+      }
+
+      // 2c. Stale refreshTier2Endpoint response from prior project is discarded after handleProjectChange()
+      if (!api.refreshTier2Endpoint) {
+        throw new Error('Expected refreshTier2Endpoint to be defined');
+      }
+      let resolveStaleHotFiles = null;
+      const beforeStaleTest = mockElements.hotFilesTableBody.children.length;
+      customFetchHandler = (u) => {
+        if (u.includes('/api/hot-files') && !u.includes('project=proj-b')) {
+          return new Promise((resolve) => {
+            resolveStaleHotFiles = () => resolve({
+              ok: true,
+              status: 200,
+              json: async () => ([{ name: 'STALE_OLD_PROJECT.py', path: '/old/STALE_OLD_PROJECT.py', type: '.py', touches: 99, views: 1, edits: 1, sessions: 1, is_dir: false }])
+            });
+          });
+        }
+        return undefined;
+      };
+      const stalePromise = api.refreshTier2Endpoint('hotFiles');
+      hotFilesName = 'new_project.py';
+      api.handleProjectChange('proj-b', false);
+      await flush();
+      if (!resolveStaleHotFiles) {
+        throw new Error('Expected stale /api/hot-files request to be captured');
+      }
+      resolveStaleHotFiles();
+      await stalePromise;
+      await flush();
+      customFetchHandler = null;
+      const renderedHtml = mockElements.hotFilesTableBody.children.map(c => c.innerHTML).join('');
+      if (renderedHtml.includes('STALE_OLD_PROJECT.py')) {
+        throw new Error('Stale refreshTier2Endpoint response from prior project must be discarded');
+      }
+      if (!renderedHtml.includes('new_project.py') && beforeStaleTest >= 0) {
+        throw new Error(`Expected new_project.py rendered after project switch, got: ${renderedHtml}`);
       }
 
       // 3. User-initiated fetch DOES abort prior in-flight controller
@@ -6966,24 +7102,36 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
       await api.fetchDashboardData();
       omitSyncText = false;
 
-      // 6. DOMContentLoaded starts initLiveSyncSSE() only after fetchDashboardData() settles
+      // 6. DOMContentLoaded runs /api/projects concurrently without blocking fetchDashboardData,
+      // and starts initLiveSyncSSE() strictly after fetchDashboardData() settles
       if (typeof docListeners['DOMContentLoaded'] !== 'function') {
         throw new Error('Expected DOMContentLoaded listener registered');
       }
       eventSourceCount = 0;
+      deferProjects = true;
       deferNextFetch = true;
+      fetchUrls.length = 0;
       const domP = docListeners['DOMContentLoaded']();
       await flush();
+      if (!fetchUrls.some(u => u.includes('/api/projects'))) {
+        throw new Error('Expected DOMContentLoaded to launch /api/projects');
+      }
+      if (!fetchUrls.some(u => u.includes('/api/summary'))) {
+        throw new Error('Expected fetchDashboardData to start concurrently without waiting for /api/projects');
+      }
       if (eventSourceCount !== 0) {
         throw new Error(`Expected initLiveSyncSSE NOT started before initial fetch settles, got count=${eventSourceCount}`);
       }
       deferNextFetch = false;
       pendingResolvers.splice(0, pendingResolvers.length).forEach(r => r());
-      await domP;
       await flush();
       if (eventSourceCount !== 1) {
-        throw new Error(`Expected initLiveSyncSSE started once after initial fetch settles, got count=${eventSourceCount}`);
+        throw new Error(`Expected initLiveSyncSSE started once after initial fetch settles (even while /api/projects is pending), got count=${eventSourceCount}`);
       }
+      deferProjects = false;
+      pendingProjectsResolvers.splice(0, pendingProjectsResolvers.length).forEach(r => r());
+      await domP;
+      await flush();
 
       console.error = origConsoleError;
       console.log(JSON.stringify({ status: 'ok', totalFetches: fetchUrls.length, eventSourceCount }));
@@ -7003,6 +7151,292 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
     data = json.loads(res.stdout.strip().splitlines()[-1])
     assert data["status"] == "ok"
     assert data["eventSourceCount"] == 1
+
+
+def test_dashboard_frontend_lazy_subagent_expand_and_search():
+    """Verifies lazy subagent search/model filtering, single-flight expand, cache preservation, error retry guard, and deferred Chart init."""
+    node_script = """
+    const fs = require('fs');
+    const code = fs.readFileSync('src/context_monitor/dashboard/static/script.js', 'utf8');
+
+    function createMockElement(id = '') {
+      let _html = '';
+      const classes = new Set();
+      return {
+        id,
+        className: '',
+        textContent: '',
+        title: '',
+        value: '',
+        style: {},
+        children: [],
+        getContext: () => ({}),
+        get innerHTML() { return _html; },
+        set innerHTML(val) {
+          _html = String(val);
+          if (_html === '') this.children = [];
+        },
+        appendChild(child) { this.children.push(child); },
+        addEventListener: () => {},
+        classList: {
+          add(cls) { classes.add(cls); },
+          remove(cls) { classes.delete(cls); },
+          contains(cls) { return classes.has(cls); }
+        }
+      };
+    }
+
+    const elements = {
+      convSearch: createMockElement('convSearch'),
+      convModelFilter: createMockElement('convModelFilter'),
+      convFilterCount: createMockElement('convFilterCount'),
+      convTableBody: createMockElement('convTableBody'),
+    };
+    const mockDocument = {
+      getElementById: (id) => elements[id] || null,
+      createElement: () => createMockElement(),
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    };
+    const mockWindow = {
+      location: { search: '' },
+      addEventListener: () => {},
+      history: { pushState: () => {} }
+    };
+
+    let subagentFetchCount = 0;
+    let subagentFetchUrls = [];
+    let shouldFailSubagents = false;
+    let pendingSubagentResolve = null;
+
+    const mockFetch = (url) => {
+      const u = String(url || '');
+      if (u.includes('/subagents')) {
+        subagentFetchCount++;
+        subagentFetchUrls.push(u);
+        if (shouldFailSubagents) {
+          return Promise.resolve({
+            ok: false,
+            status: 500,
+            json: async () => { throw new Error('HTTP 500'); }
+          });
+        }
+        return new Promise((resolve) => {
+          pendingSubagentResolve = () => resolve({
+            ok: true,
+            status: 200,
+            json: async () => ([
+              {
+                id: 'sub-a',
+                title: 'Auth Migrator',
+                subagent_role: 'Worker',
+                depth: 1,
+                model_name: 'Claude Sonnet 4',
+                models_used: 'Claude Sonnet 4',
+                total_steps: 4,
+                tokens: 12000,
+                billed_cost: 0.40
+              },
+              {
+                id: 'sub-b',
+                title: 'DTO Migrator',
+                subagent_role: 'Worker',
+                depth: 1,
+                model_name: 'Claude Sonnet 4',
+                models_used: 'Claude Sonnet 4',
+                total_steps: 6,
+                tokens: 18000,
+                billed_cost: 0.60
+              }
+            ])
+          });
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+    };
+
+    const origConsoleError = console.error;
+    console.error = () => {};
+
+    // Evaluate with Chart === undefined to test deferred Chart initialization
+    const fn = new Function('window', 'document', 'lucide', 'fetch', `
+      ${code}
+      return {
+        renderConversations,
+        filterConversations,
+        toggleSubagents: window.toggleSubagents,
+        retryConversationSubagents: window.retryConversationSubagents,
+        ensureChartInitialized: typeof ensureChartInitialized === 'function' ? ensureChartInitialized : null,
+        upsertChart,
+        getAllConversations: () => allConversations,
+        getLoadedCache: () => (typeof loadedSubagentsCache !== 'undefined' ? loadedSubagentsCache : null)
+      };
+    `);
+
+    const api = fn(mockWindow, mockDocument, { createIcons: () => {} }, mockFetch);
+
+    async function flush() {
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve();
+      }
+      await new Promise(r => setTimeout(r, 10));
+    }
+
+    async function runTests() {
+      // 1. Subagent model filter, search auto-expand, single-flight lazy fetch, and cache preservation
+      const makeSummaryRoot = () => ({
+        id: 'root-lazy',
+        title: 'Main Campaign',
+        created_at: '2026-11-20 10:00',
+        updated_at: '2026-11-20 10:30',
+        model_name: 'Gemini 4 Carbon (Medium)',
+        models_used: 'Gemini 4 Carbon (Medium)',
+        total_steps: 10,
+        fleet_steps: 20,
+        tokens: 50000,
+        fleet_tokens: 80000,
+        billed_cost: 1.00,
+        fleet_cost: 2.00,
+        subagent_count: 2,
+        subagents: [],
+        subagents_loaded: false,
+        subagent_models: ['Claude Sonnet 4'],
+        subagent_search_index: 'auth migrator | dto migrator | worker | claude sonnet 4 | anthropic'
+      });
+
+      api.renderConversations([makeSummaryRoot()]);
+      if (!elements.convModelFilter.innerHTML.includes('Claude Sonnet 4')) {
+        throw new Error(`Expected #convModelFilter to include subagent model Claude Sonnet 4, got: ${elements.convModelFilter.innerHTML}`);
+      }
+
+      // Search matches subagent_search_index -> auto-expands and shows loading row while single-flight fetch is pending
+      elements.convSearch.value = 'DTO Migrator';
+      api.filterConversations();
+      api.filterConversations(); // second render while in-flight must NOT fire a duplicate request
+      if (subagentFetchCount !== 1) {
+        throw new Error(`Expected exactly 1 single-flight subagent fetch, got ${subagentFetchCount}`);
+      }
+      if (!subagentFetchUrls[0].includes('/api/conversations/root-lazy/subagents')) {
+        throw new Error(`Unexpected subagent URL: ${subagentFetchUrls[0]}`);
+      }
+      const loadingHtml = elements.convTableBody.children.map(c => c.innerHTML).join('');
+      if (!loadingHtml.toLowerCase().includes('loading')) {
+        throw new Error(`Expected loading row while subagents fetch is pending, got: ${loadingHtml}`);
+      }
+
+      pendingSubagentResolve();
+      await flush();
+
+      const expandedHtml = elements.convTableBody.children.map(c => c.innerHTML).join('');
+      if (!expandedHtml.includes('Auth Migrator') || !expandedHtml.includes('DTO Migrator')) {
+        throw new Error(`Expected loaded child subagent rows rendered, got: ${expandedHtml}`);
+      }
+
+      // SSE renderConversations with unchanged signature preserves cached subagents without re-fetching
+      api.renderConversations([makeSummaryRoot()]);
+      await flush();
+      if (subagentFetchCount !== 1) {
+        throw new Error(`Expected cache hit with 0 extra fetches on unchanged SSE update, got ${subagentFetchCount}`);
+      }
+      const afterSseHtml = elements.convTableBody.children.map(c => c.innerHTML).join('');
+      if (!afterSseHtml.includes('DTO Migrator')) {
+        throw new Error(`Expected cached subagents preserved after SSE update, got: ${afterSseHtml}`);
+      }
+
+      // 2. Error non-looping guard and window.retryConversationSubagents
+      subagentFetchCount = 0;
+      subagentFetchUrls = [];
+      shouldFailSubagents = true;
+      const errRoot = {
+        id: 'root-err',
+        title: 'Failing Campaign',
+        total_steps: 5,
+        fleet_steps: 8,
+        tokens: 10000,
+        fleet_tokens: 15000,
+        billed_cost: 0.50,
+        fleet_cost: 0.90,
+        subagent_count: 1,
+        subagents: [],
+        subagents_loaded: false,
+        subagent_models: [],
+        subagent_search_index: 'broken worker'
+      };
+      elements.convSearch.value = '';
+      api.renderConversations([errRoot]);
+      api.toggleSubagents('root-err');
+      await flush();
+      if (subagentFetchCount !== 1) {
+        throw new Error(`Expected 1 fetch on initial expand failure, got ${subagentFetchCount}`);
+      }
+      const errHtml = elements.convTableBody.children.map(c => c.innerHTML).join('');
+      if (!errHtml.includes('retryConversationSubagents')) {
+        throw new Error(`Expected retry button calling retryConversationSubagents, got: ${errHtml}`);
+      }
+      // Re-rendering must NOT loop fetches
+      api.filterConversations();
+      await flush();
+      if (subagentFetchCount !== 1) {
+        throw new Error(`Expected no retry loop on re-render after error, got ${subagentFetchCount}`);
+      }
+
+      // Explicit retry clears error flag and refetches cleanly
+      shouldFailSubagents = false;
+      if (typeof api.retryConversationSubagents !== 'function') {
+        throw new Error('Expected window.retryConversationSubagents to be defined');
+      }
+      api.retryConversationSubagents('root-err');
+      await flush();
+      if (subagentFetchCount !== 2) {
+        throw new Error(`Expected retryConversationSubagents to trigger refetch (count=2), got ${subagentFetchCount}`);
+      }
+      pendingSubagentResolve();
+      await flush();
+
+      // 3. Deferred Chart initialization: Chart was undefined at eval time; assigning now must disable animations and register plugin once
+      if (typeof api.ensureChartInitialized !== 'function') {
+        throw new Error('Expected ensureChartInitialized to be defined');
+      }
+      const registeredPlugins = [];
+      function MockChart(ctx, cfg) {
+        this.config = cfg;
+        this.data = cfg.data;
+        this.options = cfg.options;
+        this.update = () => {};
+        this.destroy = () => {};
+      }
+      MockChart.defaults = {};
+      MockChart.register = (p) => { registeredPlugins.push(p && p.id); };
+      global.Chart = MockChart;
+
+      api.ensureChartInitialized();
+      api.upsertChart(null, createMockElement('c'), { type: 'bar', data: { labels: [], datasets: [] } });
+      if (MockChart.defaults.animation !== false || MockChart.defaults.animations !== false) {
+        throw new Error(`Expected Chart.defaults animations disabled, got ${JSON.stringify(MockChart.defaults)}`);
+      }
+      const qCount = registeredPlugins.filter(id => id === 'quotaResetLines').length;
+      if (qCount !== 1) {
+        throw new Error(`Expected quotaResetLinesPlugin registered exactly once, got ${JSON.stringify(registeredPlugins)}`);
+      }
+      delete global.Chart;
+
+      console.error = origConsoleError;
+      console.log(JSON.stringify({ status: 'ok', registeredPlugins }));
+    }
+
+    runTests().catch(err => {
+      console.error = origConsoleError;
+      console.error(err);
+      process.exit(1);
+    });
+    """
+
+    res = subprocess.run(
+        ["node", "-e", node_script], capture_output=True, text=True, cwd=Path.cwd()
+    )
+    assert res.returncode == 0, f"Node script failed: {res.stderr}\nstdout: {res.stdout}"
+    data = json.loads(res.stdout.strip().splitlines()[-1])
+    assert data["status"] == "ok"
 
 
 def test_query_quota_resets_timezone_and_scope(tmp_path: Path):
@@ -9380,6 +9814,1432 @@ def test_timeline_per_cycle_and_per_bucket_quota_pct(tmp_path: Path):
     assert out["only3p"] == "50.00% of 3P weekly quota"
     assert out["seg3p"] == "20.00% 3P wk quota"
     assert out["segGem"] == "10.00% wk quota"
+
+
+def test_dashboard_read_queries_do_not_block_on_live_quota_sync(tmp_path: Path, monkeypatch):
+    """Dashboard read paths must use cached SQLite quota_state without triggering live RPC sync."""
+    import sqlite3
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("must not sync live quota on read path")
+
+    monkeypatch.setattr(api_routes, "sync_and_get_quota_state", _boom)
+
+    db_file = tmp_path / "cached_reads.db"
+    init_db(db_file)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_db_connection(db_file) as conn:
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.72,
+                    "reset_time": "2026-10-21T02:27:22Z",
+                    "calibrated_capacity": 800.0,
+                    "fetched_at": now_iso,
+                },
+                {
+                    "bucket_id": "gemini-5h",
+                    "group_name": "Gemini Models",
+                    "window": "5h",
+                    "remaining_fraction": 0.88,
+                    "reset_time": "2026-10-14T18:00:00Z",
+                    "calibrated_capacity": 240.0,
+                    "fetched_at": now_iso,
+                },
+            ],
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                root_id, depth
+            ) VALUES (
+                'conv-cached-1', 'Cached Read Conv', 'proj-a', 'Gemini 3.8 Flash (High)',
+                ?, ?, 1, 1000, 8.0, 800, 200, 'conv-cached-1', 0
+            )
+            """,
+            (now_iso, now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, phase, category, activity,
+                tool_or_source, model_name, est_tokens, detail, created_at,
+                billed_cost, billed_input_tokens, billed_output_tokens
+            ) VALUES (
+                'conv-cached-1', 0, 'coding', 'code', 'edit', 'write_file',
+                'Gemini 3.8 Flash (High)', 1000, '', ?, 8.0, 800, 200
+            )
+            """,
+            (now_iso,),
+        )
+        conn.commit()
+
+        q_data = api_routes.query_quota_data(conn, allow_live_sync=False)
+        assert q_data["gemini-weekly"]["calibrated_capacity"] == 800.0
+        q_none = api_routes.query_quota_data(None, allow_live_sync=False)
+        assert "gemini-weekly" in q_none
+
+        summary = api_routes.query_summary_data(conn)
+        assert summary["quota"]["gemini-weekly"]["calibrated_capacity"] == 800.0
+
+        convs = api_routes.query_conversations_list(conn)
+        assert len(convs) == 1
+        assert convs[0]["weekly_quota_pct"] == 1.0
+
+        details = api_routes.query_session_details(conn, "conv-cached-1")
+        assert details is not None
+        assert details["weekly_quota_pct"] == 1.0
+
+    # Legacy DB without quota_state table must also succeed cleanly
+    legacy_db = tmp_path / "no_quota_table.db"
+    init_db(legacy_db)
+    conn_legacy = sqlite3.connect(legacy_db)
+    conn_legacy.row_factory = sqlite3.Row
+    try:
+        conn_legacy.execute("DROP TABLE IF EXISTS quota_state")
+        conn_legacy.execute(
+            """
+            INSERT INTO conversations (id, title, project, model_name, created_at, updated_at, total_steps, total_tokens, root_id, depth)
+            VALUES ('legacy-conv', 'Legacy', 'proj', 'Gemini 3.8 Flash (High)', ?, ?, 1, 500, 'legacy-conv', 0)
+            """,
+            (now_iso, now_iso),
+        )
+        conn_legacy.execute(
+            """
+            INSERT INTO steps (conversation_id, step_index, phase, category, activity, tool_or_source, model_name, est_tokens, detail, created_at)
+            VALUES ('legacy-conv', 0, 'coding', 'code', 'edit', 'write_file', 'Gemini 3.8 Flash (High)', 500, '', ?)
+            """,
+            (now_iso,),
+        )
+        conn_legacy.commit()
+
+        assert api_routes._get_cached_quota_state(conn_legacy) == []
+        assert "gemini-weekly" in api_routes.query_quota_data(
+            conn_legacy, allow_live_sync=False
+        )
+        assert api_routes.query_summary_data(conn_legacy)["total_convs"] == 1
+        assert len(api_routes.query_conversations_list(conn_legacy)) == 1
+        assert api_routes.query_session_details(conn_legacy, "legacy-conv") is not None
+    finally:
+        conn_legacy.close()
+
+
+def test_trigger_background_quota_refresh_single_flight_and_broadcasts_sse(
+    tmp_path: Path, monkeypatch
+):
+    """Background quota refresh deduplicates concurrent calls, clears cache on change, and pushes SSE."""
+    from context_monitor.dashboard import sse_stream
+    import context_monitor.quota as quota_mod
+
+    db_file = tmp_path / "bg_quota.db"
+    init_db(db_file)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_db_connection(db_file) as conn:
+        upsert_quota_state(
+            conn,
+            [
+                {
+                    "bucket_id": "gemini-weekly",
+                    "group_name": "Gemini Models",
+                    "window": "weekly",
+                    "remaining_fraction": 0.80,
+                    "reset_time": "2026-10-21T02:27:22Z",
+                    "calibrated_capacity": 700.0,
+                    "fetched_at": now_iso,
+                }
+            ],
+        )
+
+    started = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+    clear_calls: list[int] = []
+
+    def _fake_sync(conn):
+        started.set()
+        release.wait(timeout=5)
+        rows = [
+            {
+                "bucket_id": "gemini-weekly",
+                "group_name": "Gemini Models",
+                "window": "weekly",
+                "remaining_fraction": 0.65,
+                "reset_time": "2026-10-21T02:27:22Z",
+                "calibrated_capacity": 750.0,
+                "fetched_at": now_iso,
+            }
+        ]
+        upsert_quota_state(conn, rows)
+        return rows
+
+    orig_clear = server.clear_api_cache
+
+    def _spy_clear():
+        clear_calls.append(1)
+        orig_clear()
+
+    client_q = sse_stream.queue.Queue(maxsize=10)
+    with sse_stream.SSE_LOCK:
+        sse_stream.SSE_CLIENTS.add(client_q)
+
+    monkeypatch.setattr(quota_mod, "sync_and_get_quota_state", _fake_sync)
+    monkeypatch.setattr(server, "clear_api_cache", _spy_clear)
+
+    try:
+        assert server.trigger_background_quota_refresh(db_file, force=True) is True
+        assert started.wait(timeout=2)
+        # Concurrent call while in flight must return False
+        assert server.trigger_background_quota_refresh(db_file, force=True) is False
+        release.set()
+
+        # Wait for SSE push
+        msg = client_q.get(timeout=5)
+        assert msg["event"] == "quota_update"
+        assert "quota" in msg["data"]
+        assert msg["data"]["quota"]["gemini-weekly"]["calibrated_capacity"] == 750.0
+
+        # Wait until _BG_QUOTA_INFLIGHT resets
+        deadline = threading.Event()
+        for _ in range(50):
+            with server._BG_QUOTA_LOCK:
+                if not server._BG_QUOTA_INFLIGHT:
+                    done.set()
+                    break
+            deadline.wait(0.05)
+        assert done.is_set()
+        assert len(clear_calls) >= 1
+
+        # Verify exception inside worker is caught and resets _BG_QUOTA_INFLIGHT = False
+        err_started = threading.Event()
+
+        def _failing_sync(conn):
+            err_started.set()
+            raise RuntimeError("boom in background sync")
+
+        monkeypatch.setattr(quota_mod, "sync_and_get_quota_state", _failing_sync)
+        assert server.trigger_background_quota_refresh(db_file, force=True) is True
+        assert err_started.wait(timeout=2)
+        reset_ok = False
+        for _ in range(50):
+            with server._BG_QUOTA_LOCK:
+                if not server._BG_QUOTA_INFLIGHT:
+                    reset_ok = True
+                    break
+            deadline.wait(0.05)
+        assert reset_ok is True
+    finally:
+        release.set()
+        with sse_stream.SSE_LOCK:
+            sse_stream.SSE_CLIENTS.discard(client_q)
+
+
+def test_clear_api_cache_invalidates_weekly_cycle_cache(monkeypatch):
+    """server.clear_api_cache() must invalidate quota.invalidate_weekly_cycle_cache."""
+    import context_monitor.quota as quota_mod
+
+    called = []
+    monkeypatch.setattr(
+        quota_mod, "invalidate_weekly_cycle_cache", lambda: called.append(True)
+    )
+    server.clear_api_cache()
+    assert len(called) == 1
+
+
+def test_build_static_bundle_syncs_quota_before_summary(tmp_path: Path, monkeypatch):
+    """build_static_bundle must call query_quota_data (live sync) before query_summary_data."""
+    db_file = tmp_path / "bundle_order.db"
+    init_db(db_file)
+    call_order: list[tuple[str, bool | None]] = []
+
+    orig_qqd = api_routes.query_quota_data
+    orig_qsd = api_routes.query_summary_data
+
+    def _spy_qqd(conn, model_name=None, billed_cost=0.0, *, allow_live_sync=True):
+        call_order.append(("quota", allow_live_sync))
+        return orig_qqd(
+            conn,
+            model_name=model_name,
+            billed_cost=billed_cost,
+            allow_live_sync=allow_live_sync,
+        )
+
+    def _spy_qsd(conn, tz=None, project=None, *, sync_quota=False):
+        call_order.append(("summary", sync_quota))
+        return orig_qsd(conn, tz=tz, project=project, sync_quota=sync_quota)
+
+    monkeypatch.setattr(api_routes, "query_quota_data", _spy_qqd)
+    monkeypatch.setattr(api_routes, "query_summary_data", _spy_qsd)
+    monkeypatch.setattr(
+        "context_monitor.quota.discover_language_server_credentials",
+        lambda *args, **kwargs: (None, None),
+    )
+
+    with get_db_connection(db_file) as conn:
+        bundle = server.build_static_bundle(conn)
+
+    assert "summary" in bundle
+    assert "quota" in bundle
+    assert call_order[0] == ("quota", True)
+    summary_idx = next(i for i, item in enumerate(call_order) if item[0] == "summary")
+    assert summary_idx > 0
+
+
+def test_http_conversation_subagents_route_and_include_subagents_param(tmp_path: Path):
+    """Verifies /api/conversations?include_subagents=0 and /api/conversations/<root_id>/subagents routes."""
+    import urllib.error
+
+    db_file = tmp_path / "test_http_lazy_subagents.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                active_agent_seconds, active_pairing_seconds
+            ) VALUES
+            ('http-root-1', 'HTTP Root Session', 'proj-http', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T10:00:00Z', '2026-10-14T10:30:00Z',
+             5, 10000, 1.50, 8000, 2000,
+             NULL, 'http-root-1', 0, NULL, NULL, NULL, 100.0, 50.0),
+            ('http-sub-1', 'HTTP Subagent Worker', 'proj-http', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T10:05:00Z', '2026-10-14T10:20:00Z',
+             3, 5000, 0.75, 4000, 1000,
+             'http-root-1', 'http-root-1', 1, 'Worker', 'self', 2, 60.0, 0.0)
+            """
+        )
+        conn.commit()
+
+    with (
+        patch(
+            "context_monitor.dashboard.server.get_db_connection",
+            lambda *args, **kwargs: get_db_connection(db_file),
+        ),
+        patch(
+            "context_monitor.quota.discover_language_server_credentials",
+            return_value=(None, None),
+        ),
+    ):
+        httpd = server.DashboardServer(("127.0.0.1", 0), server.DashboardHTTPHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            # 1. Compact root rows when include_subagents=0
+            with urllib.request.urlopen(
+                f"{base_url}/api/conversations?view=hierarchy&include_subagents=0",
+                timeout=5,
+            ) as resp:
+                assert resp.status == 200
+                rows = json.loads(resp.read().decode("utf-8"))
+                assert len(rows) == 1
+                root = rows[0]
+                assert root["id"] == "http-root-1"
+                assert root["subagents"] == []
+                assert root["subagents_loaded"] is False
+                assert root["subagent_count"] == 1
+
+            # 2. Lazy subagents endpoint returns HTTP 200 with descendant list
+            with urllib.request.urlopen(
+                f"{base_url}/api/conversations/http-root-1/subagents",
+                timeout=5,
+            ) as resp:
+                assert resp.status == 200
+                descs = json.loads(resp.read().decode("utf-8"))
+                assert isinstance(descs, list)
+                assert len(descs) == 1
+                assert descs[0]["id"] == "http-sub-1"
+
+            # 3. Nonexistent root_id returns HTTP 404
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(
+                    f"{base_url}/api/conversations/nonexistent-id/subagents",
+                    timeout=5,
+                )
+            assert exc_info.value.code == 404
+
+            # 4. /api/conversations/<root_id> still routes to query_session_details
+            with urllib.request.urlopen(
+                f"{base_url}/api/conversations/http-root-1",
+                timeout=5,
+            ) as resp:
+                assert resp.status == 200
+                details = json.loads(resp.read().decode("utf-8"))
+                assert "steps" in details
+                assert details["conversation"]["id"] == "http-root-1"
+        finally:
+            httpd.shutdown()
+            thread.join(timeout=2)
+
+
+def test_index_html_defers_non_critical_scripts_and_keeps_static_export_valid(
+    test_db: Path, tmp_path: Path
+):
+    """Verifies index.html preconnect hints, deferred scripts, sync Tailwind, and static export parity."""
+    index_path = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "context_monitor"
+        / "dashboard"
+        / "templates"
+        / "index.html"
+    )
+    template_html = index_path.read_text(encoding="utf-8")
+
+    # 1. Non-CORS preconnect hints for all three CDN origins (no crossorigin attribute).
+    for origin in (
+        "https://cdn.tailwindcss.com",
+        "https://cdn.jsdelivr.net",
+        "https://unpkg.com",
+    ):
+        matches = re.findall(
+            rf'<link\b[^>]*rel="preconnect"[^>]*href="{re.escape(origin)}"[^>]*>',
+            template_html,
+        )
+        assert matches, f"Missing preconnect link for {origin}"
+        assert all("crossorigin" not in tag.lower() for tag in matches), (
+            f"Preconnect for {origin} must omit crossorigin to match non-CORS <script> tags: {matches}"
+        )
+
+    # 2. Preconnect hints appear before CDN <script> tags.
+    tailwind_script_match = re.search(
+        r'<script\b[^>]*src="https://cdn\.tailwindcss\.com"[^>]*></script>',
+        template_html,
+    )
+    assert tailwind_script_match is not None
+    for origin in (
+        "https://cdn.tailwindcss.com",
+        "https://cdn.jsdelivr.net",
+        "https://unpkg.com",
+    ):
+        link_pos = template_html.index(f'<link rel="preconnect" href="{origin}">')
+        assert link_pos < tailwind_script_match.start()
+
+    # 3. Tailwind Play CDN remains synchronous (no defer/async) to prevent FOUC before tailwind.config.
+    tailwind_tag = tailwind_script_match.group(0)
+    assert not re.search(r"\b(?:defer|async)\b", tailwind_tag), tailwind_tag
+
+    # 4. Chart.js and Lucide CDN scripts have defer.
+    chart_match = re.search(
+        r'<script\b[^>]*src="https://cdn\.jsdelivr\.net/npm/chart\.js"[^>]*></script>',
+        template_html,
+    )
+    assert chart_match is not None
+    assert re.search(r"\bdefer\b", chart_match.group(0)), chart_match.group(0)
+
+    lucide_match = re.search(
+        r'<script\b[^>]*src="https://unpkg\.com/lucide@latest"[^>]*></script>',
+        template_html,
+    )
+    assert lucide_match is not None
+    assert re.search(r"\bdefer\b", lucide_match.group(0)), lucide_match.group(0)
+
+    # 5. Live script tag has defer.
+    assert '<script src="/static/script.js" defer></script>' in template_html
+
+    # 6. Static export remains valid with IS_STATIC_EXPORT = true, deferred CDNs, and ensureChartInitialized.
+    out_file = tmp_path / "out.html"
+    with (
+        patch(
+            "context_monitor.dashboard.server.init_db",
+            lambda: init_db(test_db),
+        ),
+        patch(
+            "context_monitor.dashboard.server.get_db_connection",
+            lambda *args, **kwargs: get_db_connection(test_db),
+        ),
+        patch(
+            "context_monitor.quota.discover_language_server_credentials",
+            return_value=(None, None),
+        ),
+    ):
+        server.export_standalone_html(out_file, include_conversations=True)
+
+    assert out_file.exists()
+    exported_html = out_file.read_text(encoding="utf-8")
+    assert "IS_STATIC_EXPORT = true" in exported_html
+    assert (
+        '<script src="https://cdn.jsdelivr.net/npm/chart.js" defer></script>'
+        in exported_html
+    )
+    assert '<script src="https://unpkg.com/lucide@latest" defer></script>' in exported_html
+    assert "function ensureChartInitialized" in exported_html
+
+
+def test_trigger_background_quota_refresh_none_and_per_db_cooldown(
+    tmp_path: Path, monkeypatch
+):
+    """trigger_background_quota_refresh rejects None, scopes cooldown per DB, resets on clear_api_cache, and resets inflight on Thread.start error."""
+    import context_monitor.quota as quota_mod
+
+    db_a = tmp_path / "quota_a.db"
+    db_b = tmp_path / "quota_b.db"
+    init_db(db_a)
+    init_db(db_b)
+
+    server.clear_api_cache()
+    with server._BG_QUOTA_LOCK:
+        server._BG_QUOTA_INFLIGHT = False
+
+    started_dbs: list[str] = []
+    done_event = threading.Event()
+
+    def _fake_sync(conn):
+        row = conn.execute("PRAGMA database_list;").fetchall()[0]
+        started_dbs.append(str(Path(row[2]).resolve()))
+        done_event.set()
+        return []
+
+    monkeypatch.setattr(quota_mod, "sync_and_get_quota_state", _fake_sync)
+    monkeypatch.setattr(
+        quota_mod,
+        "discover_language_server_credentials",
+        lambda *args, **kwargs: (None, None),
+    )
+
+    def _wait_idle():
+        pause = threading.Event()
+        for _ in range(100):
+            with server._BG_QUOTA_LOCK:
+                if not server._BG_QUOTA_INFLIGHT:
+                    return True
+            pause.wait(0.02)
+        return False
+
+    # 1. db_path=None returns False immediately without recording cooldown or blocking db_a
+    before_attempt = dict(server._BG_QUOTA_LAST_ATTEMPT)
+    assert server.trigger_background_quota_refresh(None, force=False) is False
+    assert server._BG_QUOTA_LAST_ATTEMPT == before_attempt
+    assert server.trigger_background_quota_refresh(db_a, force=False) is True
+    assert done_event.wait(timeout=2)
+    assert _wait_idle()
+
+    # 2. Within 15s cooldown: db_a suppressed, distinct db_b NOT suppressed
+    done_event.clear()
+    assert server.trigger_background_quota_refresh(db_a, force=False) is False
+    assert server.trigger_background_quota_refresh(db_b, force=False) is True
+    assert done_event.wait(timeout=2)
+    assert _wait_idle()
+
+    # 3. clear_api_cache() resets cooldown so db_a can refresh immediately with force=False
+    done_event.clear()
+    server.clear_api_cache()
+    assert server.trigger_background_quota_refresh(db_a, force=False) is True
+    assert done_event.wait(timeout=2)
+    assert _wait_idle()
+
+    # 4. If Thread.start raises RuntimeError, _BG_QUOTA_INFLIGHT resets to False
+    def _boom_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _boom_start)
+    server.clear_api_cache()
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        server.trigger_background_quota_refresh(db_a, force=True)
+    with server._BG_QUOTA_LOCK:
+        assert server._BG_QUOTA_INFLIGHT is False
+
+
+def test_get_cached_api_response_prevents_stale_writeback_on_concurrent_mutation(
+    tmp_path: Path,
+):
+    """Out-of-band DB writes or clear_api_cache() during compute_fn must prevent stale writeback."""
+    db_file = tmp_path / "cache_race.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (id, title, project, created_at, updated_at)
+            VALUES ('race-1', 'Initial Title', 'proj-race', '2026-10-14T10:00:00Z', '2026-10-14T10:00:00Z')
+            """
+        )
+        conn.commit()
+
+    server.clear_api_cache()
+
+    # Case A: out-of-band writer advances PRAGMA data_version while compute_fn is running
+    with get_db_connection(db_file) as conn:
+        def _compute_stale_with_oob_write():
+            with get_db_connection(db_file) as writer:
+                writer.execute(
+                    "UPDATE conversations SET title = 'Fresh Title' WHERE id = 'race-1'"
+                )
+                writer.commit()
+            return {"value": "stale"}
+
+        first = json.loads(
+            server.get_cached_api_response(
+                conn, "/api/test-race", _compute_stale_with_oob_write
+            ).decode("utf-8")
+        )
+        assert first == {"value": "stale"}
+
+        second = json.loads(
+            server.get_cached_api_response(
+                conn, "/api/test-race", lambda: {"value": "fresh"}
+            ).decode("utf-8")
+        )
+        assert second == {"value": "fresh"}
+
+    # Case B: clear_api_cache() runs mid-flight during compute_fn
+    server.clear_api_cache()
+    with get_db_connection(db_file) as conn:
+        def _compute_stale_with_clear():
+            server.clear_api_cache()
+            return {"value": "stale"}
+
+        first_b = json.loads(
+            server.get_cached_api_response(
+                conn, "/api/test-race-clear", _compute_stale_with_clear
+            ).decode("utf-8")
+        )
+        assert first_b == {"value": "stale"}
+
+        second_b = json.loads(
+            server.get_cached_api_response(
+                conn, "/api/test-race-clear", lambda: {"value": "fresh"}
+            ).decode("utf-8")
+        )
+        assert second_b == {"value": "fresh"}
+
+
+def test_http_conversation_routes_strict_segments_and_unquote(tmp_path: Path):
+    """Validates strict path segment counts and URL unquoting on /api/conversations/* routes."""
+    import urllib.error
+
+    db_file = tmp_path / "test_http_strict_routes.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                active_agent_seconds, active_pairing_seconds
+            ) VALUES
+            ('bar', 'Bar Root', 'proj-r', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T10:00:00Z', '2026-10-14T10:30:00Z',
+             5, 10000, 1.50, 8000, 2000,
+             NULL, 'bar', 0, NULL, NULL, NULL, 100.0, 50.0),
+            ('bar-sub', 'Bar Sub', 'proj-r', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T10:05:00Z', '2026-10-14T10:20:00Z',
+             3, 5000, 0.75, 4000, 1000,
+             'bar', 'bar', 1, 'Worker', 'self', 2, 60.0, 0.0),
+            ('conv with space', 'Space Root', 'proj-r', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T11:00:00Z', '2026-10-14T11:30:00Z',
+             5, 10000, 1.50, 8000, 2000,
+             NULL, 'conv with space', 0, NULL, NULL, NULL, 100.0, 50.0),
+            ('space-sub', 'Space Sub', 'proj-r', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T11:05:00Z', '2026-10-14T11:20:00Z',
+             3, 5000, 0.75, 4000, 1000,
+             'conv with space', 'conv with space', 1, 'Worker', 'self', 2, 60.0, 0.0)
+            """
+        )
+        conn.commit()
+
+    server.clear_api_cache()
+    with (
+        patch(
+            "context_monitor.dashboard.server.get_db_connection",
+            lambda *args, **kwargs: get_db_connection(db_file),
+        ),
+        patch(
+            "context_monitor.quota.discover_language_server_credentials",
+            return_value=(None, None),
+        ),
+    ):
+        httpd = server.DashboardServer(("127.0.0.1", 0), server.DashboardHTTPHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(
+                    f"{base_url}/api/conversations/foo/bar/subagents", timeout=5
+                )
+            assert exc_info.value.code == 404
+
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(
+                    f"{base_url}/api/conversations/subagents", timeout=5
+                )
+            assert exc_info.value.code == 400
+
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(
+                    f"{base_url}/api/conversations/foo/bar", timeout=5
+                )
+            assert exc_info.value.code == 404
+
+            with urllib.request.urlopen(
+                f"{base_url}/api/conversations/conv%20with%20space", timeout=5
+            ) as resp:
+                assert resp.status == 200
+                details = json.loads(resp.read().decode("utf-8"))
+                assert details["conversation"]["id"] == "conv with space"
+
+            with urllib.request.urlopen(
+                f"{base_url}/api/conversations/conv%20with%20space/subagents",
+                timeout=5,
+            ) as resp:
+                assert resp.status == 200
+                descs = json.loads(resp.read().decode("utf-8"))
+                assert len(descs) == 1
+                assert descs[0]["id"] == "space-sub"
+        finally:
+            httpd.shutdown()
+            thread.join(timeout=2)
+
+
+def test_static_export_fetch_shim_fragment_and_ok_flag(tmp_path: Path):
+    """Static export window.fetch shim must return ok/status, strip #fragments, and strictly route /api/conversations/*."""
+    db_file = tmp_path / "static_shim.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                active_agent_seconds, active_pairing_seconds
+            ) VALUES
+            ('root-1', 'Root 1', 'proj-s', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T10:00:00Z', '2026-10-14T10:30:00Z',
+             5, 10000, 1.50, 8000, 2000,
+             NULL, 'root-1', 0, NULL, NULL, NULL, 100.0, 50.0),
+            ('sub-1', 'Sub 1', 'proj-s', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T10:05:00Z', '2026-10-14T10:20:00Z',
+             3, 5000, 0.75, 4000, 1000,
+             'root-1', 'root-1', 1, 'Worker', 'self', 2, 60.0, 0.0)
+            """
+        )
+        conn.commit()
+
+    out_file = tmp_path / "static_shim.html"
+    with (
+        patch(
+            "context_monitor.dashboard.server.init_db",
+            lambda: init_db(db_file),
+        ),
+        patch(
+            "context_monitor.dashboard.server.get_db_connection",
+            lambda *args, **kwargs: get_db_connection(db_file),
+        ),
+        patch(
+            "context_monitor.quota.discover_language_server_credentials",
+            return_value=(None, None),
+        ),
+    ):
+        server.export_standalone_html(out_file, include_conversations=True)
+
+    html = out_file.read_text(encoding="utf-8")
+    embedded_match = re.search(
+        r"<script>(\s*const IS_STATIC_EXPORT = true;[\s\S]*?)</script>", html
+    )
+    assert embedded_match is not None
+    embedded_js = embedded_match.group(1)
+    embedded_js_json = json.dumps(embedded_js)
+
+    node_script = f"""
+    const window = {{}};
+    const evalEmbedded = new Function('window', {embedded_js_json} + '; return {{ STATIC_DATA, IS_STATIC_EXPORT }};');
+    const {{ STATIC_DATA }} = evalEmbedded(window);
+
+    (async () => {{
+      const sumRes = await window.fetch('/api/summary');
+      if (sumRes.ok !== true || sumRes.status !== 200) {{
+        throw new Error('Expected ok:true, status:200 for /api/summary, got ' + JSON.stringify({{ ok: sumRes.ok, status: sumRes.status }}));
+      }}
+
+      const subRes = await window.fetch('/api/conversations/root-1/subagents?tz=UTC#section');
+      const subData = await subRes.json();
+      if (subRes.ok !== true || subRes.status !== 200 || !Array.isArray(subData) || subData.length !== 1 || subData[0].id !== 'sub-1') {{
+        throw new Error('Unexpected subagents response: ' + JSON.stringify({{ ok: subRes.ok, status: subRes.status, subData }}));
+      }}
+
+      const missingIdRes = await window.fetch('/api/conversations/subagents');
+      if (missingIdRes.ok !== false || missingIdRes.status !== 400) {{
+        throw new Error('Expected ok:false, status:400 for /api/conversations/subagents, got ' + JSON.stringify({{ ok: missingIdRes.ok, status: missingIdRes.status }}));
+      }}
+
+      const extraSegRes = await window.fetch('/api/conversations/foo/bar/subagents');
+      if (extraSegRes.ok !== false || extraSegRes.status !== 404) {{
+        throw new Error('Expected ok:false, status:404 for /api/conversations/foo/bar/subagents, got ' + JSON.stringify({{ ok: extraSegRes.ok, status: extraSegRes.status }}));
+      }}
+
+      const convRes = await window.fetch('/api/conversations');
+      const convData = await convRes.json();
+      if (convRes.ok !== true || convRes.status !== 200 || convData.length !== STATIC_DATA.conversations.length) {{
+        throw new Error('Expected ok:true, status:200 with full list for /api/conversations');
+      }}
+
+      const qRes = await window.fetch('/api/quota-resets?scope=weekly#frag');
+      if (qRes.ok !== true || qRes.status !== 200) {{
+        throw new Error('Expected ok:true, status:200 for /api/quota-resets?scope=weekly#frag');
+      }}
+
+      console.log('OK');
+    }})().catch(err => {{
+      console.error(err);
+      process.exit(1);
+    }});
+    """
+
+    proc = subprocess.run(
+        ["node", "-e", node_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+
+def test_broadcast_sse_fallback_invalidates_weekly_cycle_cache(monkeypatch):
+    """If server.clear_api_cache raises in broadcast_sse, weekly cycle cache must still be invalidated."""
+    import context_monitor.quota as quota_mod
+    from context_monitor.dashboard import sse_stream
+
+    called = []
+    monkeypatch.setattr(sse_stream, "_CHANGE_CALLBACKS", [])
+    monkeypatch.setattr(
+        server,
+        "clear_api_cache",
+        lambda: (_ for _ in ()).throw(RuntimeError("clear failed")),
+    )
+    monkeypatch.setattr(
+        quota_mod, "invalidate_weekly_cycle_cache", lambda: called.append(True)
+    )
+    sse_stream.broadcast_sse("db_update", {})
+    assert len(called) == 1
+
+
+def test_standalone_library_entrypoints_sync_quota(tmp_path, monkeypatch):
+    """Standalone library helpers sync quota live; HTTP-facing query helpers default to cached reads."""
+    from context_monitor.dashboard import api_routes
+    from context_monitor.db import get_db_connection, init_db
+
+    db_file = tmp_path / "test_standalone_quota.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    try:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens
+            ) VALUES (
+                'conv-q1', 'Quota Test', 'proj-q', 'Gemini 3.8 Pro',
+                '2026-12-10T10:00:00Z', '2026-12-10T10:05:00Z',
+                1, 100, 0.01, 50, 50
+            )
+            """
+        )
+        conn.commit()
+
+        sync_calls = []
+
+        def fake_sync(c):
+            sync_calls.append(c)
+            return []
+
+        monkeypatch.setattr(api_routes, "sync_and_get_quota_state", fake_sync)
+
+        # HTTP-facing query helpers default to cached reads
+        api_routes.query_summary_data(conn)
+        assert len(sync_calls) == 0
+        api_routes.query_session_details(conn, "conv-q1")
+        assert len(sync_calls) == 0
+
+        # Standalone library entrypoints invoke live quota sync
+        api_routes.get_analytics_data(conn)
+        assert len(sync_calls) == 1
+        api_routes.get_conversation_details(conn, "conv-q1")
+        assert len(sync_calls) == 2
+    finally:
+        conn.close()
+
+
+def test_frontend_tier2_trailing_cooldown_stale_retry_and_tz_guard():
+    """Verifies Tier 2 trailing cooldown flush, deferred stale clear on failure, non-SSE gen guard, multi-anchor observer, and #tzLabel SSE guard."""
+    import subprocess
+
+    node_script = r"""
+    const assert = require('assert');
+    const fs = require('fs');
+    const code = fs.readFileSync('src/context_monitor/dashboard/static/script.js', 'utf8');
+
+    // Zero polling invariant: substring setInterval must never appear anywhere (even in comments)
+    assert.ok(!code.includes('setInterval'), 'script.js must never contain substring setInterval');
+
+    function createMockElement(id = '') {
+      let _html = '';
+      const classes = new Set();
+      const attrs = {};
+      const el = {
+        id,
+        textContent: '',
+        value: '',
+        title: '',
+        style: {},
+        className: '',
+        options: [],
+        children: [],
+        appendChild(child) { this.children.push(child); },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getContext: () => ({}),
+        closest: (sel) => sel === '.card' ? el._card || el : null,
+        setAttribute(k, v) { attrs[k] = String(v); },
+        getAttribute(k) { return attrs[k]; },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        get innerHTML() { return _html; },
+        set innerHTML(val) {
+          _html = val;
+          if (val === '') this.children = [];
+        },
+        classList: {
+          add(...c) { c.forEach(x => classes.add(x)); },
+          remove(...c) { c.forEach(x => classes.delete(x)); },
+          contains(c) { return classes.has(c); }
+        }
+      };
+      return el;
+    }
+
+    const cardProjectCost = createMockElement('card-project-cost');
+    const cardTopCost = createMockElement('card-top-cost');
+    const cardHotFiles = createMockElement('card-hot-files');
+    const cardTools = createMockElement('card-tools');
+    const cardMcpServer = createMockElement('card-mcp-server');
+    const cardMcpTools = createMockElement('card-mcp-tools');
+    const cardHeatmap = createMockElement('card-heatmap');
+
+    const mockElements = {
+      tzLabel: createMockElement('tzLabel'),
+      syncText: createMockElement('syncText'),
+      liveSyncBadge: createMockElement('liveSyncBadge'),
+      projectCostChart: createMockElement('projectCostChart'),
+      topCostDriversBody: createMockElement('topCostDriversBody'),
+      hotFilesTableBody: createMockElement('hotFilesTableBody'),
+      toolsChart: createMockElement('toolsChart'),
+      mcpServerChart: createMockElement('mcpServerChart'),
+      mcpToolsTableBody: createMockElement('mcpToolsTableBody'),
+      heatmapOpsCount: createMockElement('heatmapOpsCount'),
+      convSearch: createMockElement('convSearch'),
+      convModelFilter: createMockElement('convModelFilter'),
+      convFilterCount: createMockElement('convFilterCount'),
+      convTableBody: createMockElement('convTableBody'),
+      projectFilter: createMockElement('projectFilter'),
+    };
+    mockElements.projectCostChart._card = cardProjectCost;
+    mockElements.topCostDriversBody._card = cardTopCost;
+    mockElements.hotFilesTableBody._card = cardHotFiles;
+    mockElements.toolsChart._card = cardTools;
+    mockElements.mcpServerChart._card = cardMcpServer;
+    mockElements.mcpToolsTableBody._card = cardMcpTools;
+    mockElements.heatmapOpsCount._card = cardHeatmap;
+
+    const mockDocument = {
+      getElementById: (id) => mockElements[id] || createMockElement(id),
+      createElement: () => createMockElement(),
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    };
+    const mockWindow = {
+      location: { search: '', href: 'http://localhost:8765/', pathname: '/', hash: '' },
+      addEventListener: () => {},
+      history: { pushState: () => {} }
+    };
+
+    let ioCallback = null;
+    const ioObserved = [];
+    class MockIntersectionObserver {
+      constructor(cb) { ioCallback = cb; }
+      observe(el) { ioObserved.push(el); }
+      disconnect() {}
+    }
+
+    let fakeNow = 1000000;
+    const origDateNow = Date.now;
+    Date.now = () => fakeNow;
+
+    let timerIdSeq = 1;
+    const timers = new Map();
+    const fakeSetTimeout = (fn, delay) => {
+      const id = timerIdSeq++;
+      timers.set(id, { fn, delay, cancelled: false });
+      return id;
+    };
+    const fakeClearTimeout = (id) => {
+      const t = timers.get(id);
+      if (t) {
+        t.cancelled = true;
+        timers.delete(id);
+      }
+    };
+
+    const fetchCalls = [];
+    let fetchImpl = async (url) => ({ ok: true, status: 200, json: async () => [] });
+    const mockFetch = (url, opts) => {
+      fetchCalls.push({ url, opts });
+      return fetchImpl(url, opts);
+    };
+
+    const vm = require('vm');
+    const context = {
+      console,
+      URLSearchParams,
+      Intl,
+      Date,
+      Math,
+      JSON,
+      Map,
+      Set,
+      Array,
+      Object,
+      Promise,
+      AbortController,
+      document: mockDocument,
+      window: mockWindow,
+      fetch: mockFetch,
+      IntersectionObserver: MockIntersectionObserver,
+      setTimeout: fakeSetTimeout,
+      clearTimeout: fakeClearTimeout,
+      EventSource: function() { this.addEventListener = () => {}; this.close = () => {}; },
+    };
+    vm.createContext(context);
+    const exportSnippet = `
+      ;globalThis.__test = {
+        fetchDashboardData,
+        refreshTier2Endpoint,
+        initTier2VisibilityObserver,
+        handleProjectChange: window.handleProjectChange,
+        visibleTier2Keys,
+        staleTier2Keys,
+        lastTier2FetchAt,
+        getLastSummaryHasTz: () => lastSummaryHasTz,
+      };
+    `;
+    vm.runInContext(code + exportSnippet, context);
+    const api = context.__test;
+
+    (async () => {
+      api.initTier2VisibilityObserver();
+      assert.ok(ioObserved.includes(cardTopCost), 'observer must observe #topCostDriversBody card');
+      assert.ok(ioObserved.includes(cardMcpTools), 'observer must observe #mcpToolsTableBody card');
+
+      // 1. Multi-anchor observer: #topCostDriversBody alone marks costByProject visible;
+      //    #projectCostChart leaving does not evict costByProject while #topCostDriversBody stays intersecting.
+      ioCallback([{ target: cardTopCost, isIntersecting: true }]);
+      assert.ok(api.visibleTier2Keys.has('costByProject'), 'costByProject visible when topCostDriversBody intersects');
+      ioCallback([{ target: cardProjectCost, isIntersecting: true }]);
+      ioCallback([{ target: cardProjectCost, isIntersecting: false }]);
+      assert.ok(api.visibleTier2Keys.has('costByProject'), 'costByProject stays visible while topCostDriversBody intersects');
+      ioCallback([{ target: cardTopCost, isIntersecting: false }]);
+      assert.ok(!api.visibleTier2Keys.has('costByProject'), 'costByProject evicted when all anchors leave');
+
+      // 2. Trailing cooldown flush for visible hotFiles skipped during 15s SSE cooldown
+      ioCallback([{ target: cardHotFiles, isIntersecting: true }]);
+      api.lastTier2FetchAt.hotFiles = fakeNow; // just fetched
+      fetchCalls.length = 0;
+      fetchImpl = async (url) => {
+        if (url.includes('/api/summary')) return { ok: true, status: 200, json: async () => ({ timezone_label: 'America/New_York (EST)' }) };
+        if (url.includes('/api/activity-matrix')) return { ok: true, status: 200, json: async () => ({ timezone_abbr: 'UTC', grid: [] }) };
+        return { ok: true, status: 200, json: async () => [] };
+      };
+      fakeNow += 2000; // within 15s cooldown
+      await api.fetchDashboardData({ source: 'sse' });
+      assert.ok(!fetchCalls.some(c => c.url.startsWith('/api/hot-files')), 'hotFiles should be skipped during cooldown');
+      assert.ok(api.staleTier2Keys.has('hotFiles'), 'hotFiles must be marked stale');
+      const hotTimers = Array.from(timers.values()).filter(t => !t.cancelled);
+      assert.ok(hotTimers.length >= 1, 'trailing setTimeout must be scheduled for skipped visible Tier 2 card');
+
+      // Trigger trailing timer -> flushes /api/hot-files
+      fetchCalls.length = 0;
+      const [firedId, firedTimer] = Array.from(timers.entries()).find(([, t]) => !t.cancelled);
+      timers.delete(firedId);
+      firedTimer.fn();
+      await new Promise(r => setImmediate(r));
+      assert.ok(fetchCalls.some(c => c.url.startsWith('/api/hot-files')), 'trailing cooldown timer must flush /api/hot-files');
+
+      // Cancel trailing timer when non-SSE load fires first
+      api.lastTier2FetchAt.hotFiles = fakeNow;
+      fakeNow += 1000;
+      await api.fetchDashboardData({ source: 'sse' });
+      assert.ok(Array.from(timers.values()).some(t => !t.cancelled), 'trailing timer scheduled again');
+      await api.fetchDashboardData({ source: 'user' });
+      assert.strictEqual(Array.from(timers.values()).filter(t => !t.cancelled).length, 0, 'non-SSE load must cancel trailing cooldown timers');
+
+      // 3. Deferred stale clear: failed refreshTier2Endpoint('hotFiles') leaves key in staleTier2Keys
+      api.staleTier2Keys.add('hotFiles');
+      fetchImpl = async (url) => {
+        if (url.startsWith('/api/hot-files')) throw new Error('network boom');
+        return { ok: true, status: 200, json: async () => [] };
+      };
+      await api.refreshTier2Endpoint('hotFiles');
+      assert.ok(api.staleTier2Keys.has('hotFiles'), 'failed refreshTier2Endpoint must keep hotFiles in staleTier2Keys');
+
+      // 4. Concurrent SSE fetchDashboardData does NOT discard in-flight refreshTier2Endpoint for same project,
+      //    while handleProjectChange() DOES discard it.
+      let resolveHot = null;
+      let hotFilesRendered = null;
+      fetchImpl = (url) => {
+        if (url.startsWith('/api/hot-files')) {
+          return new Promise(res => { resolveHot = res; });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+      };
+      api.lastTier2FetchAt.hotFiles = fakeNow;
+      const pRefresh = api.refreshTier2Endpoint('hotFiles');
+      await api.fetchDashboardData({ source: 'sse' });
+      const origHotNow = fakeNow;
+      fakeNow += 50;
+      resolveHot({ ok: true, status: 200, json: async () => [{ file_path: 'kept.py', total_ops: 5 }] });
+      await pRefresh;
+      assert.strictEqual(api.lastTier2FetchAt.hotFiles, fakeNow, 'concurrent SSE must NOT discard refreshTier2Endpoint');
+
+      // Now test handleProjectChange() discarding stale refreshTier2Endpoint
+      let resolveHotOld = null;
+      fetchImpl = (url) => {
+        if (url.startsWith('/api/hot-files')) {
+          return new Promise(res => { resolveHotOld = res; });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+      };
+      const prevHotFetchAt = api.lastTier2FetchAt.hotFiles;
+      const pOldProj = api.refreshTier2Endpoint('hotFiles');
+      api.handleProjectChange('proj-b', false);
+      fakeNow += 50;
+      resolveHotOld({ ok: true, status: 200, json: async () => [{ file_path: 'stale.py', total_ops: 1 }] });
+      await pOldProj;
+      assert.strictEqual(api.lastTier2FetchAt.hotFiles, prevHotFetchAt, 'handleProjectChange must discard stale refreshTier2Endpoint');
+
+      // 5. #tzLabel guard: activity-matrix resolving before /api/summary on SSE must NOT downgrade tzLabel
+      api.handleProjectChange('all', false);
+      mockElements.tzLabel.textContent = '';
+      let resolveSummary = null;
+      fetchImpl = (url) => {
+        if (url.includes('/api/summary')) {
+          return new Promise(res => { resolveSummary = res; });
+        }
+        if (url.includes('/api/activity-matrix')) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ timezone_abbr: 'UTC', grid: [] }) });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+      };
+      const pInit = api.fetchDashboardData({ source: 'user' });
+      resolveSummary({ ok: true, status: 200, json: async () => ({ timezone_label: 'America/New_York (EST)' }) });
+      await pInit;
+      assert.strictEqual(mockElements.tzLabel.textContent, 'America/New_York (EST)');
+      assert.strictEqual(api.getLastSummaryHasTz(), true);
+
+      // SSE where activity-matrix resolves BEFORE summary
+      ioCallback([{ target: cardHeatmap, isIntersecting: true }]);
+      api.lastTier2FetchAt.activityMatrix = 0;
+      let resolveSummary2 = null;
+      fetchImpl = (url) => {
+        if (url.includes('/api/summary')) {
+          return new Promise(res => { resolveSummary2 = res; });
+        }
+        if (url.includes('/api/activity-matrix')) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ timezone_abbr: 'FALLBACK_TZ', grid: [] }) });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+      };
+      const pSse = api.fetchDashboardData({ source: 'sse' });
+      await new Promise(r => setImmediate(r));
+      assert.strictEqual(mockElements.tzLabel.textContent, 'America/New_York (EST)', 'activity-matrix must NOT downgrade #tzLabel while lastSummaryHasTz is true');
+      resolveSummary2({ ok: true, status: 200, json: async () => ({ timezone_label: 'America/New_York (EST)' }) });
+      await pSse;
+
+      Date.now = origDateNow;
+      console.log('OK');
+    })().catch((err) => {
+      Date.now = origDateNow;
+      console.error(err);
+      process.exit(1);
+    });
+    """
+
+    proc = subprocess.run(
+        ["node", "-e", node_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+
+def test_frontend_lazy_subagent_race_storm_cap_xss_and_view_mode_guard():
+    """Verifies lazy subagent sig/mode race guards, auto-expand storm cap, retry XSS fix, setConvViewMode race guard, debounce wiring, and isStaticExportMode cleanup."""
+    import re
+    import subprocess
+
+    dashboard_dir = (
+        Path(__file__).resolve().parent.parent / "src" / "context_monitor" / "dashboard"
+    )
+    js_content = (dashboard_dir / "static" / "script.js").read_text(encoding="utf-8")
+    html_content = (dashboard_dir / "templates" / "index.html").read_text(encoding="utf-8")
+
+    # 1. index.html wires #convSearch to onConvSearchInput()
+    assert 'id="convSearch" oninput="onConvSearchInput()"' in html_content, (
+        "index.html must wire #convSearch to oninput=\"onConvSearchInput()\""
+    )
+
+    # 2. Zero raw IS_STATIC_EXPORT references outside isStaticExportMode()
+    raw_refs = re.findall(r"\bIS_STATIC_EXPORT\b", js_content)
+    helper_body = js_content.split("function isStaticExportMode()")[1].split("}")[0]
+    helper_refs = re.findall(r"\bIS_STATIC_EXPORT\b", helper_body)
+    assert len(raw_refs) == len(helper_refs), (
+        f"Found raw IS_STATIC_EXPORT references outside isStaticExportMode(): total={len(raw_refs)}, helper={len(helper_refs)}"
+    )
+
+    node_script = r"""
+    const assert = require('assert');
+    const fs = require('fs');
+    const code = fs.readFileSync('src/context_monitor/dashboard/static/script.js', 'utf8');
+
+    function createMockElement(id = '') {
+      let _html = '';
+      const classes = new Set();
+      const el = {
+        id,
+        textContent: '',
+        value: '',
+        title: '',
+        style: {},
+        className: '',
+        options: [],
+        children: [],
+        appendChild(child) { this.children.push(child); },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getContext: () => ({}),
+        setAttribute: () => {},
+        getAttribute: () => null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        get innerHTML() { return _html; },
+        set innerHTML(val) {
+          _html = val;
+          if (val === '') this.children = [];
+        },
+        classList: {
+          add(...c) { c.forEach(x => classes.add(x)); },
+          remove(...c) { c.forEach(x => classes.delete(x)); },
+          contains(c) { return classes.has(c); }
+        }
+      };
+      return el;
+    }
+
+    const mockElements = {
+      convSearch: createMockElement('convSearch'),
+      convModelFilter: createMockElement('convModelFilter'),
+      convFilterCount: createMockElement('convFilterCount'),
+      convTableBody: createMockElement('convTableBody'),
+      btnConvHierarchy: createMockElement('btnConvHierarchy'),
+      btnConvFlat: createMockElement('btnConvFlat'),
+    };
+
+    const mockDocument = {
+      getElementById: (id) => mockElements[id] || createMockElement(id),
+      createElement: () => createMockElement(),
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    };
+    const mockWindow = {
+      location: { search: '', href: 'http://localhost:8765/', pathname: '/', hash: '' },
+      addEventListener: () => {},
+      history: { pushState: () => {} }
+    };
+
+    const fetchCalls = [];
+    let fetchImpl = async () => ({ ok: true, status: 200, json: async () => [] });
+    const vm = require('vm');
+    const context = {
+      console,
+      URLSearchParams,
+      Intl,
+      Date,
+      Math,
+      JSON,
+      Map,
+      Set,
+      Array,
+      Object,
+      Promise,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      document: mockDocument,
+      window: mockWindow,
+      fetch: (url, opts) => { fetchCalls.push({ url, opts }); return fetchImpl(url, opts); },
+      EventSource: function() { this.addEventListener = () => {}; this.close = () => {}; },
+    };
+    vm.createContext(context);
+    const exportSnippet = `
+      ;globalThis.__test = {
+        renderConversations,
+        filterConversations,
+        loadConversationSubagents,
+        retryConversationSubagents: window.retryConversationSubagents,
+        setConvViewMode: window.setConvViewMode,
+        onConvSearchInput: window.onConvSearchInput,
+        getAllConversations: () => allConversations,
+        getLoadedSubagentsCache: () => loadedSubagentsCache,
+        getCurrentConvViewMode: () => currentConvViewMode,
+      };
+    `;
+    vm.runInContext(code + exportSnippet, context);
+    const api = context.__test;
+
+    (async () => {
+      // 1. Mid-flight SSE updating sig does NOT poison loadedSubagentsCache under newer sig and refetches
+      let firstResolve = null;
+      let subFetchCount = 0;
+      fetchImpl = (url) => {
+        if (url.includes('/api/conversations/root-race/subagents')) {
+          subFetchCount++;
+          if (subFetchCount === 1) {
+            return new Promise(res => { firstResolve = res; });
+          }
+          return Promise.resolve({ ok: true, status: 200, json: async () => [{ id: 'sub-fresh', title: 'Fresh' }] });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+      };
+
+      const oldRoot = {
+        id: 'root-race', title: 'Race', subagent_count: 1, fleet_steps: 10,
+        fleet_cost: 1.0, fleet_tokens: 100, fleet_agent_seconds: 5, fleet_compaction_count: 0,
+        subagents_loaded: false, subagents: []
+      };
+      api.renderConversations([oldRoot]);
+      const p1 = api.loadConversationSubagents('root-race');
+
+      // Mid-flight SSE updates only fleet_tokens (must invalidate sig!)
+      const newRoot = {
+        id: 'root-race', title: 'Race', subagent_count: 1, fleet_steps: 10,
+        fleet_cost: 1.0, fleet_tokens: 250, fleet_agent_seconds: 5, fleet_compaction_count: 0,
+        subagents_loaded: false, subagents: []
+      };
+      api.renderConversations([newRoot]);
+      firstResolve({ ok: true, status: 200, json: async () => [{ id: 'sub-stale', title: 'Stale' }] });
+      await p1;
+      await new Promise(r => setImmediate(r));
+      assert.strictEqual(subFetchCount, 2, 'sig change mid-flight must trigger clean refetch');
+      const cached = api.getLoadedSubagentsCache().get('root-race');
+      assert.ok(cached && cached.subagents[0].id === 'sub-fresh', 'cache must hold fresh subagents, not stale');
+
+      // 2. Switching hierarchy -> flat mid-flight must NOT mutate flat row
+      let flatResolve = null;
+      fetchImpl = (url) => {
+        if (url.includes('/api/conversations/root-mode/subagents')) {
+          return new Promise(res => { flatResolve = res; });
+        }
+        if (url.includes('view=flat')) {
+          return Promise.resolve({
+            ok: true, status: 200,
+            json: async () => [{ id: 'root-mode', title: 'ModeFlat', subagent_count: 1, subagents_loaded: false, subagents: [] }]
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+      };
+      api.renderConversations([{
+        id: 'root-mode', title: 'ModeHier', subagent_count: 1, fleet_steps: 2, fleet_cost: 0.1,
+        fleet_tokens: 10, fleet_agent_seconds: 1, fleet_compaction_count: 0, subagents_loaded: false, subagents: []
+      }]);
+      const pMode = api.loadConversationSubagents('root-mode');
+      await api.setConvViewMode('flat');
+      flatResolve({ ok: true, status: 200, json: async () => [{ id: 'sub-wrong-mode', title: 'Wrong' }] });
+      await pMode;
+      assert.strictEqual(api.getAllConversations()[0].subagents_loaded, false, 'stale hierarchy subagent fetch must not mutate flat row');
+
+      // 3. setConvViewMode race guard: slow flat then fast hierarchy ignores stale flat response
+      let resolveSlowFlat = null;
+      fetchImpl = (url) => {
+        if (url.includes('view=flat')) {
+          return new Promise(res => { resolveSlowFlat = res; });
+        }
+        if (url.includes('view=hierarchy')) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => [{ id: 'hier-win', title: 'HierWin' }] });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+      };
+      const pSlowFlat = api.setConvViewMode('flat');
+      const pFastHier = api.setConvViewMode('hierarchy');
+      await pFastHier;
+      resolveSlowFlat({ ok: true, status: 200, json: async () => [{ id: 'flat-lose', title: 'FlatLose' }] });
+      await pSlowFlat;
+      assert.strictEqual(api.getAllConversations()[0].id, 'hier-win', 'stale flat view response must be ignored');
+
+      // 4. Storm cap: searching 8 unloaded matching campaigns caps auto-expand fetches at 4
+      fetchCalls.length = 0;
+      fetchImpl = () => new Promise(() => {}); // keep in-flight
+      const eightConvs = Array.from({ length: 8 }, (_, i) => ({
+        id: `storm-${i}`, title: `Campaign ${i}`, subagent_count: 2,
+        subagents_loaded: false, subagents: [], subagent_search_index: 'needle-token'
+      }));
+      api.renderConversations(eightConvs);
+      mockElements.convSearch.value = 'needle-token';
+      api.filterConversations();
+      const subagentCalls = fetchCalls.filter(c => c.url.includes('/subagents'));
+      assert.strictEqual(subagentCalls.length, 4, `expected storm cap of 4 auto-expand fetches, got ${subagentCalls.length}`);
+      const allHtml = mockElements.convTableBody.children.map(tr => tr.innerHTML).join('\n');
+      assert.ok(allHtml.includes('Load 2 sub-agents'), 'overflow rows must render clickable Load N sub-agents button');
+
+      // 5. XSS fix: retry button with id="bad'id" uses data-conv-id and escapes quotes
+      api.renderConversations([{
+        id: "bad'id", title: 'BadId', subagent_count: 1,
+        subagents_loaded: false, subagents_load_error: true, subagents: [],
+        subagent_search_index: 'badneedle'
+      }]);
+      mockElements.convSearch.value = 'badneedle';
+      api.filterConversations();
+      const xssHtml = mockElements.convTableBody.children.map(tr => tr.innerHTML).join('\n');
+      assert.ok(xssHtml.includes('data-conv-id="bad&#39;id"'), 'retry button must escape id in data-conv-id');
+      assert.ok(xssHtml.includes('onclick="retryConversationSubagents(this.dataset.convId)"'), 'retry button must pass this.dataset.convId');
+      assert.ok(!xssHtml.includes("retryConversationSubagents('bad'id')"), 'must never interpolate raw conv id inside inline JS quotes');
+
+      // 6. onConvSearchInput exists as a function
+      assert.strictEqual(typeof api.onConvSearchInput, 'function', 'window.onConvSearchInput must be defined');
+
+      console.log('OK');
+    })().catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+    """
+
+    proc = subprocess.run(
+        ["node", "-e", node_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+
+
+
+
+
+
+
+
+
 
 
 

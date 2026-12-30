@@ -29,6 +29,7 @@ from context_monitor.quota import (
     _to_utc_datetime,
     calculate_quota_metrics,
     compute_weekly_cycle_capacities,
+    get_cached_quota_state,
     get_capacity_for_timestamp,
     get_hourly_activity_profile,
     sync_and_get_quota_state,
@@ -389,10 +390,20 @@ def parse_to_local_dt(iso_str, tz=None):
         return None
 
 
+_get_cached_quota_state = get_cached_quota_state
+
+
 def query_quota_data(
-    conn, model_name: str | None = None, billed_cost: float = 0.0
+    conn,
+    model_name: str | None = None,
+    billed_cost: float = 0.0,
+    *,
+    allow_live_sync: bool = True,
 ) -> dict:
-    quota_state = sync_and_get_quota_state(conn)
+    if allow_live_sync:
+        quota_state = sync_and_get_quota_state(conn)
+    else:
+        quota_state = _get_cached_quota_state(conn)
     activity_profile = get_hourly_activity_profile(conn) if conn is not None else None
     metrics = calculate_quota_metrics(
         billed_cost=billed_cost,
@@ -536,7 +547,7 @@ def _compute_cache_hit_rate(
     return round((cached / billed_in) * 100.0, 1)
 
 
-def query_summary_data(conn, tz=None, project=None):
+def query_summary_data(conn, tz=None, project=None, *, sync_quota: bool = False):
     cur = conn.cursor()
 
     step_non_inh = non_inherited_sql(cur, "steps")
@@ -861,7 +872,9 @@ def query_summary_data(conn, tz=None, project=None):
     tz_info = get_target_tz(tz)
     tz_label = datetime.now(tz_info).strftime("%Z (%z)")
 
-    q_data = query_quota_data(conn, billed_cost=total_billed_cost)
+    q_data = query_quota_data(
+        conn, billed_cost=total_billed_cost, allow_live_sync=sync_quota
+    )
 
     active_vel = compute_active_velocity(
         est_tokens=row["total_tokens"] or 0,
@@ -2227,8 +2240,242 @@ def _extract_model_families(
     return families
 
 
+_IGNORED_SUBAGENT_MODELS = frozenset({"", "inherit", "default", "...", "…"})
+
+
+def _collect_subagent_metadata(
+    models_used: str | None,
+    model_name: str | None,
+    title: str | None,
+    role: str | None,
+    conv_id: str | None,
+    model_set: set[str],
+    field_values_seen: set[str],
+    field_values_out: list[str],
+    *,
+    created_at: str | None = None,
+    updated_at: str | None = None,
+) -> None:
+    """Collects canonical split model names and deduplicated lowercase field phrases for root search."""
+    for raw_models in (models_used, model_name):
+        raw_str = (raw_models or "").strip()
+        if raw_str:
+            for part in _MODEL_SPLIT_RE.split(raw_str):
+                cleaned = part.strip()
+                if cleaned and cleaned.lower() not in _IGNORED_SUBAGENT_MODELS:
+                    model_set.add(cleaned)
+
+    families = _extract_model_families(models_used, model_name)
+    for val in (
+        title,
+        role,
+        conv_id,
+        model_name,
+        models_used,
+        *families,
+        created_at,
+        updated_at,
+    ):
+        norm = str(val).strip().lower() if val is not None else ""
+        if norm and norm not in field_values_seen:
+            field_values_seen.add(norm)
+            field_values_out.append(norm)
+
+
+def _format_descendant_timestamps(dr, target_tz) -> tuple[str | None, str | None]:
+    """Formats descendant created_at and updated_at with NULL fallback parity."""
+    d_dt = parse_to_local_dt(dr["created_at"], target_tz)
+    has_updated = "updated_at" in dr.keys() and dr["updated_at"]
+    d_udt = parse_to_local_dt(dr["updated_at"], target_tz) if has_updated else None
+    created_fmt = d_dt.strftime("%Y-%m-%d %H:%M") if d_dt else dr["created_at"]
+    updated_fmt = (
+        d_udt.strftime("%Y-%m-%d %H:%M")
+        if d_udt
+        else (dr["updated_at"] if has_updated else dr["created_at"])
+    )
+    return created_fmt, updated_fmt
+
+
+def _build_descendant_dicts(
+    desc_rows, target_tz, bucket_caps
+) -> tuple[dict[str, list[dict]], dict[str, float]]:
+    """Builds 29-field descendant dicts grouped by root_id with nested fleet_agent_seconds rollups."""
+    descendants_by_root: dict[str, list[dict]] = {}
+    raw_desc_savings_by_id: dict[str, float] = {}
+
+    for dr in desc_rows:
+        rid = dr["root_id"]
+        if rid not in descendants_by_root:
+            descendants_by_root[rid] = []
+        created_fmt, updated_fmt = _format_descendant_timestamps(dr, target_tz)
+        d_billed_in = int(dr["billed_input_tokens"] or 0)
+        d_act = d_billed_in + (dr["billed_output_tokens"] or 0)
+        d_cache_read = int(dr["cache_read_tokens"] or 0)
+        d_cache_savings_raw = float(dr["cache_savings_cost"] or 0.0)
+        raw_desc_savings_by_id[dr["id"]] = d_cache_savings_raw
+        d_cache_savings = round(d_cache_savings_raw, 4)
+        dr_m_used = dr["model_name"] or "Gemini"
+        try:
+            if "models_used" in dr.keys() and dr["models_used"]:
+                dr_m_used = dr["models_used"]
+        except Exception:
+            pass
+        d_cache_hit_rate = (
+            _compute_cache_hit_rate(d_cache_read, d_billed_in)
+            if is_cacheable_model(dr["model_name"] or dr_m_used)
+            else 0.0
+        )
+        d_cost = round(dr["billed_cost"] or 0.0, 2)
+        d_w_pct, d_5h_pct = _compute_quota_pcts(d_cost, dr_m_used, bucket_caps)
+        descendant_vel = compute_active_velocity(
+            est_tokens=dr["total_tokens"] or 0,
+            billed_tokens=d_act,
+            active_agent_seconds=dr["active_agent_seconds"] or 0,
+            active_pairing_seconds=dr["active_pairing_seconds"] or 0,
+        )
+        descendants_by_root[rid].append(
+            {
+                "id": dr["id"],
+                "title": dr["title"] or f"Subagent {dr['id'][:8]}",
+                "project": dr["project"] or "(unassigned)",
+                "model_name": dr["model_name"] or "Gemini",
+                "models_used": dr_m_used,
+                "model_families": _extract_model_families(
+                    dr_m_used, dr["model_name"] or "Gemini"
+                ),
+                "created_at": created_fmt,
+                "updated_at": updated_fmt,
+                "total_steps": dr["total_steps"] or 0,
+                "tokens": d_act,
+                "total_tokens": d_act,
+                "billed_input_tokens": d_billed_in,
+                "cache_read_tokens": d_cache_read,
+                "cache_hit_rate": d_cache_hit_rate,
+                "cache_savings_cost": d_cache_savings,
+                "disk_tokens": dr["total_tokens"] or 0,
+                "duration_seconds": dr["duration_seconds"] or 0,
+                "active_agent_seconds": dr["active_agent_seconds"] or 0,
+                "fleet_agent_seconds": round(
+                    float(dr["active_agent_seconds"] or 0.0), 1
+                ),
+                "active_pairing_seconds": dr["active_pairing_seconds"] or 0,
+                "active_context_tpm": descendant_vel["active_context_tpm"],
+                "active_billed_tpm": descendant_vel["active_billed_tpm"],
+                "pairing_billed_tph": descendant_vel["pairing_billed_tph"],
+                "velocity": descendant_vel,
+                "billed_cost": d_cost,
+                "weekly_quota_pct": d_w_pct,
+                "five_hour_quota_pct": d_5h_pct,
+                "parent_id": dr["parent_id"],
+                "root_id": dr["root_id"],
+                "depth": dr["depth"] or 1,
+                "subagent_role": dr["subagent_role"] or "Worker",
+                "subagent_type": dr["subagent_type"] or "self",
+                "invoking_step_index": dr["invoking_step_index"],
+                "compaction_count": dr["compaction_count"] or 0,
+                "pruned_tokens": dr["pruned_tokens"] or 0,
+                "forked_from_id": dr["forked_from_id"],
+                "fork_step_index": dr["fork_step_index"],
+            }
+        )
+
+    # Compute nested descendant agent rollups for subagents with children
+    for descs in descendants_by_root.values():
+        children_by_parent: dict[str, list[dict]] = {}
+        for d in descs:
+            p_id = d.get("parent_id")
+            if p_id:
+                children_by_parent.setdefault(p_id, []).append(d)
+
+        def _get_sub_descendant_agent_sec(node_id: str) -> float:
+            tot = 0.0
+            for child in children_by_parent.get(node_id, []):
+                tot += float(
+                    child.get("active_agent_seconds") or 0.0
+                ) + _get_sub_descendant_agent_sec(child["id"])
+            return tot
+
+        for d in descs:
+            sub_desc_sec = _get_sub_descendant_agent_sec(d["id"])
+            d["fleet_agent_seconds"] = round(
+                float(d.get("active_agent_seconds") or 0.0) + sub_desc_sec, 1
+            )
+
+    return descendants_by_root, raw_desc_savings_by_id
+
+
+def _build_fork_select(cur: sqlite3.Cursor) -> str:
+    has_forked_from = has_column(cur, "conversations", "forked_from_id")
+    has_fork_step = has_column(cur, "conversations", "fork_step_index")
+    return ", ".join(
+        [
+            "forked_from_id" if has_forked_from else "NULL as forked_from_id",
+            "fork_step_index" if has_fork_step else "NULL as fork_step_index",
+        ]
+    )
+
+
+def query_conversation_subagents(
+    conn, root_id: str, tz=None
+) -> list[dict] | None:
+    """Returns ordered descendant dicts for root_id, or None if root_id does not exist."""
+    cur = conn.cursor()
+    exists = cur.execute(
+        "SELECT 1 FROM conversations WHERE id = ?",
+        (root_id,),
+    ).fetchone()
+    if exists is None:
+        return None
+
+    target_tz = get_target_tz(tz)
+    quota_state = _get_cached_quota_state(conn)
+    bucket_caps = _extract_bucket_capacities(quota_state)
+    fork_select = _build_fork_select(cur)
+
+    try:
+        desc_rows = cur.execute(
+            f"""
+            SELECT id, title, project, model_name, models_used, created_at, updated_at, total_steps, total_tokens,
+                   duration_seconds, active_agent_seconds, active_pairing_seconds,
+                   billed_cost, billed_input_tokens, billed_output_tokens,
+                   COALESCE(cache_read_tokens, 0) as cache_read_tokens,
+                   COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
+                   parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                   compaction_count, pruned_tokens, {fork_select}
+            FROM conversations
+            WHERE root_id = ? AND id != ?
+            ORDER BY depth ASC, invoking_step_index ASC, created_at ASC
+        """,
+            (root_id, root_id),
+        ).fetchall()
+    except Exception:
+        desc_rows = cur.execute(
+            f"""
+            SELECT id, title, project, model_name, created_at, updated_at, total_steps, total_tokens,
+                   duration_seconds, active_agent_seconds, active_pairing_seconds,
+                   billed_cost, billed_input_tokens, billed_output_tokens,
+                   0 as cache_read_tokens,
+                   0.0 as cache_savings_cost,
+                   parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                   compaction_count, pruned_tokens, {fork_select}
+            FROM conversations
+            WHERE root_id = ? AND id != ?
+            ORDER BY depth ASC, invoking_step_index ASC, created_at ASC
+        """,
+            (root_id, root_id),
+        ).fetchall()
+
+    descendants_by_root, _ = _build_descendant_dicts(desc_rows, target_tz, bucket_caps)
+    return descendants_by_root.get(root_id, [])
+
+
 def query_conversations_list(
-    conn, limit=200, tz=None, project=None, view_mode="hierarchy"
+    conn,
+    limit=200,
+    tz=None,
+    project=None,
+    view_mode="hierarchy",
+    include_subagents: bool = True,
 ):
     cur = conn.cursor()
     target_tz = get_target_tz(tz)
@@ -2245,15 +2492,7 @@ def query_conversations_list(
         where_parts.append("parent_id IS NULL")
 
     where_clause = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
-
-    has_forked_from = has_column(cur, "conversations", "forked_from_id")
-    has_fork_step = has_column(cur, "conversations", "fork_step_index")
-    fork_select = ", ".join(
-        [
-            "forked_from_id" if has_forked_from else "NULL as forked_from_id",
-            "fork_step_index" if has_fork_step else "NULL as fork_step_index",
-        ]
-    )
+    fork_select = _build_fork_select(cur)
 
     try:
         rows = cur.execute(
@@ -2290,158 +2529,146 @@ def query_conversations_list(
             tuple(params),
         ).fetchall()
 
-    quota_state = sync_and_get_quota_state(conn)
+    quota_state = _get_cached_quota_state(conn)
     bucket_caps = _extract_bucket_capacities(quota_state)
 
     convs = []
     root_ids = [r["id"] for r in rows]
 
-    descendants_by_root = {}
+    descendants_by_root: dict[str, list[dict]] = {}
     raw_desc_savings_by_id: dict[str, float] = {}
+    compact_rollups_by_root: dict[str, dict[str, Any]] = {}
+
     if view_mode == "hierarchy" and root_ids:
         placeholders = ",".join("?" for _ in root_ids)
-        try:
-            desc_rows = cur.execute(
-                f"""
-                SELECT id, title, project, model_name, models_used, created_at, updated_at, total_steps, total_tokens,
-                       duration_seconds, active_agent_seconds, active_pairing_seconds,
-                       billed_cost, billed_input_tokens, billed_output_tokens,
-                       COALESCE(cache_read_tokens, 0) as cache_read_tokens,
-                       COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
-                       parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
-                       compaction_count, pruned_tokens, {fork_select}
-                FROM conversations
-                WHERE root_id IN ({placeholders}) AND id != root_id
-                ORDER BY depth ASC, invoking_step_index ASC, created_at ASC
-            """,
-                tuple(root_ids),
-            ).fetchall()
-        except Exception:
-            desc_rows = cur.execute(
-                f"""
-                SELECT id, title, project, model_name, created_at, updated_at, total_steps, total_tokens,
-                       duration_seconds, active_agent_seconds, active_pairing_seconds,
-                       billed_cost, billed_input_tokens, billed_output_tokens,
-                       0 as cache_read_tokens,
-                       0.0 as cache_savings_cost,
-                       parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
-                       compaction_count, pruned_tokens, {fork_select}
-                FROM conversations
-                WHERE root_id IN ({placeholders}) AND id != root_id
-                ORDER BY depth ASC, invoking_step_index ASC, created_at ASC
-            """,
-                tuple(root_ids),
-            ).fetchall()
-
-        for dr in desc_rows:
-            rid = dr["root_id"]
-            if rid not in descendants_by_root:
-                descendants_by_root[rid] = []
-            d_dt = parse_to_local_dt(dr["created_at"], target_tz)
-            d_udt = (
-                parse_to_local_dt(dr["updated_at"], target_tz)
-                if ("updated_at" in dr.keys() and dr["updated_at"])
-                else None
-            )
-            d_billed_in = int(dr["billed_input_tokens"] or 0)
-            d_act = d_billed_in + (dr["billed_output_tokens"] or 0)
-            d_cache_read = int(dr["cache_read_tokens"] or 0)
-            d_cache_savings_raw = float(dr["cache_savings_cost"] or 0.0)
-            raw_desc_savings_by_id[dr["id"]] = d_cache_savings_raw
-            d_cache_savings = round(d_cache_savings_raw, 4)
-            dr_m_used = dr["model_name"] or "Gemini"
+        if include_subagents:
             try:
-                if "models_used" in dr.keys() and dr["models_used"]:
-                    dr_m_used = dr["models_used"]
+                desc_rows = cur.execute(
+                    f"""
+                    SELECT id, title, project, model_name, models_used, created_at, updated_at, total_steps, total_tokens,
+                           duration_seconds, active_agent_seconds, active_pairing_seconds,
+                           billed_cost, billed_input_tokens, billed_output_tokens,
+                           COALESCE(cache_read_tokens, 0) as cache_read_tokens,
+                           COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
+                           parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                           compaction_count, pruned_tokens, {fork_select}
+                    FROM conversations
+                    WHERE root_id IN ({placeholders}) AND id != root_id
+                    ORDER BY depth ASC, invoking_step_index ASC, created_at ASC
+                """,
+                    tuple(root_ids),
+                ).fetchall()
             except Exception:
-                pass
-            d_cache_hit_rate = (
-                _compute_cache_hit_rate(d_cache_read, d_billed_in)
-                if is_cacheable_model(dr["model_name"] or dr_m_used)
-                else 0.0
-            )
-            d_cost = round(dr["billed_cost"] or 0.0, 2)
-            d_w_pct, d_5h_pct = _compute_quota_pcts(d_cost, dr_m_used, bucket_caps)
-            descendant_vel = compute_active_velocity(
-                est_tokens=dr["total_tokens"] or 0,
-                billed_tokens=d_act,
-                active_agent_seconds=dr["active_agent_seconds"] or 0,
-                active_pairing_seconds=dr["active_pairing_seconds"] or 0,
-            )
-            descendants_by_root[rid].append(
-                {
-                    "id": dr["id"],
-                    "title": dr["title"] or f"Subagent {dr['id'][:8]}",
-                    "project": dr["project"] or "(unassigned)",
-                    "model_name": dr["model_name"] or "Gemini",
-                    "models_used": dr_m_used,
-                    "model_families": _extract_model_families(
-                        dr_m_used, dr["model_name"] or "Gemini"
-                    ),
-                    "created_at": d_dt.strftime("%Y-%m-%d %H:%M")
-                    if d_dt
-                    else dr["created_at"],
-                    "updated_at": d_udt.strftime("%Y-%m-%d %H:%M")
-                    if d_udt
-                    else (
-                        dr["updated_at"]
-                        if "updated_at" in dr.keys() and dr["updated_at"]
-                        else dr["created_at"]
-                    ),
-                    "total_steps": dr["total_steps"] or 0,
-                    "tokens": d_act,
-                    "total_tokens": d_act,
-                    "billed_input_tokens": d_billed_in,
-                    "cache_read_tokens": d_cache_read,
-                    "cache_hit_rate": d_cache_hit_rate,
-                    "cache_savings_cost": d_cache_savings,
-                    "disk_tokens": dr["total_tokens"] or 0,
-                    "duration_seconds": dr["duration_seconds"] or 0,
-                    "active_agent_seconds": dr["active_agent_seconds"] or 0,
-                    "fleet_agent_seconds": round(
-                        float(dr["active_agent_seconds"] or 0.0), 1
-                    ),
-                    "active_pairing_seconds": dr["active_pairing_seconds"] or 0,
-                    "active_context_tpm": descendant_vel["active_context_tpm"],
-                    "active_billed_tpm": descendant_vel["active_billed_tpm"],
-                    "pairing_billed_tph": descendant_vel["pairing_billed_tph"],
-                    "velocity": descendant_vel,
-                    "billed_cost": d_cost,
-                    "weekly_quota_pct": d_w_pct,
-                    "five_hour_quota_pct": d_5h_pct,
-                    "parent_id": dr["parent_id"],
-                    "root_id": dr["root_id"],
-                    "depth": dr["depth"] or 1,
-                    "subagent_role": dr["subagent_role"] or "Worker",
-                    "subagent_type": dr["subagent_type"] or "self",
-                    "invoking_step_index": dr["invoking_step_index"],
-                    "compaction_count": dr["compaction_count"] or 0,
-                    "pruned_tokens": dr["pruned_tokens"] or 0,
-                    "forked_from_id": dr["forked_from_id"],
-                    "fork_step_index": dr["fork_step_index"],
-                }
-            )
+                desc_rows = cur.execute(
+                    f"""
+                    SELECT id, title, project, model_name, created_at, updated_at, total_steps, total_tokens,
+                           duration_seconds, active_agent_seconds, active_pairing_seconds,
+                           billed_cost, billed_input_tokens, billed_output_tokens,
+                           0 as cache_read_tokens,
+                           0.0 as cache_savings_cost,
+                           parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                           compaction_count, pruned_tokens, {fork_select}
+                    FROM conversations
+                    WHERE root_id IN ({placeholders}) AND id != root_id
+                    ORDER BY depth ASC, invoking_step_index ASC, created_at ASC
+                """,
+                    tuple(root_ids),
+                ).fetchall()
 
-        # Compute nested descendant agent rollups for subagents with children
-        for rid, descs in descendants_by_root.items():
-            children_by_parent: dict[str, list[dict]] = {}
-            for d in descs:
-                p_id = d.get("parent_id")
-                if p_id:
-                    children_by_parent.setdefault(p_id, []).append(d)
+            descendants_by_root, raw_desc_savings_by_id = _build_descendant_dicts(
+                desc_rows, target_tz, bucket_caps
+            )
+        else:
+            try:
+                desc_rows = cur.execute(
+                    f"""
+                    SELECT id, title, model_name, models_used, created_at, updated_at, total_steps, total_tokens,
+                           active_agent_seconds, billed_cost, billed_input_tokens, billed_output_tokens,
+                           COALESCE(cache_read_tokens, 0) as cache_read_tokens,
+                           COALESCE(cache_savings_cost, 0.0) as cache_savings_cost,
+                           root_id, subagent_role, compaction_count, pruned_tokens
+                    FROM conversations
+                    WHERE root_id IN ({placeholders}) AND id != root_id
+                    ORDER BY depth ASC, invoking_step_index ASC, created_at ASC
+                """,
+                    tuple(root_ids),
+                ).fetchall()
+            except Exception:
+                desc_rows = cur.execute(
+                    f"""
+                    SELECT id, title, model_name, created_at, updated_at, total_steps, total_tokens,
+                           active_agent_seconds, billed_cost, billed_input_tokens, billed_output_tokens,
+                           0 as cache_read_tokens,
+                           0.0 as cache_savings_cost,
+                           root_id, subagent_role, compaction_count, pruned_tokens
+                    FROM conversations
+                    WHERE root_id IN ({placeholders}) AND id != root_id
+                    ORDER BY depth ASC, invoking_step_index ASC, created_at ASC
+                """,
+                    tuple(root_ids),
+                ).fetchall()
 
-            def _get_sub_descendant_agent_sec(node_id: str) -> float:
-                tot = 0.0
-                for child in children_by_parent.get(node_id, []):
-                    tot += float(
-                        child.get("active_agent_seconds") or 0.0
-                    ) + _get_sub_descendant_agent_sec(child["id"])
-                return tot
+            for dr in desc_rows:
+                rid = dr["root_id"]
+                acc = compact_rollups_by_root.get(rid)
+                if acc is None:
+                    acc = {
+                        "count": 0,
+                        "cost": 0.0,
+                        "tokens": 0,
+                        "steps": 0,
+                        "billed_in": 0,
+                        "cache_read": 0,
+                        "cacheable_billed_in": 0,
+                        "cacheable_read": 0,
+                        "cache_savings_raw": 0.0,
+                        "compaction": 0,
+                        "pruned": 0,
+                        "agent_seconds": 0.0,
+                        "model_set": set(),
+                        "field_values_seen": set(),
+                        "field_values_out": [],
+                    }
+                    compact_rollups_by_root[rid] = acc
 
-            for d in descs:
-                sub_desc_sec = _get_sub_descendant_agent_sec(d["id"])
-                d["fleet_agent_seconds"] = round(
-                    float(d.get("active_agent_seconds") or 0.0) + sub_desc_sec, 1
+                d_billed_in = int(dr["billed_input_tokens"] or 0)
+                d_act = d_billed_in + (dr["billed_output_tokens"] or 0)
+                d_cache_read = int(dr["cache_read_tokens"] or 0)
+                dr_m_name = dr["model_name"] or "Gemini"
+                dr_m_used = dr_m_name
+                try:
+                    if "models_used" in dr.keys() and dr["models_used"]:
+                        dr_m_used = dr["models_used"]
+                except Exception:
+                    pass
+
+                # Round each descendant's billed_cost to 2 decimals before summing
+                # to maintain exact parity with the eager descendant path.
+                acc["count"] += 1
+                acc["cost"] += round(dr["billed_cost"] or 0.0, 2)
+                acc["tokens"] += d_act
+                acc["steps"] += dr["total_steps"] or 0
+                acc["billed_in"] += d_billed_in
+                acc["cache_read"] += d_cache_read
+                if is_cacheable_model(dr_m_name):
+                    acc["cacheable_billed_in"] += d_billed_in
+                    acc["cacheable_read"] += d_cache_read
+                acc["cache_savings_raw"] += float(dr["cache_savings_cost"] or 0.0)
+                acc["compaction"] += dr["compaction_count"] or 0
+                acc["pruned"] += dr["pruned_tokens"] or 0
+                acc["agent_seconds"] += float(dr["active_agent_seconds"] or 0.0)
+                created_fmt, updated_fmt = _format_descendant_timestamps(dr, target_tz)
+                _collect_subagent_metadata(
+                    dr_m_used,
+                    dr_m_name,
+                    dr["title"] or f"Subagent {dr['id'][:8]}",
+                    dr["subagent_role"] or "Worker",
+                    dr["id"],
+                    acc["model_set"],
+                    acc["field_values_seen"],
+                    acc["field_values_out"],
+                    created_at=created_fmt,
+                    updated_at=updated_fmt,
                 )
 
     for r in rows:
@@ -2467,37 +2694,106 @@ def query_conversations_list(
         c_compaction = r["compaction_count"] or 0
         c_pruned = r["pruned_tokens"] or 0
 
-        all_desc = descendants_by_root.get(c_id, [])
-        fleet_cost = round(c_cost + sum(d["billed_cost"] for d in all_desc), 2)
-        fleet_tokens = act_tok + sum(d["tokens"] for d in all_desc)
-        fleet_steps = c_steps + sum(d["total_steps"] for d in all_desc)
-        fleet_billed_in = c_billed_in + sum(d["billed_input_tokens"] for d in all_desc)
-        fleet_cache_read = c_cache_read + sum(d["cache_read_tokens"] for d in all_desc)
-        fleet_cacheable_billed_in = (c_billed_in if c_cacheable else 0) + sum(
-            d["billed_input_tokens"]
-            for d in all_desc
-            if is_cacheable_model(d.get("model_name") or "")
-        )
-        fleet_cacheable_read = (c_cache_read if c_cacheable else 0) + sum(
-            d["cache_read_tokens"]
-            for d in all_desc
-            if is_cacheable_model(d.get("model_name") or "")
-        )
-        fleet_cache_savings = round(
-            c_cache_savings_raw
-            + sum(raw_desc_savings_by_id.get(d["id"], d["cache_savings_cost"]) for d in all_desc),
-            4,
-        )
+        if include_subagents or view_mode != "hierarchy":
+            all_desc = descendants_by_root.get(c_id, [])
+            fleet_cost = round(c_cost + sum(d["billed_cost"] for d in all_desc), 2)
+            fleet_tokens = act_tok + sum(d["tokens"] for d in all_desc)
+            fleet_steps = c_steps + sum(d["total_steps"] for d in all_desc)
+            fleet_billed_in = c_billed_in + sum(
+                d["billed_input_tokens"] for d in all_desc
+            )
+            fleet_cache_read = c_cache_read + sum(
+                d["cache_read_tokens"] for d in all_desc
+            )
+            fleet_cacheable_billed_in = (c_billed_in if c_cacheable else 0) + sum(
+                d["billed_input_tokens"]
+                for d in all_desc
+                if is_cacheable_model(d.get("model_name") or "")
+            )
+            fleet_cacheable_read = (c_cache_read if c_cacheable else 0) + sum(
+                d["cache_read_tokens"]
+                for d in all_desc
+                if is_cacheable_model(d.get("model_name") or "")
+            )
+            fleet_cache_savings = round(
+                c_cache_savings_raw
+                + sum(
+                    raw_desc_savings_by_id.get(d["id"], d["cache_savings_cost"])
+                    for d in all_desc
+                ),
+                4,
+            )
+            fleet_compaction = c_compaction + sum(
+                d.get("compaction_count", 0) for d in all_desc
+            )
+            fleet_pruned = c_pruned + sum(d.get("pruned_tokens", 0) for d in all_desc)
+            subagent_count = len(all_desc)
+            descendant_agent_seconds = sum(
+                float(d.get("active_agent_seconds") or 0.0) for d in all_desc
+            )
+            model_set: set[str] = set()
+            field_values_seen: set[str] = set()
+            field_values_out: list[str] = []
+            for d in all_desc:
+                _collect_subagent_metadata(
+                    d.get("models_used"),
+                    d.get("model_name"),
+                    d.get("title"),
+                    d.get("subagent_role"),
+                    d.get("id"),
+                    model_set,
+                    field_values_seen,
+                    field_values_out,
+                    created_at=d.get("created_at"),
+                    updated_at=d.get("updated_at"),
+                )
+            subagent_models = sorted(model_set)
+            subagent_search_index = "\n".join(field_values_out)
+            subagents_out = all_desc
+            subagents_loaded = True
+        else:
+            acc = compact_rollups_by_root.get(c_id)
+            if acc is not None:
+                fleet_cost = round(c_cost + acc["cost"], 2)
+                fleet_tokens = act_tok + acc["tokens"]
+                fleet_steps = c_steps + acc["steps"]
+                fleet_billed_in = c_billed_in + acc["billed_in"]
+                fleet_cache_read = c_cache_read + acc["cache_read"]
+                fleet_cacheable_billed_in = (
+                    c_billed_in if c_cacheable else 0
+                ) + acc["cacheable_billed_in"]
+                fleet_cacheable_read = (
+                    c_cache_read if c_cacheable else 0
+                ) + acc["cacheable_read"]
+                fleet_cache_savings = round(
+                    c_cache_savings_raw + acc["cache_savings_raw"], 4
+                )
+                fleet_compaction = c_compaction + acc["compaction"]
+                fleet_pruned = c_pruned + acc["pruned"]
+                subagent_count = acc["count"]
+                descendant_agent_seconds = acc["agent_seconds"]
+                subagent_models = sorted(acc["model_set"])
+                subagent_search_index = "\n".join(acc["field_values_out"])
+            else:
+                fleet_cost = round(c_cost, 2)
+                fleet_tokens = act_tok
+                fleet_steps = c_steps
+                fleet_billed_in = c_billed_in
+                fleet_cache_read = c_cache_read
+                fleet_cacheable_billed_in = c_billed_in if c_cacheable else 0
+                fleet_cacheable_read = c_cache_read if c_cacheable else 0
+                fleet_cache_savings = c_cache_savings
+                fleet_compaction = c_compaction
+                fleet_pruned = c_pruned
+                subagent_count = 0
+                descendant_agent_seconds = 0.0
+                subagent_models = []
+                subagent_search_index = ""
+            subagents_out = []
+            subagents_loaded = subagent_count == 0
+
         fleet_cache_hit_rate = _compute_cache_hit_rate(
             fleet_cacheable_read, fleet_cacheable_billed_in
-        )
-        fleet_compaction = c_compaction + sum(
-            d.get("compaction_count", 0) for d in all_desc
-        )
-        fleet_pruned = c_pruned + sum(d.get("pruned_tokens", 0) for d in all_desc)
-        subagent_count = len(all_desc)
-        descendant_agent_seconds = sum(
-            float(d.get("active_agent_seconds") or 0.0) for d in all_desc
         )
         fleet_agent_seconds = round(
             float(r["active_agent_seconds"] or 0.0) + descendant_agent_seconds, 1
@@ -2578,13 +2874,16 @@ def query_conversations_list(
                 "fleet_pruned_tokens": fleet_pruned,
                 "forked_from_id": r["forked_from_id"],
                 "fork_step_index": r["fork_step_index"],
-                "subagents": all_desc,
+                "subagents": subagents_out,
+                "subagents_loaded": subagents_loaded,
+                "subagent_models": subagent_models,
+                "subagent_search_index": subagent_search_index,
             }
         )
     return convs
 
 
-def query_session_details(conn, cid, tz=None):
+def query_session_details(conn, cid, tz=None, *, sync_quota: bool = False):
     cur = conn.cursor()
     conv = cur.execute("SELECT * FROM conversations WHERE id = ?", (cid,)).fetchone()
     if not conv:
@@ -2850,7 +3149,11 @@ def query_session_details(conn, cid, tz=None):
         blocks_by_step[idx].append(b_dict)
 
     target_tz = get_target_tz(tz)
-    quota_state = sync_and_get_quota_state(conn)
+    quota_state = (
+        sync_and_get_quota_state(conn)
+        if sync_quota
+        else get_cached_quota_state(conn)
+    )
     bucket_caps = _extract_bucket_capacities(quota_state)
     activity_profile = get_hourly_activity_profile(conn) if conn is not None else None
     conv_model = conv["model_name"] or "Gemini"
@@ -3283,7 +3586,7 @@ def get_analytics_data(
             return get_analytics_data(c, None, tz=tz, project=project)
 
     target_tz = get_target_tz(tz)
-    summary = query_summary_data(conn, tz=target_tz, project=project)
+    summary = query_summary_data(conn, tz=target_tz, project=project, sync_quota=True)
     convs = query_conversations_list(conn, limit=50, tz=target_tz, project=project)
     hourly_series = summary.get("hourly_series", [])
 
@@ -3326,5 +3629,5 @@ def get_conversation_details(
                 pass
             return get_conversation_details(c, target_cid, None, tz=tz)
 
-    return query_session_details(conn, target_cid, tz=tz)
+    return query_session_details(conn, target_cid, tz=tz, sync_quota=True)
 

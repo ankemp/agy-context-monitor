@@ -4,12 +4,16 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' fill='none'%3E%3Crect width='100' height='100' rx='22' fill='%230b0f19'/%3E%3Cpolygon points='50,15 20,82 34,82 50,42' fill='%234f46e5'/%3E%3Cpolygon points='50,15 20,82 14,75 44,12' fill='%230284c7' opacity='0.85'/%3E%3Cpolygon points='50,15 80,82 66,82 50,42' fill='%2306b6d4'/%3E%3Cpolygon points='50,15 80,82 86,75 56,12' fill='%230891b2' opacity='0.85'/%3E%3Cpolygon points='50,22 36,60 64,60' fill='%23a855f7' opacity='0.9'/%3E%3Cpolygon points='50,12 44,18 50,22 56,18' fill='%23ffffff'/%3E%3Cline x1='27' y1='62' x2='73' y2='62' stroke='%2338bdf8' stroke-width='4' stroke-linecap='round'/%3E%3Cline x1='31' y1='62' x2='69' y2='62' stroke='%23ffffff' stroke-width='1.5' stroke-linecap='round'/%3E%3Cpolyline points='20,82 50,15 80,82' stroke='%2338bdf8' stroke-width='1.5' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+  <!-- Preconnect hints for CDN origins (non-CORS to match <script> tags) -->
+  <link rel="preconnect" href="https://cdn.tailwindcss.com">
+  <link rel="preconnect" href="https://cdn.jsdelivr.net">
+  <link rel="preconnect" href="https://unpkg.com">
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Chart.js CDN -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js" defer></script>
   <!-- Lucide Icons -->
-  <script src="https://unpkg.com/lucide@latest"></script>
+  <script src="https://unpkg.com/lucide@latest" defer></script>
   <script>
     tailwind.config = {
       darkMode: 'class',
@@ -975,7 +979,7 @@
           </select>
           <div class="relative flex-1 min-w-[180px]">
             <i data-lucide="search" class="w-4 h-4 text-gray-400 absolute left-3 top-2.5"></i>
-            <input type="text" id="convSearch" oninput="filterConversations()" placeholder="Search title / ID / model..." class="w-full pl-9 pr-3 py-1.5 bg-dark-800 border border-dark-700 rounded-md text-xs text-gray-200 placeholder-gray-500 focus:outline-none focus:border-brand-500 transition">
+            <input type="text" id="convSearch" oninput="onConvSearchInput()" placeholder="Search title / ID / model..." class="w-full pl-9 pr-3 py-1.5 bg-dark-800 border border-dark-700 rounded-md text-xs text-gray-200 placeholder-gray-500 focus:outline-none focus:border-brand-500 transition">
           </div>
         </div>
       </div>
@@ -1261,7 +1265,7 @@
   {% if IS_STATIC_EXPORT %}
   {{ INLINE_JS | safe }}
 {% else %}
-  <script src="/static/script.js"></script>
+  <script src="/static/script.js" defer></script>
 {% endif %}
 </body>
 </html>

@@ -619,6 +619,74 @@ def test_large_db_rollup_self_heals_after_transient_forced_rebuild_failure(tmp_p
         conn.close()
 
 
+def test_ensure_rollups_synced_repairs_partial_hourly_model_rollups(tmp_path):
+    """Detects partially populated/drifted hourly_model_rollups and rebuilds from steps."""
+    from datetime import datetime, timezone
+    from context_monitor.db import (
+        ensure_rollups_synced,
+        invalidate_rollups_sync_cache,
+        refresh_conversation_rollups,
+    )
+    from context_monitor.quota import _sum_window_billed_cost_via_rollups
+
+    db_file = tmp_path / "partial_model_rollups.db"
+    init_db(db_file)
+    invalidate_rollups_sync_cache()
+
+    with get_db_connection(db_file) as conn:
+        conn.executemany(
+            "INSERT INTO conversations (id, title, model_name) VALUES (?, ?, ?)",
+            [
+                ("old", "Old Conv", "Gemini 4 Neon (High)"),
+                ("new", "New Conv", "Gemini 4 Neon (High)"),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, created_at, model_name,
+                est_tokens, billed_input_tokens, billed_output_tokens, billed_cost
+            ) VALUES (?, 1, ?, 'Gemini 4 Neon (High)', 1000, 10000, 1000, ?)
+            """,
+            [
+                ("old", "2026-12-02T12:30:00Z", 400.0),
+                ("new", "2026-12-10T12:30:00Z", 5.0),
+            ],
+        )
+        conn.commit()
+        refresh_conversation_rollups(conn, "old")
+        refresh_conversation_rollups(conn, "new")
+
+        # Simulate partial hourly_model_rollups: delete 'old' while leaving 'new'
+        conn.execute("DELETE FROM hourly_model_rollups WHERE conversation_id = 'old'")
+        conn.commit()
+        assert (
+            conn.execute("SELECT COUNT(*) FROM hourly_model_rollups").fetchone()[0] == 1
+        )
+
+        invalidate_rollups_sync_cache()
+        ensure_rollups_synced(conn)
+
+        step_agg = conn.execute(
+            "SELECT COALESCE(SUM(step_count), 0), COALESCE(SUM(billed_tokens), 0), COALESCE(SUM(billed_cost), 0.0) FROM hourly_step_rollups"
+        ).fetchone()
+        model_agg = conn.execute(
+            "SELECT COALESCE(SUM(step_count), 0), COALESCE(SUM(billed_tokens), 0), COALESCE(SUM(billed_cost), 0.0) FROM hourly_model_rollups"
+        ).fetchone()
+        assert model_agg[0] == step_agg[0] == 2
+        assert model_agg[1] == step_agg[1]
+        assert model_agg[2] == pytest.approx(step_agg[2], abs=1e-4)
+
+        old_cost = _sum_window_billed_cost_via_rollups(
+            conn,
+            datetime(2026, 12, 2, 0, 0, 0, tzinfo=timezone.utc),
+            datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc),
+            is_3p=False,
+        )
+        assert old_cost == pytest.approx(400.0, abs=1e-6)
+
+
+
 
 
 

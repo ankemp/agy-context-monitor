@@ -1968,6 +1968,65 @@ def test_rollup_stats_named_tuple_and_differ():
     assert _stats_differ(1, 500, 0.10, 1, 500, 0.10, 100, 50, 0.01, 100, 50, 0.02)
 
 
+def test_steps_covering_indexes_include_is_inherited_and_self_heal(tmp_path):
+    db_path = tmp_path / "covering_indexes.db"
+    init_db(db_path)
+
+    # Simulate an upgraded legacy DB whose covering indexes lack is_inherited
+    with get_db_connection(db_path) as conn:
+        conn.executescript("""
+            DROP INDEX IF EXISTS idx_steps_cat_tokens;
+            DROP INDEX IF EXISTS idx_steps_phase_tokens;
+            DROP INDEX IF EXISTS idx_steps_est_tokens;
+            DROP INDEX IF EXISTS idx_steps_created_cost;
+            CREATE INDEX idx_steps_cat_tokens ON steps(category, est_tokens);
+            CREATE INDEX idx_steps_phase_tokens ON steps(phase, est_tokens);
+            CREATE INDEX idx_steps_est_tokens ON steps(est_tokens DESC);
+            CREATE INDEX idx_steps_created_cost ON steps(created_at, model_name, billed_cost);
+            PRAGMA user_version = 4;
+        """)
+        conn.commit()
+
+    # Re-run init_db and confirm self-healing without bumping user_version
+    init_db(db_path)
+
+    with get_db_connection(db_path) as conn:
+        user_ver = conn.execute("PRAGMA user_version;").fetchone()[0]
+        assert user_ver == 4
+
+        expected_indexes = (
+            "idx_steps_cat_tokens",
+            "idx_steps_phase_tokens",
+            "idx_steps_est_tokens",
+            "idx_steps_created_cost",
+        )
+        for idx_name in expected_indexes:
+            cols = [r[2] for r in conn.execute(f"PRAGMA index_info({idx_name})").fetchall()]
+            assert "is_inherited" in cols, f"{idx_name} missing is_inherited: {cols}"
+
+        plans = [
+            (
+                "SELECT category, SUM(est_tokens) FROM steps WHERE category IS NOT NULL AND COALESCE(is_inherited, 0) = 0 GROUP BY category",
+                (),
+            ),
+            (
+                "SELECT phase, COUNT(*), SUM(est_tokens) FROM steps WHERE phase IS NOT NULL AND COALESCE(is_inherited, 0) = 0 GROUP BY phase",
+                (),
+            ),
+            (
+                "SELECT model_name, SUM(billed_cost) FROM steps INDEXED BY idx_steps_created_cost WHERE created_at >= ? AND created_at <= ? AND substr(replace(created_at, ' ', 'T'), 1, 19) >= ? AND replace(created_at, ' ', 'T') <= ? AND COALESCE(is_inherited, 0) = 0 GROUP BY model_name",
+                ("2026-01-01", "2026-12-31", "2026-01-01T00:00:00", "2026-12-31T23:59:59"),
+            ),
+        ]
+        for sql, params in plans:
+            plan_text = "\n".join(
+                str(row[3])
+                for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+            )
+            assert "COVERING INDEX" in plan_text, f"Expected COVERING INDEX in plan for:\n{sql}\nGot:\n{plan_text}"
+
+
+
 
 
 

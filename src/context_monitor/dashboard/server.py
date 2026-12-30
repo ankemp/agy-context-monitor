@@ -7,13 +7,14 @@ import gzip
 import os
 import sys
 import json
+import time
 import sqlite3
 import argparse
 import webbrowser
 import threading
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 from datetime import datetime
 from jinja2 import Environment, FileSystemLoader
 
@@ -24,6 +25,7 @@ if str(_src) not in sys.path:
 from context_monitor.db import get_db_connection, init_db  # noqa: E402
 from context_monitor.dashboard import api_routes, sse_stream  # noqa: E402
 from context_monitor.project import load_project_registry, resolve_project_name  # noqa: E402
+from context_monitor.quota import get_cached_quota_state  # noqa: E402
 
 DASHBOARD_DIR = Path(__file__).resolve().parent
 env = Environment(loader=FileSystemLoader(DASHBOARD_DIR / "templates"))
@@ -31,6 +33,7 @@ env = Environment(loader=FileSystemLoader(DASHBOARD_DIR / "templates"))
 # In-memory API response cache invalidated automatically via SQLite PRAGMA data_version
 _API_CACHE_LOCK = threading.Lock()
 _API_CACHE = {}
+_CACHE_GENERATION: int = 0
 _MONITOR_CONNS = {}
 _MONITOR_INOS = {}
 _LAST_DATA_VERSIONS = {}
@@ -39,22 +42,107 @@ _ACTIVE_DB = None
 _INFLIGHT_LOCK = threading.Lock()
 _INFLIGHT_KEYS = {}
 
+_BG_QUOTA_LOCK = threading.Lock()
+_BG_QUOTA_INFLIGHT = False
+_BG_QUOTA_LAST_ATTEMPT: dict[str, float] = {}
+_BG_QUOTA_COOLDOWN_SECONDS: float = 15.0
+
+
+def _snapshot_quota_rows(rows: list[dict]) -> tuple:
+    return tuple(
+        sorted(
+            (
+                str(r.get("bucket_id") or ""),
+                r.get("remaining_fraction"),
+                r.get("reset_time"),
+                r.get("calibrated_capacity"),
+            )
+            for r in rows
+        )
+    )
+
+
+def trigger_background_quota_refresh(
+    db_path: Path | str | None = None, *, force: bool = False
+) -> bool:
+    """Runs a single-flight background live quota sync and broadcasts SSE on change."""
+    global _BG_QUOTA_INFLIGHT
+    if db_path is None:
+        return False
+    resolved_key = str(Path(db_path).resolve())
+    now = time.monotonic()
+    with _BG_QUOTA_LOCK:
+        if _BG_QUOTA_INFLIGHT:
+            return False
+        last = _BG_QUOTA_LAST_ATTEMPT.get(resolved_key)
+        if (
+            not force
+            and last is not None
+            and (now - last) < _BG_QUOTA_COOLDOWN_SECONDS
+        ):
+            return False
+        _BG_QUOTA_INFLIGHT = True
+        _BG_QUOTA_LAST_ATTEMPT[resolved_key] = now
+
+    def _worker():
+        global _BG_QUOTA_INFLIGHT
+        try:
+            conn = get_db_connection(db_path)
+            try:
+                from context_monitor.quota import sync_and_get_quota_state
+
+                before_snap = _snapshot_quota_rows(get_cached_quota_state(conn))
+                sync_and_get_quota_state(conn)
+                after_snap = _snapshot_quota_rows(get_cached_quota_state(conn))
+                changed = before_snap != after_snap
+                if changed:
+                    clear_api_cache()
+                fresh_quota = api_routes.query_quota_data(conn, allow_live_sync=False)
+            finally:
+                conn.close()
+
+            with sse_stream.SSE_LOCK:
+                has_clients = bool(sse_stream.SSE_CLIENTS)
+            if has_clients and (changed or force):
+                sse_stream.broadcast_sse("quota_update", {"quota": fresh_quota})
+        except Exception as exc:
+            sys.stderr.write(f"[quota-refresh] Background sync failed: {exc}\n")
+        finally:
+            with _BG_QUOTA_LOCK:
+                _BG_QUOTA_INFLIGHT = False
+
+    thread = threading.Thread(target=_worker, name="bg-quota-refresh", daemon=True)
+    try:
+        thread.start()
+    except Exception:
+        with _BG_QUOTA_LOCK:
+            _BG_QUOTA_INFLIGHT = False
+        raise
+    return True
+
 
 def clear_api_cache():
     """Explicitly clears the in-memory API cache and resets tracked data versions."""
-    global _ACTIVE_DB
+    global _ACTIVE_DB, _CACHE_GENERATION
     with _API_CACHE_LOCK:
         _API_CACHE.clear()
         _LAST_DATA_VERSIONS.clear()
         _ACTIVE_DB = None
+        _CACHE_GENERATION += 1
+    with _BG_QUOTA_LOCK:
+        _BG_QUOTA_LAST_ATTEMPT.clear()
     with _INFLIGHT_LOCK:
         for key in list(_INFLIGHT_KEYS):
             if not _INFLIGHT_KEYS[key].locked():
                 del _INFLIGHT_KEYS[key]
     try:
-        from context_monitor.quota import invalidate_activity_profile_cache
+        from context_monitor.quota import (
+            invalidate_activity_profile_cache,
+            invalidate_weekly_cycle_cache,
+        )
 
         invalidate_activity_profile_cache()
+        invalidate_weekly_cycle_cache()
     except Exception:
         pass
     try:
@@ -90,11 +178,11 @@ def _extract_db_path(conn: sqlite3.Connection) -> str | None:
 
 
 def get_cached_api_response(conn, cache_key: str, compute_fn):
-    global _ACTIVE_DB
+    global _ACTIVE_DB, _CACHE_GENERATION
     db_path = _extract_db_path(conn)
 
     def _resolve_target_and_check():
-        global _ACTIVE_DB
+        global _ACTIVE_DB, _CACHE_GENERATION
         mon_conn = None
         if db_path:
             cur_ino = None
@@ -160,16 +248,18 @@ def get_cached_api_response(conn, cache_key: str, compute_fn):
         last_dv = _LAST_DATA_VERSIONS.get(target_key)
         if target_key != _ACTIVE_DB or last_dv is None or dv != last_dv:
             _API_CACHE.clear()
+            _CACHE_GENERATION += 1
             _ACTIVE_DB = target_key
             _LAST_DATA_VERSIONS[target_key] = dv
 
+        gen = _CACHE_GENERATION
         if cache_key in _API_CACHE:
-            return _API_CACHE[cache_key], target_key, dv, mon_conn
-        return None, target_key, dv, mon_conn
+            return _API_CACHE[cache_key], target_key, dv, gen, mon_conn
+        return None, target_key, dv, gen, mon_conn
 
     # 1. Fast cache hit check
     with _API_CACHE_LOCK:
-        cached, target_key, dv, mon_conn = _resolve_target_and_check()
+        cached, target_key, dv, gen, mon_conn = _resolve_target_and_check()
         if cached is not None:
             return cached
 
@@ -180,7 +270,7 @@ def get_cached_api_response(conn, cache_key: str, compute_fn):
 
     with flight_lock:
         with _API_CACHE_LOCK:
-            cached, target_key, dv, mon_conn = _resolve_target_and_check()
+            cached, target_key, dv, gen, mon_conn = _resolve_target_and_check()
             if cached is not None:
                 return cached
 
@@ -190,16 +280,22 @@ def get_cached_api_response(conn, cache_key: str, compute_fn):
 
         serialized = json.dumps(data).encode("utf-8")
         with _API_CACHE_LOCK:
-            if _ACTIVE_DB == target_key:
+            if (
+                _ACTIVE_DB == target_key
+                and gen == _CACHE_GENERATION
+                and _LAST_DATA_VERSIONS.get(target_key) == dv
+            ):
                 if db_path and mon_conn is not None:
                     try:
-                        current_dv = mon_conn.execute("PRAGMA data_version;").fetchone()[0]
+                        current_dv = mon_conn.execute(
+                            "PRAGMA data_version;"
+                        ).fetchone()[0]
                     except Exception:
-                        current_dv = dv
+                        current_dv = None
+                    if current_dv == dv:
+                        _API_CACHE[cache_key] = serialized
                 else:
-                    current_dv = dv
-                _LAST_DATA_VERSIONS[target_key] = current_dv
-                _API_CACHE[cache_key] = serialized
+                    _API_CACHE[cache_key] = serialized
         return serialized
 
 
@@ -273,8 +369,12 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
 
             try:
                 conn_quota = get_db_connection()
+                active_db_path = None
                 try:
-                    quota_initial = api_routes.query_quota_data(conn_quota)
+                    active_db_path = _extract_db_path(conn_quota)
+                    quota_initial = api_routes.query_quota_data(
+                        conn_quota, allow_live_sync=False
+                    )
                 except Exception:
                     quota_initial = None
                 finally:
@@ -286,6 +386,9 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 init_msg = f"event: connected\ndata: {json.dumps(init_data)}\n\n"
                 self.wfile.write(init_msg.encode("utf-8"))
                 self.wfile.flush()
+
+                if active_db_path:
+                    trigger_background_quota_refresh(db_path=active_db_path)
 
                 while True:
                     try:
@@ -306,6 +409,11 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         if path == "/api/quota":
             model_param = qs.get("model", [None])[0]
             cost_param = qs.get("cost", qs.get("billed_cost", [0.0]))[0]
+            allow_live_sync = qs.get("cached", ["0"])[0].lower() not in (
+                "1",
+                "true",
+                "yes",
+            )
             try:
                 cost_val = float(cost_param) if cost_param is not None else 0.0
             except (ValueError, TypeError):
@@ -313,7 +421,10 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             conn = get_db_connection()
             try:
                 data = api_routes.query_quota_data(
-                    conn, model_name=model_param, billed_cost=cost_val
+                    conn,
+                    model_name=model_param,
+                    billed_cost=cost_val,
+                    allow_live_sync=allow_live_sync,
                 )
                 serialized = json.dumps(data).encode("utf-8")
                 self._send_bytes(
@@ -406,14 +517,42 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 elif path == "/api/conversations":
                     limit = int(qs.get("limit", [200])[0])
                     view_mode = qs.get("view", qs.get("mode", ["hierarchy"]))[0]
+                    include_subagents = qs.get("include_subagents", ["true"])[
+                        0
+                    ].lower() not in ("false", "0", "no")
                     return api_routes.query_conversations_list(
-                        conn, limit, target_tz, project_param, view_mode
+                        conn,
+                        limit,
+                        target_tz,
+                        project_param,
+                        view_mode,
+                        include_subagents=include_subagents,
                     )
+                elif path.startswith("/api/conversations/") and path.rstrip(
+                    "/"
+                ).endswith("/subagents"):
+                    parts = path.rstrip("/").split("/")
+                    if len(parts) == 4:
+                        return ("error", 400, "Missing conversation root_id")
+                    if len(parts) != 5:
+                        return ("error", 404, "Not found")
+                    root_id = unquote(parts[3]).strip()
+                    if not root_id:
+                        return ("error", 400, "Missing conversation root_id")
+                    subagents = api_routes.query_conversation_subagents(
+                        conn, root_id, target_tz
+                    )
+                    if subagents is None:
+                        return ("error", 404, "Conversation not found")
+                    return subagents
                 elif path.startswith("/api/session/") or (
                     path.startswith("/api/conversations/")
                     and path.rstrip("/") != "/api/conversations"
                 ):
-                    session_id = path.rstrip("/").split("/")[-1]
+                    parts = path.rstrip("/").split("/")
+                    if len(parts) != 4:
+                        return ("error", 404, "Not found")
+                    session_id = unquote(parts[3]).strip()
                     session_data = api_routes.query_session_details(
                         conn, session_id, target_tz
                     )
@@ -448,6 +587,11 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 else:
                     return ("error", 404, "Not found")
 
+            if path == "/api/summary":
+                active_db_path = _extract_db_path(conn)
+                if active_db_path:
+                    trigger_background_quota_refresh(db_path=active_db_path)
+
             res = get_cached_api_response(conn, cache_key, compute)
             if isinstance(res, tuple) and res[0] == "error":
                 self.send_error(res[1], res[2])
@@ -480,6 +624,7 @@ def build_static_bundle(
 ) -> dict:
     """Builds the comprehensive offline static data dictionary for standalone HTML exports."""
     target_tz = api_routes.get_target_tz(target_tz)
+    quota = api_routes.query_quota_data(conn)
     summary = api_routes.query_summary_data(conn, target_tz, project)
     timeline = api_routes.query_timeline_data(conn, None, target_tz, project)
     timeline_cycle = api_routes.query_timeline_data(
@@ -495,7 +640,6 @@ def build_static_bundle(
         if include_conversations
         else []
     )
-    quota = api_routes.query_quota_data(conn)
     quota_resets = api_routes.query_quota_resets(conn, target_tz)
     return {
         "summary": summary,
@@ -537,38 +681,66 @@ def export_standalone_html(
       const STATIC_DATA = {json.dumps(static_data)};
       
       window.fetch = async function(url) {{
+        const okJson = (v) => ({{ ok: true, status: 200, json: async () => v }});
+        const errJson = (status, msg) => ({{ ok: false, status, json: async () => ({{ error: msg }}) }});
         const urlStr = (url && url.url) ? url.url : (url && url.href ? url.href : String(url));
-        if (urlStr.includes('/api/summary')) return {{ json: async () => STATIC_DATA.summary }};
-        if (urlStr.includes('/api/quota-resets')) {{
+        const noHash = urlStr.split('#')[0];
+        const cleanUrl = noHash.split('?')[0];
+        let trimmedUrl = cleanUrl;
+        while (trimmedUrl.endsWith('/')) trimmedUrl = trimmedUrl.slice(0, -1);
+        const apiIdx = trimmedUrl.indexOf('/api/');
+        const pathOnly = apiIdx !== -1 ? trimmedUrl.slice(apiIdx) : trimmedUrl;
+        const parts = pathOnly.split('/');
+        if (noHash.includes('/api/summary')) return okJson(STATIC_DATA.summary);
+        if (noHash.includes('/api/quota-resets')) {{
           const resets = STATIC_DATA.quota_resets || [];
-          const qIdx = urlStr.indexOf('?');
+          const qIdx = noHash.indexOf('?');
           if (qIdx !== -1 && typeof URLSearchParams !== 'undefined') {{
-            const params = new URLSearchParams(urlStr.slice(qIdx + 1));
+            const params = new URLSearchParams(noHash.slice(qIdx + 1));
             const scope = (params.get('scope') || 'all').toLowerCase();
             const bucketId = params.get('bucket_id');
             let filtered = resets;
             if (scope === 'weekly') filtered = filtered.filter(e => Boolean(e && (e.is_weekly || String(e.window || '').toLowerCase() === 'weekly')));
             else if (scope === '5h') filtered = filtered.filter(e => Boolean(e && (String(e.window || '').toLowerCase() === '5h' || (!e.is_weekly && String(e.bucket_id || '').toLowerCase().includes('5h')))));
             if (bucketId && bucketId.toLowerCase() !== 'all') filtered = filtered.filter(e => e && e.bucket_id === bucketId);
-            return {{ json: async () => filtered }};
+            return okJson(filtered);
           }}
-          return {{ json: async () => resets }};
+          return okJson(resets);
         }}
-        if (urlStr.includes('/api/quota')) return {{ json: async () => STATIC_DATA.quota }};
-        if (urlStr.includes('/api/timeline')) {{
-          if (urlStr.toLowerCase().includes('days=cycle') && STATIC_DATA.timeline_cycle) {{
-            return {{ json: async () => STATIC_DATA.timeline_cycle }};
+        if (noHash.includes('/api/quota')) return okJson(STATIC_DATA.quota);
+        if (noHash.includes('/api/timeline')) {{
+          if (noHash.toLowerCase().includes('days=cycle') && STATIC_DATA.timeline_cycle) {{
+            return okJson(STATIC_DATA.timeline_cycle);
           }}
-          return {{ json: async () => STATIC_DATA.timeline }};
+          return okJson(STATIC_DATA.timeline);
         }}
-        if (urlStr.includes('/api/cost-by-project')) return {{ json: async () => STATIC_DATA.cost_by_project }};
-        if (urlStr.includes('/api/tools')) return {{ json: async () => STATIC_DATA.tools }};
-        if (urlStr.includes('/api/mcp')) return {{ json: async () => STATIC_DATA.mcp }};
-        if (urlStr.includes('/api/hot-files')) return {{ json: async () => STATIC_DATA.hot_files }};
-        if (urlStr.includes('/api/activity-matrix')) return {{ json: async () => STATIC_DATA.activity_matrix }};
-        if (urlStr.includes('/api/conversations')) return {{ json: async () => STATIC_DATA.conversations }};
-        if (urlStr.includes('/api/projects')) return {{ json: async () => [] }};
-        return {{ json: async () => ({{}}) }};
+        if (noHash.includes('/api/cost-by-project')) return okJson(STATIC_DATA.cost_by_project);
+        if (noHash.includes('/api/tools')) return okJson(STATIC_DATA.tools);
+        if (noHash.includes('/api/mcp')) return okJson(STATIC_DATA.mcp);
+        if (noHash.includes('/api/hot-files')) return okJson(STATIC_DATA.hot_files);
+        if (noHash.includes('/api/activity-matrix')) return okJson(STATIC_DATA.activity_matrix);
+        if (pathOnly === '/api/conversations') return okJson(STATIC_DATA.conversations);
+        if (pathOnly.startsWith('/api/conversations/')) {{
+          if (parts.length === 4 && parts[3] === 'subagents') {{
+            return errJson(400, 'Missing conversation root_id');
+          }}
+          if (parts.length === 5 && parts[4] === 'subagents') {{
+            let rootId = '';
+            try {{
+              rootId = decodeURIComponent(parts[3]).trim();
+            }} catch (e) {{
+              return errJson(400, 'Invalid conversation root_id');
+            }}
+            if (!rootId) {{
+              return errJson(400, 'Missing conversation root_id');
+            }}
+            const c = (STATIC_DATA.conversations || []).find(item => item && item.id === rootId);
+            return okJson(c ? (c.subagents || []) : []);
+          }}
+          return errJson(404, 'Not found');
+        }}
+        if (noHash.includes('/api/projects')) return okJson([]);
+        return okJson({{}});
       }};
     </script>
     """
