@@ -18,6 +18,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from context_monitor.tools import (
+    COMMAND_ACTION_TOOLS,
+    EDIT_ACTION_TOOLS,
+    FILE_VIEW_TOOLS,
+    READ_ACTION_TOOLS,
+    SAVED_TIME_TOOLS,
+)
+
 __all__ = [
     "DEFAULT_DB_PATH",
     "TABLES_SQL",
@@ -34,6 +42,7 @@ __all__ = [
     "get_latest_quota_reset",
     "has_column",
     "non_inherited_sql",
+    "query_saved_action_counts",
     "refresh_conversation_rollups",
     "ensure_rollups_synced",
     "invalidate_rollups_sync_cache",
@@ -324,6 +333,44 @@ def non_inherited_sql(
         return ""
     col = f"{alias}.is_inherited" if alias else "is_inherited"
     return f" AND COALESCE({col}, 0) = 0"
+
+
+def query_saved_action_counts(
+    cur: sqlite3.Cursor, project: str | None = None
+) -> tuple[int, int, int, int]:
+    """Return (total_views, reads_cnt, cmds_cnt, edits_cnt) excluding inherited rows."""
+    te_non_inh = non_inherited_sql(cur, "tool_executions")
+    placeholders = ",".join("?" for _ in SAVED_TIME_TOOLS)
+    if not project:
+        where_tool = te_non_inh
+        params: tuple[str, ...] = ()
+    elif project == "(unassigned)":
+        where_tool = (
+            " AND conversation_id IN "
+            "(SELECT id FROM conversations WHERE project IS NULL OR project = '')"
+            f"{te_non_inh}"
+        )
+        params = ()
+    else:
+        where_tool = (
+            " AND conversation_id IN "
+            "(SELECT id FROM conversations WHERE project = ?)"
+            f"{te_non_inh}"
+        )
+        params = (project,)
+
+    rows = cur.execute(
+        f"SELECT tool_name, COUNT(*) FROM tool_executions "
+        f"WHERE tool_name IN ({placeholders}){where_tool} "
+        f"GROUP BY tool_name",
+        SAVED_TIME_TOOLS + params,
+    ).fetchall()
+    counts = {row[0]: int(row[1]) for row in rows}
+    total_views = sum(counts.get(t, 0) for t in FILE_VIEW_TOOLS)
+    reads_cnt = sum(counts.get(t, 0) for t in READ_ACTION_TOOLS)
+    cmds_cnt = sum(counts.get(t, 0) for t in COMMAND_ACTION_TOOLS)
+    edits_cnt = sum(counts.get(t, 0) for t in EDIT_ACTION_TOOLS)
+    return (total_views, reads_cnt, cmds_cnt, edits_cnt)
 
 
 def _add_missing_columns(

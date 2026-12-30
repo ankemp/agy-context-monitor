@@ -13,6 +13,7 @@ from context_monitor.db import (
     get_quota_state,
     init_db,
     insert_quota_reset_events,
+    query_saved_action_counts,
     refresh_conversation_rollups,
     upsert_quota_state,
 )
@@ -51,7 +52,9 @@ from context_monitor.project import (
 from context_monitor.timings import (
     AFK_THRESHOLD_SECONDS,
     COMMAND_ACTION_TOOLS,
+    DIR_LIST_TOOLS,
     EDIT_ACTION_TOOLS,
+    FILE_PATTERN_SEARCH_TOOLS,
     FILE_SEARCH_TOOLS,
     FILE_VIEW_TOOLS,
     MAX_AGENT_STEP_DELTA_SECONDS,
@@ -65,6 +68,10 @@ from context_monitor.timings import (
     calculate_saved_seconds,
     compute_session_timings,
     estimate_prompt_pairing_seconds,
+)
+from context_monitor.tools import (
+    count_edited_lines,
+    extract_tool_target_path,
 )
 from context_monitor.pricing import (
     StepCostBreakdown,
@@ -94,6 +101,7 @@ __all__ = [
     "insert_quota_reset_events",
     "get_quota_reset_events",
     "get_latest_quota_reset",
+    "query_saved_action_counts",
     "refresh_conversation_rollups",
     "ensure_rollups_synced",
     "BlockParser",
@@ -132,11 +140,15 @@ __all__ = [
     "MAX_AGENT_STEP_DELTA_SECONDS",
     "MAX_ASYNC_WAKEUP_DELTA_SECONDS",
     "FILE_VIEW_TOOLS",
+    "FILE_PATTERN_SEARCH_TOOLS",
+    "DIR_LIST_TOOLS",
     "FILE_SEARCH_TOOLS",
     "READ_ACTION_TOOLS",
     "COMMAND_ACTION_TOOLS",
     "EDIT_ACTION_TOOLS",
     "SAVED_TIME_TOOLS",
+    "extract_tool_target_path",
+    "count_edited_lines",
     "SAVED_SECONDS_PER_READ",
     "SAVED_SECONDS_PER_CMD",
     "SAVED_SECONDS_PER_EDIT",

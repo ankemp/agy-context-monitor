@@ -37,6 +37,8 @@ def test_package_exports():
         "MAX_AGENT_STEP_DELTA_SECONDS",
         "MAX_ASYNC_WAKEUP_DELTA_SECONDS",
         "FILE_VIEW_TOOLS",
+        "FILE_PATTERN_SEARCH_TOOLS",
+        "DIR_LIST_TOOLS",
         "FILE_SEARCH_TOOLS",
         "READ_ACTION_TOOLS",
         "COMMAND_ACTION_TOOLS",
