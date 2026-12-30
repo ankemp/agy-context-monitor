@@ -10274,6 +10274,356 @@ def test_index_html_defers_non_critical_scripts_and_keeps_static_export_valid(
     assert "function ensureChartInitialized" in exported_html
 
 
+def test_trigger_background_quota_refresh_none_and_per_db_cooldown(
+    tmp_path: Path, monkeypatch
+):
+    """trigger_background_quota_refresh rejects None, scopes cooldown per DB, resets on clear_api_cache, and resets inflight on Thread.start error."""
+    import context_monitor.quota as quota_mod
+
+    db_a = tmp_path / "quota_a.db"
+    db_b = tmp_path / "quota_b.db"
+    init_db(db_a)
+    init_db(db_b)
+
+    server.clear_api_cache()
+    with server._BG_QUOTA_LOCK:
+        server._BG_QUOTA_INFLIGHT = False
+
+    started_dbs: list[str] = []
+    done_event = threading.Event()
+
+    def _fake_sync(conn):
+        row = conn.execute("PRAGMA database_list;").fetchall()[0]
+        started_dbs.append(str(Path(row[2]).resolve()))
+        done_event.set()
+        return []
+
+    monkeypatch.setattr(quota_mod, "sync_and_get_quota_state", _fake_sync)
+    monkeypatch.setattr(
+        quota_mod,
+        "discover_language_server_credentials",
+        lambda *args, **kwargs: (None, None),
+    )
+
+    def _wait_idle():
+        pause = threading.Event()
+        for _ in range(100):
+            with server._BG_QUOTA_LOCK:
+                if not server._BG_QUOTA_INFLIGHT:
+                    return True
+            pause.wait(0.02)
+        return False
+
+    # 1. db_path=None returns False immediately without recording cooldown or blocking db_a
+    before_attempt = dict(server._BG_QUOTA_LAST_ATTEMPT)
+    assert server.trigger_background_quota_refresh(None, force=False) is False
+    assert server._BG_QUOTA_LAST_ATTEMPT == before_attempt
+    assert server.trigger_background_quota_refresh(db_a, force=False) is True
+    assert done_event.wait(timeout=2)
+    assert _wait_idle()
+
+    # 2. Within 15s cooldown: db_a suppressed, distinct db_b NOT suppressed
+    done_event.clear()
+    assert server.trigger_background_quota_refresh(db_a, force=False) is False
+    assert server.trigger_background_quota_refresh(db_b, force=False) is True
+    assert done_event.wait(timeout=2)
+    assert _wait_idle()
+
+    # 3. clear_api_cache() resets cooldown so db_a can refresh immediately with force=False
+    done_event.clear()
+    server.clear_api_cache()
+    assert server.trigger_background_quota_refresh(db_a, force=False) is True
+    assert done_event.wait(timeout=2)
+    assert _wait_idle()
+
+    # 4. If Thread.start raises RuntimeError, _BG_QUOTA_INFLIGHT resets to False
+    def _boom_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _boom_start)
+    server.clear_api_cache()
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        server.trigger_background_quota_refresh(db_a, force=True)
+    with server._BG_QUOTA_LOCK:
+        assert server._BG_QUOTA_INFLIGHT is False
+
+
+def test_get_cached_api_response_prevents_stale_writeback_on_concurrent_mutation(
+    tmp_path: Path,
+):
+    """Out-of-band DB writes or clear_api_cache() during compute_fn must prevent stale writeback."""
+    db_file = tmp_path / "cache_race.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (id, title, project, created_at, updated_at)
+            VALUES ('race-1', 'Initial Title', 'proj-race', '2026-10-14T10:00:00Z', '2026-10-14T10:00:00Z')
+            """
+        )
+        conn.commit()
+
+    server.clear_api_cache()
+
+    # Case A: out-of-band writer advances PRAGMA data_version while compute_fn is running
+    with get_db_connection(db_file) as conn:
+        def _compute_stale_with_oob_write():
+            with get_db_connection(db_file) as writer:
+                writer.execute(
+                    "UPDATE conversations SET title = 'Fresh Title' WHERE id = 'race-1'"
+                )
+                writer.commit()
+            return {"value": "stale"}
+
+        first = json.loads(
+            server.get_cached_api_response(
+                conn, "/api/test-race", _compute_stale_with_oob_write
+            ).decode("utf-8")
+        )
+        assert first == {"value": "stale"}
+
+        second = json.loads(
+            server.get_cached_api_response(
+                conn, "/api/test-race", lambda: {"value": "fresh"}
+            ).decode("utf-8")
+        )
+        assert second == {"value": "fresh"}
+
+    # Case B: clear_api_cache() runs mid-flight during compute_fn
+    server.clear_api_cache()
+    with get_db_connection(db_file) as conn:
+        def _compute_stale_with_clear():
+            server.clear_api_cache()
+            return {"value": "stale"}
+
+        first_b = json.loads(
+            server.get_cached_api_response(
+                conn, "/api/test-race-clear", _compute_stale_with_clear
+            ).decode("utf-8")
+        )
+        assert first_b == {"value": "stale"}
+
+        second_b = json.loads(
+            server.get_cached_api_response(
+                conn, "/api/test-race-clear", lambda: {"value": "fresh"}
+            ).decode("utf-8")
+        )
+        assert second_b == {"value": "fresh"}
+
+
+def test_http_conversation_routes_strict_segments_and_unquote(tmp_path: Path):
+    """Validates strict path segment counts and URL unquoting on /api/conversations/* routes."""
+    import urllib.error
+
+    db_file = tmp_path / "test_http_strict_routes.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                active_agent_seconds, active_pairing_seconds
+            ) VALUES
+            ('bar', 'Bar Root', 'proj-r', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T10:00:00Z', '2026-10-14T10:30:00Z',
+             5, 10000, 1.50, 8000, 2000,
+             NULL, 'bar', 0, NULL, NULL, NULL, 100.0, 50.0),
+            ('bar-sub', 'Bar Sub', 'proj-r', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T10:05:00Z', '2026-10-14T10:20:00Z',
+             3, 5000, 0.75, 4000, 1000,
+             'bar', 'bar', 1, 'Worker', 'self', 2, 60.0, 0.0),
+            ('conv with space', 'Space Root', 'proj-r', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T11:00:00Z', '2026-10-14T11:30:00Z',
+             5, 10000, 1.50, 8000, 2000,
+             NULL, 'conv with space', 0, NULL, NULL, NULL, 100.0, 50.0),
+            ('space-sub', 'Space Sub', 'proj-r', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T11:05:00Z', '2026-10-14T11:20:00Z',
+             3, 5000, 0.75, 4000, 1000,
+             'conv with space', 'conv with space', 1, 'Worker', 'self', 2, 60.0, 0.0)
+            """
+        )
+        conn.commit()
+
+    server.clear_api_cache()
+    with (
+        patch(
+            "context_monitor.dashboard.server.get_db_connection",
+            lambda *args, **kwargs: get_db_connection(db_file),
+        ),
+        patch(
+            "context_monitor.quota.discover_language_server_credentials",
+            return_value=(None, None),
+        ),
+    ):
+        httpd = server.DashboardServer(("127.0.0.1", 0), server.DashboardHTTPHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(
+                    f"{base_url}/api/conversations/foo/bar/subagents", timeout=5
+                )
+            assert exc_info.value.code == 404
+
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(
+                    f"{base_url}/api/conversations/subagents", timeout=5
+                )
+            assert exc_info.value.code == 400
+
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(
+                    f"{base_url}/api/conversations/foo/bar", timeout=5
+                )
+            assert exc_info.value.code == 404
+
+            with urllib.request.urlopen(
+                f"{base_url}/api/conversations/conv%20with%20space", timeout=5
+            ) as resp:
+                assert resp.status == 200
+                details = json.loads(resp.read().decode("utf-8"))
+                assert details["conversation"]["id"] == "conv with space"
+
+            with urllib.request.urlopen(
+                f"{base_url}/api/conversations/conv%20with%20space/subagents",
+                timeout=5,
+            ) as resp:
+                assert resp.status == 200
+                descs = json.loads(resp.read().decode("utf-8"))
+                assert len(descs) == 1
+                assert descs[0]["id"] == "space-sub"
+        finally:
+            httpd.shutdown()
+            thread.join(timeout=2)
+
+
+def test_static_export_fetch_shim_fragment_and_ok_flag(tmp_path: Path):
+    """Static export window.fetch shim must return ok/status, strip #fragments, and strictly route /api/conversations/*."""
+    db_file = tmp_path / "static_shim.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, billed_cost, billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_role, subagent_type, invoking_step_index,
+                active_agent_seconds, active_pairing_seconds
+            ) VALUES
+            ('root-1', 'Root 1', 'proj-s', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T10:00:00Z', '2026-10-14T10:30:00Z',
+             5, 10000, 1.50, 8000, 2000,
+             NULL, 'root-1', 0, NULL, NULL, NULL, 100.0, 50.0),
+            ('sub-1', 'Sub 1', 'proj-s', 'Gemini 3.8 Flash (High)',
+             '2026-10-14T10:05:00Z', '2026-10-14T10:20:00Z',
+             3, 5000, 0.75, 4000, 1000,
+             'root-1', 'root-1', 1, 'Worker', 'self', 2, 60.0, 0.0)
+            """
+        )
+        conn.commit()
+
+    out_file = tmp_path / "static_shim.html"
+    with (
+        patch(
+            "context_monitor.dashboard.server.init_db",
+            lambda: init_db(db_file),
+        ),
+        patch(
+            "context_monitor.dashboard.server.get_db_connection",
+            lambda *args, **kwargs: get_db_connection(db_file),
+        ),
+        patch(
+            "context_monitor.quota.discover_language_server_credentials",
+            return_value=(None, None),
+        ),
+    ):
+        server.export_standalone_html(out_file, include_conversations=True)
+
+    html = out_file.read_text(encoding="utf-8")
+    embedded_match = re.search(
+        r"<script>(\s*const IS_STATIC_EXPORT = true;[\s\S]*?)</script>", html
+    )
+    assert embedded_match is not None
+    embedded_js = embedded_match.group(1)
+    embedded_js_json = json.dumps(embedded_js)
+
+    node_script = f"""
+    const window = {{}};
+    const evalEmbedded = new Function('window', {embedded_js_json} + '; return {{ STATIC_DATA, IS_STATIC_EXPORT }};');
+    const {{ STATIC_DATA }} = evalEmbedded(window);
+
+    (async () => {{
+      const sumRes = await window.fetch('/api/summary');
+      if (sumRes.ok !== true || sumRes.status !== 200) {{
+        throw new Error('Expected ok:true, status:200 for /api/summary, got ' + JSON.stringify({{ ok: sumRes.ok, status: sumRes.status }}));
+      }}
+
+      const subRes = await window.fetch('/api/conversations/root-1/subagents?tz=UTC#section');
+      const subData = await subRes.json();
+      if (subRes.ok !== true || subRes.status !== 200 || !Array.isArray(subData) || subData.length !== 1 || subData[0].id !== 'sub-1') {{
+        throw new Error('Unexpected subagents response: ' + JSON.stringify({{ ok: subRes.ok, status: subRes.status, subData }}));
+      }}
+
+      const missingIdRes = await window.fetch('/api/conversations/subagents');
+      if (missingIdRes.ok !== false || missingIdRes.status !== 400) {{
+        throw new Error('Expected ok:false, status:400 for /api/conversations/subagents, got ' + JSON.stringify({{ ok: missingIdRes.ok, status: missingIdRes.status }}));
+      }}
+
+      const extraSegRes = await window.fetch('/api/conversations/foo/bar/subagents');
+      if (extraSegRes.ok !== false || extraSegRes.status !== 404) {{
+        throw new Error('Expected ok:false, status:404 for /api/conversations/foo/bar/subagents, got ' + JSON.stringify({{ ok: extraSegRes.ok, status: extraSegRes.status }}));
+      }}
+
+      const convRes = await window.fetch('/api/conversations');
+      const convData = await convRes.json();
+      if (convRes.ok !== true || convRes.status !== 200 || convData.length !== STATIC_DATA.conversations.length) {{
+        throw new Error('Expected ok:true, status:200 with full list for /api/conversations');
+      }}
+
+      const qRes = await window.fetch('/api/quota-resets?scope=weekly#frag');
+      if (qRes.ok !== true || qRes.status !== 200) {{
+        throw new Error('Expected ok:true, status:200 for /api/quota-resets?scope=weekly#frag');
+      }}
+
+      console.log('OK');
+    }})().catch(err => {{
+      console.error(err);
+      process.exit(1);
+    }});
+    """
+
+    proc = subprocess.run(
+        ["node", "-e", node_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+
+def test_broadcast_sse_fallback_invalidates_weekly_cycle_cache(monkeypatch):
+    """If server.clear_api_cache raises in broadcast_sse, weekly cycle cache must still be invalidated."""
+    import context_monitor.quota as quota_mod
+    from context_monitor.dashboard import sse_stream
+
+    called = []
+    monkeypatch.setattr(sse_stream, "_CHANGE_CALLBACKS", [])
+    monkeypatch.setattr(
+        server,
+        "clear_api_cache",
+        lambda: (_ for _ in ()).throw(RuntimeError("clear failed")),
+    )
+    monkeypatch.setattr(
+        quota_mod, "invalidate_weekly_cycle_cache", lambda: called.append(True)
+    )
+    sse_stream.broadcast_sse("db_update", {})
+    assert len(called) == 1
+
+
 
 
 

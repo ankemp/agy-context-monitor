@@ -41,9 +41,13 @@ def broadcast_sse(event_name: str, data: dict):
             pass
 
         try:
-            from context_monitor.quota import invalidate_activity_profile_cache
+            from context_monitor.quota import (
+                invalidate_activity_profile_cache,
+                invalidate_weekly_cycle_cache,
+            )
 
             invalidate_activity_profile_cache()
+            invalidate_weekly_cycle_cache()
         except Exception:
             pass
 
