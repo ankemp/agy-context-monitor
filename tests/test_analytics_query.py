@@ -1175,3 +1175,199 @@ def test_weekly_project_costs_guards_empty_ts_null_3p_model_and_malformed_ts(
         costs, _, _ = analytics_query._get_weekly_project_costs(conn.cursor(), gw)
         assert costs == {"gamma": 12.5}
 
+
+def _seed_builtin_tool_db(db_file: Path) -> None:
+    """Seed a DB with read_file, write_file, edit_file, run_command, and inherited rows."""
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, active_pairing_seconds, active_agent_seconds,
+                total_steps, total_tokens, user_prompts, tool_calls_count,
+                redundant_file_reads
+            ) VALUES (
+                'conv_builtin', 'Builtin Tool Parity', 3600.0, 1800.0,
+                130, 15000, 10, 130, 2
+            )
+            """
+        )
+        rows: list[tuple[str, int, str, str, int]] = []
+        idx = 0
+        for _ in range(60):
+            rows.append(("conv_builtin", idx, "read_file", "/repo/src/app.py", 0))
+            idx += 1
+        for _ in range(15):
+            rows.append(("conv_builtin", idx, "write_file", "/repo/src/app.py", 0))
+            idx += 1
+        for _ in range(15):
+            rows.append(("conv_builtin", idx, "edit_file", "/repo/src/app.py", 0))
+            idx += 1
+        for _ in range(40):
+            rows.append(("conv_builtin", idx, "run_command", "", 0))
+            idx += 1
+        # Inherited rows that MUST be excluded from all metrics
+        for _ in range(100):
+            rows.append(("conv_builtin", idx, "read_file", "/repo/src/app.py", 1))
+            idx += 1
+        for _ in range(50):
+            rows.append(("conv_builtin", idx, "write_file", "/repo/src/app.py", 1))
+            idx += 1
+        for _ in range(50):
+            rows.append(("conv_builtin", idx, "edit_file", "/repo/src/app.py", 1))
+            idx += 1
+        for _ in range(40):
+            rows.append(("conv_builtin", idx, "run_command", "", 1))
+            idx += 1
+
+        conn.executemany(
+            """
+            INSERT INTO tool_executions (
+                conversation_id, step_index, tool_name, target_path, is_inherited
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+
+
+def test_print_summary_includes_builtin_tools_and_excludes_inherited(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """print_summary Force Multiplier and effective output hours include read_file, write_file, edit_file and exclude is_inherited=1."""
+    db_file = tmp_path / "test_summary_builtin.db"
+    _seed_builtin_tool_db(db_file)
+    with patch(
+        "context_monitor.quota.discover_language_server_credentials",
+        return_value=(None, None),
+    ):
+        with get_db_connection(db_file) as conn:
+            analytics_query.print_summary(conn)
+
+    captured = capsys.readouterr().out
+    # 60*30 + 40*45 + (15+15)*120 = 1800 + 1800 + 3600 = 7200s saved
+    # effective = 3600 + 1800 + 7200 = 12600s = 3.5h, multiplier = 12600/3600 = 3.5x
+    assert (
+        "Force Multiplier            : 3.5x (3.5h effective output / 1h 0m active pairing)"
+        in captured
+    )
+
+
+def test_print_velocity_includes_builtin_tools_and_excludes_inherited(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """print_velocity saved hours, effective output hours, and Force Multiplier include read_file, write_file, edit_file."""
+    db_file = tmp_path / "test_velocity_builtin.db"
+    _seed_builtin_tool_db(db_file)
+    with get_db_connection(db_file) as conn:
+        analytics_query.print_velocity(conn)
+
+    captured = capsys.readouterr().out
+    assert (
+        "Est. Dev Time Saved (Tool Execution) : ~2 engineering hours saved to date"
+        in captured
+    )
+    assert "Effective Output Hours               : 3.5h" in captured
+    assert (
+        "Force Multiplier                     : 3.5x (3.5h effective output / 1h 0m active pairing)"
+        in captured
+    )
+
+
+def test_generate_global_report_includes_builtin_tools_and_excludes_inherited(
+    tmp_path: Path,
+):
+    """generate_global_report reflects read_file, write_file, edit_file saved hours and Force Multiplier with clean markdown."""
+    db_file = tmp_path / "test_report_builtin.db"
+    _seed_builtin_tool_db(db_file)
+    report_file = tmp_path / "global_analytics_builtin.md"
+    with patch(
+        "context_monitor.quota.discover_language_server_credentials",
+        return_value=(None, None),
+    ):
+        with get_db_connection(db_file) as conn:
+            analytics_query.generate_global_report(conn, output_path=report_file)
+
+    content = report_file.read_text(encoding="utf-8")
+    assert "> **Force Multiplier**: **3.5x effective output**" in content
+    assert "> **Est. Dev Time Saved (Tool Execution)**: ~2 hours (2h 0m)" in content
+    assert "> **Effective Output Hours**: **3.5h**" in content
+    assert not EMOJI_PATTERN.search(content)
+
+
+def test_print_efficiency_includes_read_file_and_excludes_inherited(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """print_efficiency counts read_file views (excluding inherited) so re-read rate is accurate and <= 100%."""
+    db_file = tmp_path / "test_efficiency_builtin.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, total_steps, total_tokens, redundant_file_reads
+            ) VALUES ('conv_eff', 'Efficiency Test', 10, 5000, 2)
+            """
+        )
+        rows = [
+            ("conv_eff", 0, "read_file", 0),
+            ("conv_eff", 1, "read_file", 0),
+            ("conv_eff", 2, "read_file", 0),
+            ("conv_eff", 3, "read_file", 0),
+            ("conv_eff", 4, "view_file", 0),
+            # Inherited rows must be excluded
+            ("conv_eff", 5, "read_file", 1),
+            ("conv_eff", 6, "view_file", 1),
+        ]
+        conn.executemany(
+            "INSERT INTO tool_executions (conversation_id, step_index, tool_name, is_inherited) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        analytics_query.print_efficiency(conn)
+
+    captured = capsys.readouterr().out
+    assert "Total File Views Tracked    : 5" in captured
+    assert "Redundant File Re-Reads     : 2 (40.0% re-read rate)" in captured
+
+
+def test_print_hot_files_includes_builtin_views_and_edits(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """print_hot_files counts read_file as views and edit_file/write_file as edits, excluding inherited rows."""
+    db_file = tmp_path / "test_hot_files_builtin.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, title) VALUES ('conv_hot', 'Hot Files Test')"
+        )
+        rows = [
+            ("conv_hot", 0, "read_file", "/repo/src/app.py", 0),
+            ("conv_hot", 1, "read_file", "/repo/src/app.py", 0),
+            ("conv_hot", 2, "read_file", "/repo/src/app.py", 0),
+            ("conv_hot", 3, "view_file", "/repo/src/app.py", 0),
+            ("conv_hot", 4, "edit_file", "/repo/src/app.py", 0),
+            ("conv_hot", 5, "edit_file", "/repo/src/app.py", 0),
+            ("conv_hot", 6, "write_file", "/repo/src/app.py", 0),
+            # Inherited rows must be excluded
+            ("conv_hot", 7, "read_file", "/repo/src/app.py", 1),
+            ("conv_hot", 8, "edit_file", "/repo/src/app.py", 1),
+            ("conv_hot", 9, "write_file", "/repo/src/app.py", 1),
+        ]
+        conn.executemany(
+            "INSERT INTO tool_executions (conversation_id, step_index, tool_name, target_path, is_inherited) VALUES (?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        analytics_query.print_hot_files(conn)
+
+    captured = capsys.readouterr().out
+    app_lines = [line for line in captured.splitlines() if "app.py" in line]
+    assert len(app_lines) == 1
+    parts = [p.strip() for p in app_lines[0].split("|")]
+    assert parts[0] == "app.py"
+    assert parts[1] == "7"  # touches
+    assert parts[2] == "4"  # views (3 read_file + 1 view_file)
+    assert parts[3] == "3"  # edits (2 edit_file + 1 write_file)
+    assert parts[4] == "1"  # sessions
+

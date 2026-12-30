@@ -55,7 +55,15 @@ from context_monitor.settings import (  # noqa: E402
     DEFAULT_GEMINI_5H_CAPACITY,
     DEFAULT_GEMINI_WEEKLY_CAPACITY,
 )
-from context_monitor.timings import calculate_force_multiplier  # noqa: E402
+from context_monitor.timings import (  # noqa: E402
+    COMMAND_ACTION_TOOLS,
+    EDIT_ACTION_TOOLS,
+    FILE_VIEW_TOOLS,
+    READ_ACTION_TOOLS,
+    SAVED_TIME_TOOLS,
+    calculate_force_multiplier,
+    calculate_saved_seconds,
+)
 from context_monitor.velocity import (  # noqa: E402
     compute_active_velocity,
     safe_float_metric,
@@ -72,6 +80,22 @@ def format_tokens(n: int) -> str:
     elif n >= 1_000:
         return f"{n / 1_000:.1f}k"
     return str(n)
+
+
+def _query_saved_action_counts(
+    cur: sqlite3.Cursor, te_non_inh: str
+) -> tuple[int, int, int]:
+    """Return (reads_cnt, cmds_cnt, edits_cnt) using a single parameterized query."""
+    placeholders = ", ".join("?" for _ in SAVED_TIME_TOOLS)
+    rows = cur.execute(
+        f"SELECT tool_name, COUNT(*) FROM tool_executions WHERE tool_name IN ({placeholders}){te_non_inh} GROUP BY tool_name",
+        SAVED_TIME_TOOLS,
+    ).fetchall()
+    counts = {row[0]: int(row[1]) for row in rows}
+    reads_cnt = sum(counts.get(t, 0) for t in READ_ACTION_TOOLS)
+    cmds_cnt = sum(counts.get(t, 0) for t in COMMAND_ACTION_TOOLS)
+    edits_cnt = sum(counts.get(t, 0) for t in EDIT_ACTION_TOOLS)
+    return reads_cnt, cmds_cnt, edits_cnt
 
 
 def format_duration(seconds: float) -> str:
@@ -425,16 +449,8 @@ def print_summary(conn):
     total_pairing_sec = max(0.0, float(total_pairing_work))
     total_agent_sec = max(0.0, float(total_agent_work))
 
-    reads_cnt = cur.execute(
-        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('view_file', 'grep_search', 'find_by_name', 'list_dir'){te_non_inh}"
-    ).fetchone()[0]
-    cmds_cnt = cur.execute(
-        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'run_command'{te_non_inh}"
-    ).fetchone()[0]
-    edits_cnt = cur.execute(
-        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('write_to_file', 'replace_file_content', 'multi_replace_file_content'){te_non_inh}"
-    ).fetchone()[0]
-    saved_seconds = (reads_cnt * 30) + (cmds_cnt * 45) + (edits_cnt * 120)
+    reads_cnt, cmds_cnt, edits_cnt = _query_saved_action_counts(cur, te_non_inh)
+    saved_seconds = calculate_saved_seconds(reads_cnt, cmds_cnt, edits_cnt)
 
     force_multiplier, effective_output_sec, denom_sec = calculate_force_multiplier(
         total_pairing_sec, total_agent_sec, saved_seconds
@@ -901,8 +917,10 @@ def print_efficiency(conn):
     total_tokens = row["total_tokens"] or 1
     total_re_reads = row["total_re_reads"] or 0
 
+    view_placeholders = ", ".join("?" for _ in FILE_VIEW_TOOLS)
     view_row = cur.execute(
-        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'view_file'{non_inherited_sql(cur, 'tool_executions')}"
+        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ({view_placeholders}){non_inherited_sql(cur, 'tool_executions')}",
+        FILE_VIEW_TOOLS,
     ).fetchone()
     total_views = view_row[0] if view_row else 0
     re_read_rate = (total_re_reads / max(1, total_views)) * 100
@@ -1012,17 +1030,9 @@ def print_velocity(conn):
     success_rate = ((total_tools - total_fails) / max(1, total_tools)) * 100
 
     te_non_inh = non_inherited_sql(cur, "tool_executions")
-    reads_cnt = cur.execute(
-        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('view_file', 'grep_search', 'find_by_name', 'list_dir'){te_non_inh}"
-    ).fetchone()[0]
-    cmds_cnt = cur.execute(
-        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'run_command'{te_non_inh}"
-    ).fetchone()[0]
-    edits_cnt = cur.execute(
-        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('write_to_file', 'replace_file_content', 'multi_replace_file_content'){te_non_inh}"
-    ).fetchone()[0]
+    reads_cnt, cmds_cnt, edits_cnt = _query_saved_action_counts(cur, te_non_inh)
 
-    saved_seconds = (reads_cnt * 30) + (cmds_cnt * 45) + (edits_cnt * 120)
+    saved_seconds = calculate_saved_seconds(reads_cnt, cmds_cnt, edits_cnt)
     saved_hours = saved_seconds / 3600
 
     force_multiplier, effective_output_sec, denom_sec = calculate_force_multiplier(
@@ -1120,20 +1130,23 @@ def print_hot_files(conn):
     print(" 🔥 TOP ACCESSED & MODIFIED REPOSITORY HOTSPOTS")
     print("=" * 85)
     cur = conn.cursor()
+    view_placeholders = ", ".join("?" for _ in FILE_VIEW_TOOLS)
+    edit_placeholders = ", ".join("?" for _ in EDIT_ACTION_TOOLS)
     rows = cur.execute(
         f"""
         SELECT 
             target_path,
             COUNT(*) as total_touches,
-            COUNT(CASE WHEN tool_name = 'view_file' THEN 1 END) as views,
-            COUNT(CASE WHEN tool_name IN ('write_to_file', 'replace_file_content', 'multi_replace_file_content') THEN 1 END) as edits,
+            COUNT(CASE WHEN tool_name IN ({view_placeholders}) THEN 1 END) as views,
+            COUNT(CASE WHEN tool_name IN ({edit_placeholders}) THEN 1 END) as edits,
             COUNT(DISTINCT conversation_id) as sessions
         FROM tool_executions
         WHERE target_path IS NOT NULL AND target_path != ''{non_inherited_sql(cur, "tool_executions")}
         GROUP BY target_path
         ORDER BY total_touches DESC
         LIMIT 20
-    """
+    """,
+        FILE_VIEW_TOOLS + EDIT_ACTION_TOOLS,
     ).fetchall()
 
     print(
@@ -1357,17 +1370,9 @@ def generate_global_report(
 
     te_non_inh = non_inherited_sql(cur, "tool_executions")
     step_non_inh = non_inherited_sql(cur, "steps")
-    reads_cnt = cur.execute(
-        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('view_file', 'grep_search', 'find_by_name', 'list_dir'){te_non_inh}"
-    ).fetchone()[0]
-    cmds_cnt = cur.execute(
-        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name = 'run_command'{te_non_inh}"
-    ).fetchone()[0]
-    edits_cnt = cur.execute(
-        f"SELECT COUNT(*) FROM tool_executions WHERE tool_name IN ('write_to_file', 'replace_file_content', 'multi_replace_file_content'){te_non_inh}"
-    ).fetchone()[0]
+    reads_cnt, cmds_cnt, edits_cnt = _query_saved_action_counts(cur, te_non_inh)
 
-    saved_seconds = (reads_cnt * 30) + (cmds_cnt * 45) + (edits_cnt * 120)
+    saved_seconds = calculate_saved_seconds(reads_cnt, cmds_cnt, edits_cnt)
     saved_hours = saved_seconds / 3600
     total_pairing_sec = max(0.0, float(totals["total_pairing_sec"] or 0))
     total_agent_sec = max(0.0, float(totals["total_agent_sec"] or 0))
