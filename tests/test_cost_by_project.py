@@ -327,6 +327,35 @@ def test_query_summary_dev_time_saved_breakdown(tmp_path):
     assert "saved_hours" in summary
 
 
+def test_query_summary_dev_time_saved_renamed_tools(tmp_path):
+    db_file = tmp_path / "test_summary_saved_renamed.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+
+    conn.execute("""
+        INSERT INTO conversations (id, title, project, model_name, created_at, total_steps, total_tokens, billed_cost)
+        VALUES ('c1', 'Conv 1', 'test_proj', 'Gemini Flash', '2026-08-20T10:00:00Z', 4, 10000, 0.50)
+    """)
+    conn.executemany(
+        "INSERT INTO tool_executions (conversation_id, step_index, tool_name) VALUES ('c1', ?, ?)",
+        [
+            (1, "read_file"),
+            (2, "write_file"),
+            (3, "edit_file"),
+            (4, "run_command"),
+        ],
+    )
+    conn.commit()
+
+    summary = query_summary_data(conn)
+    conn.close()
+
+    assert summary["saved_reads"] == 1
+    assert summary["saved_cmds"] == 1
+    assert summary["saved_edits"] == 2
+    assert summary["saved_seconds"] == 315
+
+
 def test_query_cost_by_project_tokens_reflects_actual_api_consumption(tmp_path):
     """
     Verifies that query_cost_by_project returns actual API tokens (billed_input_tokens + billed_output_tokens)

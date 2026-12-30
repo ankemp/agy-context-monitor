@@ -76,6 +76,7 @@ def _seed_fork_db(db_file: Path) -> tuple[str, str]:
                 ("parent-1", 2, "mcp:srv:toolA", "srv", "toolA", "/repo/hot.py", 0),
                 # Inherited copy in fork-1 must be excluded from global tool/MCP/hot-file counts
                 ("fork-1", 2, "mcp:srv:toolA", "srv", "toolA", "/repo/hot.py", 1),
+                ("fork-1", 2, "read_file", None, None, "/repo/hot.py", 1),
                 # Own new tool in fork-1
                 ("fork-1", 4, "edit_file", None, None, "/repo/branch.py", 0),
             ],
@@ -98,6 +99,9 @@ def test_python_consumers_exclude_inherited_but_preserve_live_context(tmp_path: 
         assert phase_steps == 4  # 2 parent + 2 own fork steps (not 6)
         cat_tokens = sum(c["tokens"] for c in summary["categories"])
         assert cat_tokens == 2000  # 1500 + 500 (not 3500)
+        assert summary["saved_edits"] == 1
+        assert summary["saved_reads"] == 0
+        assert summary["saved_seconds"] == 120
 
         tools = query_tools_data(conn)
         tool_counts = {t["tool_name"]: t["total_calls"] for t in tools}
@@ -108,9 +112,12 @@ def test_python_consumers_exclude_inherited_but_preserve_live_context(tmp_path: 
         assert mcp[0]["calls"] == 1
 
         hot = query_hot_files_data(conn)
-        hot_map = {h["path"]: h["touches"] for h in hot}
-        assert hot_map["/repo/hot.py"] == 1
-        assert hot_map["/repo/branch.py"] == 1
+        hot_by_path = {h["path"]: h for h in hot}
+        assert hot_by_path["/repo/hot.py"]["touches"] == 1
+        assert hot_by_path["/repo/hot.py"]["views"] == 0
+        assert hot_by_path["/repo/branch.py"]["touches"] == 1
+        assert hot_by_path["/repo/branch.py"]["edits"] == 1
+        assert hot_by_path["/repo/branch.py"]["is_dir"] is False
 
         # 2. Conversation list & session details expose fork metadata + keep live context
         conv_list = query_conversations_list(conn, view_mode="hierarchy")

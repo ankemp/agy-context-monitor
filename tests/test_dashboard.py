@@ -4730,6 +4730,144 @@ def test_query_summary_force_multiplier(tmp_path: Path):
         assert summary_neg["effective_output_hours"] == 0.0
 
 
+def test_query_summary_force_multiplier_renamed_tools(tmp_path: Path):
+    """Verifies query_summary_data counts read_file, write_file, and edit_file for saved time and re_read_rate."""
+    db_file = tmp_path / "test_force_multiplier_renamed.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        # Renamed-only project:
+        # 20 read_file (600s), 40 run_command (1800s), 5 write_file (600s), 5 edit_file (600s) -> 3600s
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, active_pairing_seconds, active_agent_seconds,
+                redundant_file_reads, total_steps, total_tokens
+            )
+            VALUES ('conv_renamed', 'Renamed Tools', 'project-renamed', 1800.0, 900.0, 5, 70, 5000)
+            """
+        )
+        rows = (
+            [("conv_renamed", i, "read_file") for i in range(20)]
+            + [("conv_renamed", 20 + i, "run_command") for i in range(40)]
+            + [("conv_renamed", 60 + i, "write_file") for i in range(5)]
+            + [("conv_renamed", 65 + i, "edit_file") for i in range(5)]
+        )
+        conn.executemany(
+            "INSERT INTO tool_executions (conversation_id, step_index, tool_name) VALUES (?, ?, ?)",
+            rows,
+        )
+
+        # Mixed legacy + renamed project:
+        # 2 view_file + 2 read_file + 1 grep_search = 5 reads (150s)
+        # 2 run_command = 2 cmds (90s)
+        # 1 write_to_file + 1 write_file + 1 replace_file_content + 1 edit_file = 4 edits (480s)
+        # saved_seconds = 720s, total_views = 4 (view_file + read_file), redundant_file_reads = 1 -> re_read_rate = 25.0
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, active_pairing_seconds, active_agent_seconds,
+                redundant_file_reads, total_steps, total_tokens
+            )
+            VALUES ('conv_mixed', 'Mixed Tools', 'project-mixed', 1800.0, 0.0, 1, 11, 2000)
+            """
+        )
+        mixed_tools = [
+            "view_file",
+            "view_file",
+            "read_file",
+            "read_file",
+            "grep_search",
+            "run_command",
+            "run_command",
+            "write_to_file",
+            "write_file",
+            "replace_file_content",
+            "edit_file",
+        ]
+        conn.executemany(
+            "INSERT INTO tool_executions (conversation_id, step_index, tool_name) VALUES (?, ?, ?)",
+            [("conv_mixed", i, t) for i, t in enumerate(mixed_tools)],
+        )
+        conn.commit()
+
+        summary_renamed = api_routes.query_summary_data(conn, project="project-renamed")
+        assert summary_renamed["saved_reads"] == 20
+        assert summary_renamed["saved_cmds"] == 40
+        assert summary_renamed["saved_edits"] == 10
+        assert summary_renamed["saved_seconds"] == 3600
+        assert summary_renamed["saved_hours"] == 1
+        assert summary_renamed["force_multiplier"] == 3.5
+        assert summary_renamed["effective_output_hours"] == 1.8
+        assert summary_renamed["re_read_rate"] == 25.0
+
+        summary_mixed = api_routes.query_summary_data(conn, project="project-mixed")
+        assert summary_mixed["saved_reads"] == 5
+        assert summary_mixed["saved_cmds"] == 2
+        assert summary_mixed["saved_edits"] == 4
+        assert summary_mixed["saved_seconds"] == 720
+        assert summary_mixed["saved_hours"] == 0
+        assert summary_mixed["force_multiplier"] == 1.4
+        assert summary_mixed["effective_output_hours"] == 0.7
+        assert summary_mixed["re_read_rate"] == 25.0
+
+        summary_all = api_routes.query_summary_data(conn)
+        assert summary_all["saved_reads"] == 25
+        assert summary_all["saved_cmds"] == 42
+        assert summary_all["saved_edits"] == 14
+        assert summary_all["saved_seconds"] == 4320
+        assert summary_all["saved_hours"] == 1
+        assert summary_all["re_read_rate"] == 25.0
+
+
+def test_query_hot_files_renamed_tools(tmp_path: Path):
+    """Verifies query_hot_files_data counts read_file, write_file, and edit_file with project filtering."""
+    db_file = tmp_path / "test_hot_files_renamed.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, title, project, total_steps, total_tokens) VALUES ('c1', 'A', 'project-a', 4, 1000)"
+        )
+        conn.execute(
+            "INSERT INTO conversations (id, title, project, total_steps, total_tokens) VALUES ('c2', 'B', 'project-b', 1, 500)"
+        )
+        conn.executemany(
+            "INSERT INTO tool_executions (conversation_id, step_index, tool_name, target_path) VALUES (?, ?, ?, ?)",
+            [
+                ("c1", 1, "read_file", "/repo/app.py"),
+                ("c1", 2, "read_file", "/repo/app.py"),
+                ("c1", 3, "edit_file", "/repo/app.py"),
+                ("c1", 4, "write_file", "/repo/Makefile"),
+                ("c2", 1, "read_file", "/other/readme.md"),
+            ],
+        )
+        conn.commit()
+
+        hot_a = api_routes.query_hot_files_data(conn, project="project-a")
+        by_path_a = {h["path"]: h for h in hot_a}
+        assert set(by_path_a) == {"/repo/app.py", "/repo/Makefile"}
+
+        app_entry = by_path_a["/repo/app.py"]
+        assert app_entry["views"] == 2
+        assert app_entry["edits"] == 1
+        assert app_entry["touches"] == 3
+        assert app_entry["is_dir"] is False
+        assert app_entry["type"] == ".py"
+
+        makefile_entry = by_path_a["/repo/Makefile"]
+        assert makefile_entry["views"] == 0
+        assert makefile_entry["edits"] == 1
+        assert makefile_entry["touches"] == 1
+        assert makefile_entry["is_dir"] is False
+        assert makefile_entry["type"] == "file"
+
+        hot_all = api_routes.query_hot_files_data(conn)
+        assert {h["path"] for h in hot_all} == {
+            "/repo/app.py",
+            "/repo/Makefile",
+            "/other/readme.md",
+        }
+
+
 def test_dashboard_force_multiplier_frontend_rendering():
     """Verifies Force Multiplier widget DOM rendering in script.js via Node.js:
     - Standard case: updates value (e.g. 3.5x), subtext (~3.5h output / 1h 0m), and title tooltip

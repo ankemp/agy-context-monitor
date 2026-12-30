@@ -34,7 +34,16 @@ from context_monitor.quota import (
     get_hourly_activity_profile,
     sync_and_get_quota_state,
 )
-from context_monitor.timings import calculate_force_multiplier
+from context_monitor.timings import (
+    COMMAND_ACTION_TOOLS,
+    EDIT_ACTION_TOOLS,
+    FILE_SEARCH_TOOLS,
+    FILE_VIEW_TOOLS,
+    READ_ACTION_TOOLS,
+    SAVED_TIME_TOOLS,
+    calculate_force_multiplier,
+    calculate_saved_seconds,
+)
 from context_monitor.velocity import compute_active_velocity, query_rolling_velocity
 
 CHARS_PER_TOKEN = 3.8
@@ -626,39 +635,27 @@ def query_summary_data(conn, tz=None, project=None, *, sync_quota: bool = False)
     )
 
     # Fast tool execution counts using covering index
-    tool_name_filter = (
-        "('view_file', 'grep_search', 'find_by_name', 'list_dir', 'run_command', "
-        "'write_to_file', 'replace_file_content', 'multi_replace_file_content')"
-    )
+    placeholders = ", ".join("?" for _ in SAVED_TIME_TOOLS)
     tool_rows = cur.execute(
         f"""
         SELECT tool_name, COUNT(*) as cnt
         FROM tool_executions
-        WHERE tool_name IN {tool_name_filter} {where_tool}
+        WHERE tool_name IN ({placeholders}) {where_tool}
         GROUP BY tool_name
     """,
-        params_conv,
+        SAVED_TIME_TOOLS + params_conv,
     ).fetchall()
 
     tc_map = {r["tool_name"]: r["cnt"] for r in tool_rows}
-    total_views = tc_map.get("view_file", 0)
-    reads_cnt = (
-        tc_map.get("view_file", 0)
-        + tc_map.get("grep_search", 0)
-        + tc_map.get("find_by_name", 0)
-        + tc_map.get("list_dir", 0)
-    )
-    cmds_cnt = tc_map.get("run_command", 0)
-    edits_cnt = (
-        tc_map.get("write_to_file", 0)
-        + tc_map.get("replace_file_content", 0)
-        + tc_map.get("multi_replace_file_content", 0)
-    )
+    total_views = sum(tc_map.get(t, 0) for t in FILE_VIEW_TOOLS)
+    reads_cnt = sum(tc_map.get(t, 0) for t in READ_ACTION_TOOLS)
+    cmds_cnt = sum(tc_map.get(t, 0) for t in COMMAND_ACTION_TOOLS)
+    edits_cnt = sum(tc_map.get(t, 0) for t in EDIT_ACTION_TOOLS)
 
     total_re_reads = row["total_re_reads"] or 0
     re_read_rate = round((total_re_reads / max(1, total_views)) * 100, 1)
     re_read_waste_tokens = total_re_reads * 750
-    saved_seconds = (reads_cnt * 30) + (cmds_cnt * 45) + (edits_cnt * 120)
+    saved_seconds = calculate_saved_seconds(reads_cnt, cmds_cnt, edits_cnt)
     saved_hours = round(saved_seconds / 3600)
     total_pairing_work = max(0, row["total_pairing_work"] or 0)
     total_agent_work = max(0, row["total_agent_work"] or 0)
@@ -1990,14 +1987,18 @@ def query_hot_files_data(conn, project=None):
             where_clause += " AND conversation_id IN (SELECT id FROM conversations WHERE project = ?)"
             params = (project,)
 
+    view_placeholders = ", ".join("?" for _ in FILE_VIEW_TOOLS)
+    edit_placeholders = ", ".join("?" for _ in EDIT_ACTION_TOOLS)
+    search_placeholders = ", ".join("?" for _ in FILE_SEARCH_TOOLS)
+
     rows = cur.execute(
         f"""
         SELECT 
             target_path,
             COUNT(*) as total_touches,
-            COUNT(CASE WHEN tool_name = 'view_file' THEN 1 END) as views,
-            COUNT(CASE WHEN tool_name IN ('write_to_file', 'replace_file_content', 'multi_replace_file_content') THEN 1 END) as edits,
-            COUNT(CASE WHEN tool_name IN ('grep_search', 'find_by_name', 'list_dir') THEN 1 END) as searches,
+            COUNT(CASE WHEN tool_name IN ({view_placeholders}) THEN 1 END) as views,
+            COUNT(CASE WHEN tool_name IN ({edit_placeholders}) THEN 1 END) as edits,
+            COUNT(CASE WHEN tool_name IN ({search_placeholders}) THEN 1 END) as searches,
             COUNT(DISTINCT conversation_id) as sessions
         FROM tool_executions
         {where_clause}
@@ -2005,7 +2006,7 @@ def query_hot_files_data(conn, project=None):
         ORDER BY total_touches DESC
         LIMIT 150
     """,
-        params,
+        FILE_VIEW_TOOLS + EDIT_ACTION_TOOLS + FILE_SEARCH_TOOLS + params,
     ).fetchall()
 
     items = []
