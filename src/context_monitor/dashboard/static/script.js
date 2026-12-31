@@ -298,13 +298,17 @@
     }
 
     let currentProject = getProjectFromUrl();
-    let currentTimelineViewMode = 'stacked'; // 'stacked' | 'aggregate' | 'cache'
+    let currentTimelineViewMode = 'stacked'; // 'stacked' | 'aggregate' | 'cache' | 'leverage'
+    let currentWorkflowBucket = 'medium'; // 'small' | 'medium' | 'large' | 'zero_edit' | 'all'
+    let currentWorkflowDays = '30'; // '30' | '90' | 'all'
+    let workMixChart = null;
 
     window.setTimelineViewMode = function(mode) {
       currentTimelineViewMode = mode;
       const btnStacked = document.getElementById('btnTmStacked');
       const btnAggregate = document.getElementById('btnTmAggregate');
       const btnCache = document.getElementById('btnTmCache');
+      const btnLeverage = document.getElementById('btnTmLeverage');
       const btnClasses = {
         active: 'px-2.5 py-1 rounded-md bg-brand-600 text-white font-medium shadow-sm transition text-[11px] whitespace-nowrap outline-none focus:outline-none focus:ring-0',
         inactive: 'px-2.5 py-1 rounded-md text-gray-400 hover:text-white transition text-[11px] whitespace-nowrap outline-none focus:outline-none focus:ring-0'
@@ -312,6 +316,7 @@
       if (btnStacked) btnStacked.className = mode === 'stacked' ? btnClasses.active : btnClasses.inactive;
       if (btnAggregate) btnAggregate.className = mode === 'aggregate' ? btnClasses.active : btnClasses.inactive;
       if (btnCache) btnCache.className = mode === 'cache' ? btnClasses.active : btnClasses.inactive;
+      if (btnLeverage) btnLeverage.className = mode === 'leverage' ? btnClasses.active : btnClasses.inactive;
       setTimelineRange(currentTimelineDays);
     };
 
@@ -880,6 +885,16 @@
           cachedActivityMatrix = matrixRes;
           renderHeatmapAllViews(matrixRes);
         }
+      },
+      workflowRoi: {
+        anchorIds: ['cardWorkflowCohorts', 'workMixChart'],
+        getUrl: (q) => {
+          const sep = q.queryStr ? '&' : '?';
+          return `/api/workflow-roi${q.queryStr}${sep}days=${encodeURIComponent(currentWorkflowDays)}&bucket=${encodeURIComponent(currentWorkflowBucket)}`;
+        },
+        render: (data) => {
+          renderWorkflowRoi(data);
+        }
       }
     };
 
@@ -1144,7 +1159,7 @@
 
         // Tier 2: below-the-fold endpoints (always on initial/user loads; visible+cooldown gated on SSE)
         const now = Date.now();
-        const tier2Order = ['costByProject', 'tools', 'mcp', 'hotFiles', 'activityMatrix'];
+        const tier2Order = ['costByProject', 'tools', 'mcp', 'hotFiles', 'activityMatrix', 'workflowRoi'];
         for (const key of tier2Order) {
           const shouldFetch = !isSse || (
             visibleTier2Keys.has(key) &&
@@ -1544,18 +1559,35 @@
         }
       }
 
+      const elForceMultiplier30d = document.getElementById('kpiForceMultiplier30d');
+      if (elForceMultiplier30d) {
+        if (data.force_multiplier_30d != null) {
+          const fm30 = Number(data.force_multiplier_30d).toFixed(1);
+          const agRatio = data.agent_ratio_all_time != null ? Number(data.agent_ratio_all_time).toFixed(1) : '0.0';
+          const svRatio = data.saved_ratio_all_time != null ? Number(data.saved_ratio_all_time).toFixed(1) : '0.0';
+          elForceMultiplier30d.textContent = `30d: ${fm30}x · Agent ${agRatio}x · Saved ${svRatio}x`;
+          elForceMultiplier30d.className = 'text-[10px] text-slate-400 mt-0.5';
+        } else {
+          elForceMultiplier30d.textContent = '';
+          elForceMultiplier30d.className = 'text-[10px] text-slate-400 mt-0.5 hidden';
+        }
+      }
+
       const cardForceMultiplier = document.getElementById('cardForceMultiplier');
       if (cardForceMultiplier) {
         const agentDur = formatDuration(agentWork);
         const pairingDur = formatDuration(pairingWork);
         const speedUpRatio = denomWork > 0 ? Math.max(0, (effectiveSec - denomWork) / denomWork).toFixed(1) : '0.0';
+        const agSplitLine = (data.agent_ratio_all_time != null || data.saved_ratio_all_time != null)
+          ? `\n• Split: Agent ${Number(data.agent_ratio_all_time || 0).toFixed(1)}x / Saved ${Number(data.saved_ratio_all_time || 0).toFixed(1)}x`
+          : '';
         cardForceMultiplier.title = `Pairing Force Multiplier: ${data.force_multiplier || 1}x\n` +
           `Formula: (Human Pairing + Agent Work + Dev Time Saved) / Human Pairing (capped at 15m AFK)\n` +
           `• Effective Engineering Output: ~${effectiveHours.toFixed(1)}h\n` +
           `• Human Pairing Time: ${pairingDur} (reading/thinking/writing)\n` +
           `• Agent Work Time: ${agentDur} (fleet execution)\n` +
           `• Equivalent Dev Time Saved: ~${savedHours}h (automated actions)\n` +
-          `• Direct speed-up ratio: +${speedUpRatio}x speed-up vs manual`;
+          `• Direct speed-up ratio: +${speedUpRatio}x speed-up vs manual${agSplitLine}`;
       }
 
       if (data.hourly_series && Array.isArray(data.hourly_series)) {
@@ -1585,12 +1617,32 @@
       if (elResilienceBar) elResilienceBar.style.width = `${Math.min(data.resilience_rate || 100, 100)}%`;
       const elErrorCount = document.getElementById('diagErrorCount');
       if (elErrorCount) elErrorCount.textContent = `${(data.failed_tool_calls || 0).toLocaleString()} errors resolved`;
+      const elCmdPassRow = document.getElementById('diagCmdPassRow');
+      const hasCmdPass = data.cmd_pass_rate != null;
+      const hasVerifyPass = data.verify_pass_rate != null;
+      if (elCmdPassRow) {
+        if (hasCmdPass || hasVerifyPass) {
+          const cmdText = hasCmdPass ? `Cmd Pass: ${Number(data.cmd_pass_rate).toFixed(1)}%` : 'Cmd Pass: —';
+          const verifyText = hasVerifyPass ? `Verify: ${Number(data.verify_pass_rate).toFixed(1)}%` : 'Verify: —';
+          elCmdPassRow.textContent = `${cmdText} · ${verifyText}`;
+          elCmdPassRow.className = 'text-[10px] text-gray-400 mt-1 flex justify-between font-mono';
+        } else {
+          elCmdPassRow.textContent = '';
+          elCmdPassRow.className = 'text-[10px] text-gray-400 mt-1 flex justify-between font-mono hidden';
+        }
+      }
       const cardDiagResilience = document.getElementById('cardDiagResilience');
       if (cardDiagResilience) {
         const rate = data.resilience_rate || 100;
         const fails = (data.failed_tool_calls || 0).toLocaleString();
         const tools = (data.total_tools || 0).toLocaleString();
-        cardDiagResilience.title = `Tool execution resilience: ${rate}% first-attempt success\n${fails} errors recovered across ${tools} total tool calls.\nMeasures autonomous self-correction without human intervention.`;
+        let titleText = `Tool execution resilience: ${rate}% first-attempt success\n${fails} errors recovered across ${tools} total tool calls.\nMeasures autonomous self-correction without human intervention.`;
+        if (hasCmdPass || hasVerifyPass) {
+          const fpvText = data.first_pass_verify_rate != null ? `${Number(data.first_pass_verify_rate).toFixed(1)}%` : '—';
+          titleText += `\nCommands: ${data.cmd_total || 0} resolved (${data.cmd_failed || 0} failed)`;
+          titleText += `\nVerification: ${data.verify_passed || 0}/${data.verify_total || 0} passed (First-pass: ${fpvText})`;
+        }
+        cardDiagResilience.title = titleText;
       }
 
       const elDiagCacheRate = document.getElementById('diagCacheRate');
@@ -2944,12 +2996,71 @@
       const labels = data.map(d => d.label || d.day);
       const isProjectFiltered = currentProject !== 'all';
       const isCacheMode = (currentTimelineViewMode === 'cache');
+      const isLeverageMode = (currentTimelineViewMode === 'leverage');
       const isStacked = (currentTimelineViewMode === 'stacked');
 
       let barDatasets = [];
       let lineDatasets = [];
 
-      if (isCacheMode) {
+      if (isLeverageMode) {
+        barDatasets = [
+          {
+            label: 'Output tok / pairing hr',
+            type: 'bar',
+            data: data.map(d => (d.pairing_seconds > 0 && d.output_tok_per_pairing_hr != null ? Number(d.output_tok_per_pairing_hr) : null)),
+            backgroundColor: 'rgba(16, 185, 129, 0.65)',
+            borderColor: '#10b981',
+            borderWidth: 1,
+            borderRadius: 2,
+            yAxisID: 'y',
+            order: 3
+          },
+          {
+            label: 'Uncached in / pairing hr',
+            type: 'bar',
+            data: data.map(d => (d.pairing_seconds > 0 && d.uncached_input_per_pairing_hr != null ? Number(d.uncached_input_per_pairing_hr) : null)),
+            backgroundColor: 'rgba(99, 102, 241, 0.65)',
+            borderColor: '#6366f1',
+            borderWidth: 1,
+            borderRadius: 2,
+            yAxisID: 'y',
+            order: 3
+          }
+        ];
+        lineDatasets = [
+          {
+            label: 'Force Multiplier',
+            type: 'line',
+            data: data.map(d => (d.pairing_seconds > 0 && d.force_multiplier != null ? Number(d.force_multiplier) : null)),
+            borderColor: '#22d3ee',
+            backgroundColor: '#22d3ee',
+            borderWidth: 2,
+            pointStyle: 'circle',
+            pointRadius: 3,
+            pointHoverRadius: 5,
+            tension: 0.2,
+            spanGaps: false,
+            yAxisID: 'yMult',
+            order: 1
+          },
+          {
+            label: 'Agent / Pairing (ag/p)',
+            type: 'line',
+            data: data.map(d => (d.pairing_seconds > 0 && d.agent_per_pairing != null ? Number(d.agent_per_pairing) : null)),
+            borderColor: '#f59e0b',
+            backgroundColor: '#f59e0b',
+            borderWidth: 2,
+            borderDash: [6, 4],
+            pointStyle: 'triangle',
+            pointRadius: 3.5,
+            pointHoverRadius: 5,
+            tension: 0.2,
+            spanGaps: false,
+            yAxisID: 'yMult',
+            order: 1
+          }
+        ];
+      } else if (isCacheMode) {
         barDatasets = [
           {
             label: 'Cached Input',
@@ -3070,7 +3181,33 @@
       const resetsByIndex = groupQuotaResetsByDay(filteredResets, data);
       const hasResetMarkers = Object.keys(resetsByIndex).length > 0;
 
-      const scalesConfig = isCacheMode
+      const scalesConfig = isLeverageMode
+        ? {
+            x: {
+              stacked: false,
+              grid: { color: '#1f2937' },
+              ticks: { color: '#9ca3af', maxTicksLimit: 12, font: { size: 10 } }
+            },
+            y: {
+              type: 'linear',
+              position: 'left',
+              stacked: false,
+              beginAtZero: true,
+              grid: { color: '#1f2937' },
+              ticks: { color: '#9ca3af', callback: v => formatTokens(v), font: { size: 10 } },
+              title: { display: true, text: 'Tokens / Pairing Hr', color: '#9ca3af', font: { size: 10 } }
+            },
+            yMult: {
+              type: 'linear',
+              position: 'right',
+              stacked: false,
+              beginAtZero: true,
+              grid: { drawOnChartArea: false },
+              ticks: { color: '#22d3ee', callback: v => `${v}x`, font: { size: 10 } },
+              title: { display: true, text: 'Multiplier (x)', color: '#22d3ee', font: { size: 10 } }
+            }
+          }
+        : isCacheMode
         ? {
             x: {
               stacked: true,
@@ -3155,6 +3292,7 @@
         },
         options: {
           animation: false,
+          animations: false,
           responsive: true,
           maintainAspectRatio: false,
           layout: {
@@ -3198,6 +3336,14 @@
                   const isFuture = item?.is_future;
                   const suffix = getCycleItemSuffix(item);
 
+                  if (isLeverageMode) {
+                    const rawVal = ctx.parsed?.y ?? ctx.raw;
+                    if (rawVal === null || rawVal === undefined) return `${ctx.dataset.label}: —`;
+                    if (ctx.dataset.yAxisID === 'yMult') {
+                      return `${ctx.dataset.label}: ${Number(rawVal).toFixed(2)}x`;
+                    }
+                    return `${ctx.dataset.label}: ${formatTokens(rawVal)}/hr`;
+                  }
                   if (ctx.dataset.label === 'Cache Hit Rate (%)') {
                     if (isFuture) return `Cache Hit Rate (%): Upcoming${suffix}`;
                     const rateVal = ctx.parsed?.y ?? ctx.raw;
@@ -3260,6 +3406,15 @@
                     return '';
                   }
                   const footerParts = [];
+                  if (isLeverageMode) {
+                    if (item.blended_cost_per_mtok != null) {
+                      footerParts.push(`Blended: $${Number(item.blended_cost_per_mtok).toFixed(3)}/M tok`);
+                    }
+                    if (item.top_model_family) {
+                      footerParts.push(`Top model: ${item.top_model_family}`);
+                    }
+                    return footerParts.join(' · ');
+                  }
                   if (isCacheMode) {
                     const dayBilledIn = item.billed_input_tokens || 0;
                     footerParts.push(`Total Billed Input: ${formatTokens(dayBilledIn)}${suffix}`);
@@ -3370,6 +3525,7 @@
         },
         options: {
           animation: false,
+          animations: false,
           responsive: true,
           maintainAspectRatio: false,
           interaction: { mode: 'index', intersect: false },
@@ -3441,6 +3597,202 @@
       });
       velocityChart = timelineChart;
       window.velocityChart = timelineChart;
+    }
+
+    function formatWorkflowPct(val) {
+      return val != null ? `${Number(val).toFixed(1)}%` : '—';
+    }
+
+    function updateWorkflowToggleButtons() {
+      const activeCls = 'px-2 py-0.5 rounded-md bg-brand-600 text-white font-medium shadow-sm transition text-[11px] whitespace-nowrap outline-none focus:outline-none';
+      const inactiveCls = 'px-2 py-0.5 rounded-md text-gray-400 hover:text-white transition text-[11px] whitespace-nowrap outline-none focus:outline-none';
+      const bucketMap = {
+        small: 'wfBucketSmall',
+        medium: 'wfBucketMedium',
+        large: 'wfBucketLarge',
+        zero_edit: 'wfBucketZero',
+        all: 'wfBucketAll'
+      };
+      for (const [b, id] of Object.entries(bucketMap)) {
+        const el = document.getElementById(id);
+        if (el) el.className = currentWorkflowBucket === b ? activeCls : inactiveCls;
+      }
+      const daysMap = {
+        '30': 'wfDays30',
+        '90': 'wfDays90',
+        'all': 'wfDaysAll'
+      };
+      for (const [d, id] of Object.entries(daysMap)) {
+        const el = document.getElementById(id);
+        if (el) el.className = String(currentWorkflowDays) === d ? activeCls : inactiveCls;
+      }
+    }
+
+    async function fetchAndRenderWorkflowRoi() {
+      updateWorkflowToggleButtons();
+      try {
+        const url = TIER2_SECTIONS.workflowRoi.getUrl(buildDashboardQueryParams());
+        const data = await fetchJson(url);
+        if (data) renderWorkflowRoi(data);
+      } catch (err) {
+        console.error('Failed to load /api/workflow-roi', err);
+      }
+    }
+
+    window.setWorkflowBucket = function(bucket) {
+      currentWorkflowBucket = String(bucket || 'medium');
+      return fetchAndRenderWorkflowRoi();
+    };
+
+    window.setWorkflowDays = function(days) {
+      currentWorkflowDays = String(days || '30');
+      return fetchAndRenderWorkflowRoi();
+    };
+
+    function renderWorkflowRoi(data) {
+      if (!data || typeof data !== 'object') return;
+      if (data.bucket) currentWorkflowBucket = String(data.bucket);
+      if (data.days === null) currentWorkflowDays = 'all';
+      else if (data.days != null) currentWorkflowDays = String(data.days);
+      updateWorkflowToggleButtons();
+
+      const hintEl = document.getElementById('wfAllBucketHint');
+      if (hintEl) {
+        hintEl.className = currentWorkflowBucket === 'all'
+          ? 'mb-2 px-3 py-1.5 rounded-md bg-amber-950/40 border border-amber-500/30 text-[11px] text-amber-300'
+          : 'hidden mb-2 px-3 py-1.5 rounded-md bg-amber-950/40 border border-amber-500/30 text-[11px] text-amber-300';
+      }
+
+      const tbody = document.getElementById('workflowCohortTableBody');
+      if (tbody) {
+        const cohorts = Array.isArray(data.cohorts) ? data.cohorts : [];
+        if (cohorts.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="11" class="py-4 text-center text-gray-500">No workflow trees in this window/bucket.</td></tr>';
+        } else {
+          tbody.innerHTML = cohorts.map(c => {
+            const cohortLabel = escapeModelText(c.cohort || 'direct');
+            const prePost = `${Number(c.pre_edit_pairing_min || 0).toFixed(1)}/${Number(c.post_edit_pairing_min || 0).toFixed(1)}m`;
+            const cost1k = c.cost_per_1k_lines != null ? `$${Number(c.cost_per_1k_lines).toFixed(2)}` : '—';
+            const steering = (c.post_edit_defect_rate != null || c.post_edit_rework_rate != null)
+              ? `${formatWorkflowPct(c.post_edit_defect_rate)} / ${formatWorkflowPct(c.post_edit_rework_rate)}`
+              : '—';
+            const git7d = c.git_survival_7d_rate != null ? formatWorkflowPct(c.git_survival_7d_rate) : '—';
+            const verifyTitle = c.first_pass_verify_rate != null ? `First-pass verify: ${Number(c.first_pass_verify_rate).toFixed(1)}%` : '';
+            return `<tr class="hover:bg-dark-800/60">
+              <td class="py-1.5 px-2.5 font-mono text-white">${cohortLabel}</td>
+              <td class="py-1.5 px-2 text-right font-mono">${Number(c.trees || 0).toLocaleString()}</td>
+              <td class="py-1.5 px-2 text-right font-mono">${Number(c.agent_per_pairing || 0).toFixed(2)}x</td>
+              <td class="py-1.5 px-2 text-right font-mono">${Number(c.tools_per_prompt || 0).toFixed(1)}</td>
+              <td class="py-1.5 px-2 text-right font-mono text-cyan-300/90">${prePost}</td>
+              <td class="py-1.5 px-2 text-right font-mono" title="${escapeModelText(verifyTitle)}">${formatWorkflowPct(c.verify_pass_rate)}</td>
+              <td class="py-1.5 px-2 text-right font-mono">${Number(c.edits_per_file || 0).toFixed(2)}</td>
+              <td class="py-1.5 px-2 text-right font-mono">${cost1k}</td>
+              <td class="py-1.5 px-2 text-right font-mono text-amber-300">${Number(c.overhead_cost_pct || 0).toFixed(1)}%</td>
+              <td class="py-1.5 px-2 text-right font-mono">${steering}</td>
+              <td class="py-1.5 px-2 text-right font-mono text-emerald-300">${git7d}</td>
+            </tr>`;
+          }).join('');
+        }
+      }
+
+      const gf = data.goldfish_summary || {};
+      const elGfRuns = document.getElementById('wfGoldfishRuns');
+      if (elGfRuns) elGfRuns.textContent = `${Number(gf.runs_per_tree || 0).toFixed(1)} runs/tree`;
+      const elGfShare = document.getElementById('wfGoldfishShare');
+      if (elGfShare) elGfShare.textContent = `${Number(gf.cost_share_pct || 0).toFixed(1)}% cost`;
+      const elGfCatch = document.getElementById('wfGoldfishCatchRate');
+      if (elGfCatch) {
+        const catchStr = gf.catch_rate != null ? `${Number(gf.catch_rate).toFixed(1)}% catch` : '— catch';
+        elGfCatch.textContent = catchStr;
+        const r1 = gf.round1_pass_rate != null ? `${Number(gf.round1_pass_rate).toFixed(1)}%` : '—';
+        elGfCatch.title = `Round-1 pass rate: ${r1} · Blockers: ${gf.total_blockers || 0} · Majors: ${gf.total_majors || 0}`;
+      }
+
+      const canvas = document.getElementById('workMixChart');
+      const weekly = Array.isArray(data.work_mix_weekly) ? data.work_mix_weekly : [];
+      if (canvas && typeof canvas.getContext === 'function') {
+        workMixChart = upsertChart(workMixChart, canvas, {
+          type: 'bar',
+          data: {
+            labels: weekly.map(w => w.week || ''),
+            datasets: [
+              {
+                label: 'Zero-edit Trees',
+                type: 'bar',
+                stack: 'mix',
+                data: weekly.map(w => Number(w.zero_edit_trees || 0)),
+                backgroundColor: 'rgba(148, 163, 184, 0.55)',
+                borderColor: '#94a3b8',
+                borderWidth: 1,
+                yAxisID: 'y',
+                order: 2
+              },
+              {
+                label: 'Execution Trees',
+                type: 'bar',
+                stack: 'mix',
+                data: weekly.map(w => Number(w.exec_trees || 0)),
+                backgroundColor: 'rgba(99, 102, 241, 0.7)',
+                borderColor: '#6366f1',
+                borderWidth: 1,
+                yAxisID: 'y',
+                order: 2
+              },
+              {
+                label: 'Goldfish Cost %',
+                type: 'line',
+                data: weekly.map(w => Number(w.goldfish_cost_pct || 0)),
+                borderColor: '#f59e0b',
+                backgroundColor: '#f59e0b',
+                borderWidth: 2,
+                borderDash: [5, 4],
+                pointStyle: 'triangle',
+                pointRadius: 3,
+                yAxisID: 'yPct',
+                order: 1
+              }
+            ]
+          },
+          options: {
+            animation: false,
+            animations: false,
+            responsive: true,
+            maintainAspectRatio: false,
+            interaction: { mode: 'index', intersect: false },
+            plugins: {
+              legend: {
+                labels: { color: '#9ca3af', font: { size: 10 }, usePointStyle: true, boxWidth: 8 }
+              }
+            },
+            scales: {
+              x: {
+                stacked: true,
+                grid: { color: '#1f2937' },
+                ticks: { color: '#9ca3af', font: { size: 10 } }
+              },
+              y: {
+                type: 'linear',
+                position: 'left',
+                stacked: true,
+                beginAtZero: true,
+                grid: { color: '#1f2937' },
+                ticks: { color: '#9ca3af', precision: 0, font: { size: 10 } },
+                title: { display: true, text: 'Trees / Week', color: '#9ca3af', font: { size: 10 } }
+              },
+              yPct: {
+                type: 'linear',
+                position: 'right',
+                min: 0,
+                max: 100,
+                stacked: false,
+                grid: { drawOnChartArea: false },
+                ticks: { color: '#f59e0b', callback: v => `${v}%`, font: { size: 10 } },
+                title: { display: true, text: 'Goldfish Cost %', color: '#f59e0b', font: { size: 10 } }
+              }
+            }
+          }
+        });
+      }
     }
 
     function escapeModelText(str) {
@@ -4807,6 +5159,44 @@
           modalWallSpanEl.textContent = `Span: ${formatDuration(conv.duration_seconds || 0)}${convPairingSec > 0 ? ` • Pairing: ${formatDuration(convPairingSec)}` : ''}`;
         }
 
+        const fs = data.fleet_summary || null;
+        const modalWorkflowBadgeEl = document.getElementById('modalWorkflowBadge');
+        if (modalWorkflowBadgeEl) {
+          if (fs && fs.workflow_cohort) {
+            const cohortText = escapeModelText(fs.workflow_cohort);
+            const gfRuns = Number(fs.goldfish_runs || 0);
+            const gfCostPct = Number(fs.goldfish_cost_pct || 0).toFixed(1);
+            modalWorkflowBadgeEl.textContent = gfRuns > 0
+              ? `${cohortText} · ${gfRuns} GF (${gfCostPct}%)`
+              : cohortText;
+            const verdicts = Array.isArray(fs.goldfish_verdicts) ? fs.goldfish_verdicts : [];
+            if (verdicts.length > 0) {
+              modalWorkflowBadgeEl.title = verdicts.map(v =>
+                `${escapeModelText(v.subagent_type || 'goldfish')}: ${escapeModelText(v.verdict || 'aborted')} (B:${v.blockers || 0}/M:${v.majors || 0}/m:${v.minors || 0})`
+              ).join('\n');
+            } else {
+              modalWorkflowBadgeEl.title = `Workflow cohort: ${cohortText}`;
+            }
+            modalWorkflowBadgeEl.className = 'px-2 py-0.5 rounded-full text-[10px] font-mono font-medium bg-cyan-950/60 text-cyan-300 border border-cyan-500/30 cursor-help';
+          } else {
+            modalWorkflowBadgeEl.textContent = '';
+            modalWorkflowBadgeEl.className = 'hidden';
+          }
+        }
+
+        const modalEditSplitEl = document.getElementById('modalEditSplit');
+        if (modalEditSplitEl) {
+          if (fs && (fs.pre_edit_pairing_seconds != null || fs.post_edit_pairing_seconds != null)) {
+            const preMin = Math.round(Number(fs.pre_edit_pairing_seconds || 0) / 60);
+            const postMin = Math.round(Number(fs.post_edit_pairing_seconds || 0) / 60);
+            modalEditSplitEl.textContent = `Pre-edit ${preMin}m · Post-edit ${postMin}m`;
+            modalEditSplitEl.className = 'text-[10px] text-cyan-300/80 mt-0.5 font-mono';
+          } else {
+            modalEditSplitEl.textContent = '';
+            modalEditSplitEl.className = 'hidden';
+          }
+        }
+
         // Fix MIA Total Tokens & Total Steps
         const modalTokensEl = document.getElementById('modalTokens');
         if (modalTokensEl) {
@@ -4924,6 +5314,34 @@
           cardModalCacheRate.title = modalBilledIn > 0
             ? `Prompt KV cache hit rate: ${modalCacheRate.toFixed(1)}%\n${formatTokens(modalCacheRead)} cached / ${formatTokens(modalBilledIn)} billed input tokens ($${modalCacheSavings.toFixed(3)} saved).`
             : 'No billed input tokens recorded for prompt caching in this session.';
+        }
+
+        const elModalVerifyPass = document.getElementById('modalVerifyPass');
+        if (elModalVerifyPass) {
+          if (fs && fs.verify_pass_rate != null) {
+            elModalVerifyPass.textContent = `${Number(fs.verify_pass_rate).toFixed(1)}% (${fs.verify_passed || 0}/${fs.verify_cmds || 0})`;
+          } else {
+            elModalVerifyPass.textContent = '—';
+          }
+        }
+        const elModalSteering = document.getElementById('modalSteering');
+        if (elModalSteering) {
+          const st = fs && fs.post_edit_steering ? fs.post_edit_steering : null;
+          if (st && Number(st.total_turns || 0) > 0) {
+            elModalSteering.textContent = `A:${st.approvals || 0} D:${st.defects || 0} R:${st.reworks || 0}`;
+          } else {
+            elModalSteering.textContent = '—';
+          }
+        }
+        const elModalGit = document.getElementById('modalGit');
+        if (elModalGit) {
+          const gc = fs && fs.git_correlation ? fs.git_correlation : null;
+          if (gc) {
+            const surv = gc.survival_7d_rate != null ? `${Number(gc.survival_7d_rate).toFixed(1)}%` : '—';
+            elModalGit.textContent = `${surv} (${gc.matched_commits || 0}c / ${gc.revert_commits_48h || 0}rv)`;
+          } else {
+            elModalGit.textContent = '—';
+          }
         }
 
         if (data.quota || conv.quota) {

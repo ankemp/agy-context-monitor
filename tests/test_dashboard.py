@@ -7003,6 +7003,25 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
           ])
         };
       }
+      if (u.includes('/api/workflow-roi')) {
+        return {
+          json: async () => ({
+            bucket: 'medium',
+            days: 30,
+            project: 'all',
+            has_backfilled_metrics: true,
+            has_git_correlations: false,
+            cohorts: [],
+            goldfish_summary: {
+              trees: 0, total_runs: 0, runs_per_tree: 0,
+              cost_share_pct: 0, time_share_pct: 0,
+              pass_count: 0, minor_only_count: 0, major_count: 0, blocked_count: 0, aborted_count: 0,
+              round1_pass_rate: null, catch_rate: null, total_blockers: 0, total_majors: 0
+            },
+            work_mix_weekly: []
+          })
+        };
+      }
       if (u.includes('/api/timeline') || u.includes('/api/mcp') || u.includes('/api/quota-resets')) {
         return { json: async () => [] };
       }
@@ -7068,7 +7087,7 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
         throw new Error(`Expected upsertChart to return null when Chart is undefined, got ${chartRes}`);
       }
 
-      // 2. SSE coalescing + progressive render + tiered SSE refresh (9 initial + 4 Tier 1 = 13)
+      // 2. SSE coalescing + progressive render + tiered SSE refresh (10 initial + 4 Tier 1 = 14)
       deferNextFetch = true;
       pendingByUrl = {};
       fetchUrls.length = 0;
@@ -7076,7 +7095,7 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
       const ctrl1 = api.getAbortController();
       if (!ctrl1 || ctrl1.signal.aborted) throw new Error('Expected active AbortController for initial fetch');
       if (!api.getIsInFlight()) throw new Error('Expected isDashboardFetchInFlight === true while pending');
-      if (fetchUrls.length !== 9) throw new Error(`Expected 9 initial fetches, got ${fetchUrls.length}`);
+      if (fetchUrls.length !== 10) throw new Error(`Expected 10 initial fetches, got ${fetchUrls.length}`);
       const initConvUrl = fetchUrls.find(u => u.includes('/api/conversations'));
       if (!initConvUrl || !initConvUrl.includes('include_subagents=0')) {
         throw new Error(`Expected initial /api/conversations to include include_subagents=0, got ${initConvUrl}`);
@@ -7100,18 +7119,18 @@ def test_dashboard_frontend_sse_coalescing_and_resilient_fetch():
       await api.fetchDashboardData({ source: 'sse' });
       await api.fetchDashboardData({ source: 'sse' });
       if (ctrl1.signal.aborted) throw new Error('SSE refresh must NOT abort in-flight fetchDashboardData()');
-      if (fetchUrls.length !== 9) throw new Error(`Coalesced SSE must not start concurrent fetches while in-flight, got ${fetchUrls.length}`);
+      if (fetchUrls.length !== 10) throw new Error(`Coalesced SSE must not start concurrent fetches while in-flight, got ${fetchUrls.length}`);
       if (!api.getPendingSse()) throw new Error('Expected pendingSseRefresh === true');
 
-      // Resolve remaining initial fetches -> triggers exactly one coalesced Tier 1 follow-up refresh (4 more fetches -> 13 total)
+      // Resolve remaining initial fetches -> triggers exactly one coalesced Tier 1 follow-up refresh (4 more fetches -> 14 total)
       deferNextFetch = false;
       streakVal = 2;
       pendingResolvers.splice(0, pendingResolvers.length).forEach(r => r());
       await pInitial;
       await flush();
 
-      if (fetchUrls.length !== 13) {
-        throw new Error(`Expected exactly 13 total fetches (9 initial + 4 Tier 1 SSE follow-up), got ${fetchUrls.length}: ${JSON.stringify(fetchUrls)}`);
+      if (fetchUrls.length !== 14) {
+        throw new Error(`Expected exactly 14 total fetches (10 initial + 4 Tier 1 SSE follow-up), got ${fetchUrls.length}: ${JSON.stringify(fetchUrls)}`);
       }
       if (api.getIsInFlight() || api.getPendingSse()) {
         throw new Error('Expected in-flight and pending SSE flags cleared after coalesced follow-up settled');
@@ -11560,6 +11579,512 @@ def test_hot_files_frontend_escaping_and_listings():
         check=False,
     )
     assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+
+def test_dashboard_workflow_roi_html_elements():
+    """Verify index.html contains all Task 7 DOM anchors."""
+    html_path = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "context_monitor"
+        / "dashboard"
+        / "templates"
+        / "index.html"
+    )
+    html = html_path.read_text(encoding="utf-8")
+    required_ids = [
+        "kpiForceMultiplier30d",
+        "btnTmLeverage",
+        "diagCmdPassRow",
+        "workflowRoiSection",
+        "cardWorkflowCohorts",
+        "wfBucketSmall",
+        "wfBucketMedium",
+        "wfBucketLarge",
+        "wfBucketZero",
+        "wfBucketAll",
+        "wfDays30",
+        "wfDays90",
+        "wfDaysAll",
+        "wfAllBucketHint",
+        "workflowCohortTableBody",
+        "cardWorkMixChart",
+        "wfGoldfishRuns",
+        "wfGoldfishShare",
+        "wfGoldfishCatchRate",
+        "workMixChart",
+        "modalWorkflowBadge",
+        "modalEditSplit",
+        "modalVerifyPassCard",
+        "modalVerifyPass",
+        "modalSteeringCard",
+        "modalSteering",
+        "modalGitCard",
+        "modalGit",
+    ]
+    for el_id in required_ids:
+        assert f'id="{el_id}"' in html, f"Missing id={el_id!r} in index.html"
+
+
+def test_dashboard_frontend_leverage_resilience_and_workflow_roi():
+    """Verify rolling FM, leverage timeline, honest resilience, Section 3d, and modal badges in script.js."""
+    script_path = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "context_monitor"
+        / "dashboard"
+        / "static"
+        / "script.js"
+    )
+
+    node_script = r"""
+    const assert = require('assert');
+    const fs = require('fs');
+    const code = fs.readFileSync(process.argv[1], 'utf8');
+
+    function createMockEl(id) {
+      return {
+        id: id || '',
+        textContent: '',
+        innerHTML: '',
+        title: '',
+        className: '',
+        style: {},
+        children: [],
+        value: '',
+        dataset: {},
+        classList: {
+          _set: new Set(),
+          add(...cls) { cls.forEach(c => this._set.add(c)); },
+          remove(...cls) { cls.forEach(c => this._set.delete(c)); },
+          contains(c) { return this._set.has(c); },
+          toggle(c, force) {
+            if (force === undefined) {
+              if (this._set.has(c)) { this._set.delete(c); return false; }
+              this._set.add(c); return true;
+            }
+            if (force) this._set.add(c); else this._set.delete(c);
+            return !!force;
+          }
+        },
+        appendChild(child) { this.children.push(child); return child; },
+        addEventListener() {},
+        setAttribute(k, v) { this[k] = v; },
+        getContext() { return {}; },
+        closest() { return this; },
+        querySelector() { return null; },
+        querySelectorAll() { return []; }
+      };
+    }
+
+    const mockElements = {};
+    const getEl = (id) => {
+      if (!mockElements[id]) mockElements[id] = createMockEl(id);
+      return mockElements[id];
+    };
+
+    const chartConfigs = {};
+    class MockChart {
+      constructor(ctx, config) {
+        this.ctx = ctx;
+        this.config = config;
+        this.data = config.data;
+        this.options = config.options;
+        this._destroyed = false;
+        this._updatedMode = null;
+        if (ctx && ctx._id) chartConfigs[ctx._id] = this;
+      }
+      update(mode) { this._updatedMode = mode; }
+      destroy() { this._destroyed = true; }
+      static register() {}
+    }
+    const origGetEl = (id) => {
+      const el = getEl(id);
+      el.getContext = () => ({ _id: id });
+      return el;
+    };
+
+    const mockDocument = {
+      getElementById: origGetEl,
+      createElement: (tag) => createMockEl(tag),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    };
+
+    const mockWindow = {
+      location: { search: '', href: 'http://localhost:8765/', pathname: '/', hash: '' },
+      addEventListener: () => {},
+      history: { pushState: () => {} }
+    };
+
+    const fetchCalls = [];
+    let mockSessionPayload = null;
+    const mockWorkflowPayloads = {
+      '30:large': {
+        bucket: 'large',
+        days: 30,
+        project: 'all',
+        has_backfilled_metrics: true,
+        has_git_correlations: true,
+        cohorts: [
+          {
+            cohort: 'goldfish',
+            trees: 4,
+            avg_lines: 2500,
+            avg_prompts: 12,
+            avg_pairing_min: 30.0,
+            pre_edit_pairing_min: 8.5,
+            post_edit_pairing_min: 21.5,
+            goldfish_runs_per_tree: 2.0,
+            agent_per_pairing: 1.8,
+            tools_per_prompt: 9.2,
+            tool_err_pct: 3.1,
+            cmd_fail_pct: 5.0,
+            verify_pass_rate: 91.2,
+            first_pass_verify_rate: 75.0,
+            edits_per_file: 2.4,
+            cost_per_1k_lines: 1.45,
+            overhead_cost_pct: 22.0,
+            overhead_time_pct: 18.0,
+            post_edit_approval_rate: 40.0,
+            post_edit_defect_rate: 10.0,
+            post_edit_rework_rate: 5.0,
+            git_matched_trees: 3,
+            git_survival_7d_rate: 88.5,
+            git_followup_fix_rate: 12.0,
+            git_revert_rate: 0.0
+          }
+        ],
+        goldfish_summary: {
+          trees: 4, total_runs: 8, runs_per_tree: 2.0,
+          cost_share_pct: 22.0, time_share_pct: 18.0,
+          pass_count: 5, minor_only_count: 1, major_count: 1, blocked_count: 1, aborted_count: 0,
+          round1_pass_rate: 62.5, catch_rate: 25.0, total_blockers: 1, total_majors: 2
+        },
+        work_mix_weekly: [
+          { week: '2026-W48', zero_edit_trees: 2, exec_trees: 6, zero_edit_pct: 25.0, goldfish_cost_pct: 19.5, goldfish_runs: 5 }
+        ]
+      },
+      '90:large': {
+        bucket: 'large',
+        days: 90,
+        project: 'all',
+        has_backfilled_metrics: true,
+        has_git_correlations: false,
+        cohorts: [
+          {
+            cohort: 'direct<script>x</script>',
+            trees: 2,
+            avg_lines: 3000,
+            avg_prompts: 10,
+            avg_pairing_min: 20.0,
+            pre_edit_pairing_min: 5.0,
+            post_edit_pairing_min: 15.0,
+            goldfish_runs_per_tree: 0.0,
+            agent_per_pairing: 1.1,
+            tools_per_prompt: 6.0,
+            tool_err_pct: 2.0,
+            cmd_fail_pct: null,
+            verify_pass_rate: null,
+            first_pass_verify_rate: null,
+            edits_per_file: 1.5,
+            cost_per_1k_lines: 0.9,
+            overhead_cost_pct: 0.0,
+            overhead_time_pct: 0.0,
+            post_edit_approval_rate: null,
+            post_edit_defect_rate: null,
+            post_edit_rework_rate: null,
+            git_matched_trees: 0,
+            git_survival_7d_rate: null,
+            git_followup_fix_rate: null,
+            git_revert_rate: null
+          }
+        ],
+        goldfish_summary: {
+          trees: 0, total_runs: 0, runs_per_tree: 0.0,
+          cost_share_pct: 0.0, time_share_pct: 0.0,
+          pass_count: 0, minor_only_count: 0, major_count: 0, blocked_count: 0, aborted_count: 0,
+          round1_pass_rate: null, catch_rate: null, total_blockers: 0, total_majors: 0
+        },
+        work_mix_weekly: []
+      },
+      '90:all': {
+        bucket: 'all',
+        days: 90,
+        project: 'all',
+        has_backfilled_metrics: true,
+        has_git_correlations: false,
+        cohorts: [],
+        goldfish_summary: {
+          trees: 0, total_runs: 0, runs_per_tree: 0.0,
+          cost_share_pct: 0.0, time_share_pct: 0.0,
+          pass_count: 0, minor_only_count: 0, major_count: 0, blocked_count: 0, aborted_count: 0,
+          round1_pass_rate: null, catch_rate: null, total_blockers: 0, total_majors: 0
+        },
+        work_mix_weekly: []
+      }
+    };
+
+    const mockFetch = async (url) => {
+      const u = String(url || '');
+      fetchCalls.push(u);
+      if (u.includes('/api/workflow-roi')) {
+        const qs = u.split('?')[1] || '';
+        const params = new URLSearchParams(qs);
+        const key = `${params.get('days') || '30'}:${params.get('bucket') || 'medium'}`;
+        return { ok: true, status: 200, json: async () => mockWorkflowPayloads[key] || mockWorkflowPayloads['30:large'] };
+      }
+      if (u.includes('/api/session/')) {
+        return { ok: true, status: 200, json: async () => mockSessionPayload };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+
+    const codeHasOrder = code.includes("'workflowRoi'") && code.includes('tier2Order');
+    const api = new Function('window', 'document', 'Chart', 'lucide', 'fetch', 'IS_STATIC_EXPORT', 'STATIC_DATA', 'code_has_order', `
+      ${code}
+      return {
+        renderKPIs,
+        renderTimelineChart,
+        setTimelineViewMode: window.setTimelineViewMode,
+        setWorkflowBucket: window.setWorkflowBucket,
+        setWorkflowDays: window.setWorkflowDays,
+        renderWorkflowRoi: typeof renderWorkflowRoi === 'function' ? renderWorkflowRoi : null,
+        inspectSession: typeof inspectSession === 'function' ? inspectSession : null,
+        hasWorkflowRoiInTier2: typeof TIER2_SECTIONS !== 'undefined' && Boolean(TIER2_SECTIONS.workflowRoi),
+        tier2HasWorkflowRoiInOrder: code_has_order,
+        getWorkMixChart: () => (typeof workMixChart !== 'undefined' ? workMixChart : null)
+      };
+    `)(mockWindow, mockDocument, MockChart, { createIcons: () => {} }, mockFetch, true, {}, codeHasOrder);
+
+    (async () => {
+      // 1. renderKPIs: rolling FM + honest resilience
+      api.renderKPIs({
+        force_multiplier: 3.5,
+        force_multiplier_30d: 4.2,
+        agent_ratio_all_time: 1.5,
+        saved_ratio_all_time: 1.0,
+        total_pairing_work: 3600,
+        total_agent_work: 1800,
+        saved_seconds: 9000,
+        saved_hours: 3,
+        resilience_rate: 97.5,
+        failed_tool_calls: 2,
+        total_tools: 80,
+        cmd_pass_rate: 88.4,
+        cmd_total: 43,
+        cmd_failed: 5,
+        verify_pass_rate: 81.2,
+        verify_total: 16,
+        verify_passed: 13,
+        verify_failed: 3,
+        first_pass_verify_rate: 66.7
+      });
+      assert.strictEqual(mockElements.kpiForceMultiplierSub.textContent, '~4.0h output / 1h 0m');
+      assert.ok(mockElements.kpiForceMultiplier30d.textContent.includes('4.2x'));
+      assert.ok(mockElements.kpiForceMultiplier30d.textContent.includes('Agent 1.5x'));
+      assert.ok(mockElements.kpiForceMultiplier30d.textContent.includes('Saved 1x') || mockElements.kpiForceMultiplier30d.textContent.includes('Saved 1.0x'));
+      assert.ok(mockElements.cardForceMultiplier.title.includes('Agent') && mockElements.cardForceMultiplier.title.includes('Saved'));
+      assert.ok(mockElements.diagCmdPassRow.textContent.includes('Cmd Pass: 88.4%'));
+      assert.ok(mockElements.diagCmdPassRow.textContent.includes('Verify: 81.2%'));
+      assert.ok(mockElements.cardDiagResilience.title.includes('66.7%'));
+
+      // Fallback when cmd_pass_rate and force_multiplier_30d are null
+      api.renderKPIs({
+        force_multiplier: 2.0,
+        force_multiplier_30d: null,
+        total_pairing_work: 3600,
+        total_agent_work: 1800,
+        saved_seconds: 1800,
+        saved_hours: 0.5,
+        cmd_pass_rate: null,
+        verify_pass_rate: null
+      });
+      assert.ok(mockElements.kpiForceMultiplier30d.className.includes('hidden'));
+      assert.ok(mockElements.diagCmdPassRow.className.includes('hidden'));
+
+      // 2. Leverage timeline mode
+      api.setTimelineViewMode('leverage');
+      api.renderTimelineChart([
+        {
+          day: '2026-12-01',
+          label: 'Dec 1',
+          pairing_seconds: 3600,
+          output_tok_per_pairing_hr: 120000,
+          uncached_input_per_pairing_hr: 45000,
+          force_multiplier: 3.4,
+          agent_per_pairing: 1.65,
+          blended_cost_per_mtok: 2.345,
+          top_model_family: 'Claude'
+        },
+        {
+          day: '2026-12-02',
+          label: 'Dec 2',
+          pairing_seconds: 0,
+          output_tok_per_pairing_hr: null,
+          uncached_input_per_pairing_hr: null,
+          force_multiplier: null,
+          agent_per_pairing: null,
+          blended_cost_per_mtok: null,
+          top_model_family: null
+        }
+      ]);
+      const tlChart = chartConfigs.timelineChart;
+      assert.ok(tlChart, 'timelineChart should be created');
+      assert.strictEqual(tlChart.options.animation, false);
+      assert.strictEqual(tlChart.options.animations, false);
+      assert.strictEqual(tlChart.options.scales.y.title.text, 'Tokens / Pairing Hr');
+      assert.strictEqual(tlChart.options.scales.y.beginAtZero, true);
+      assert.strictEqual(tlChart.options.scales.yMult.title.text, 'Multiplier (x)');
+      const fmDs = tlChart.data.datasets.find(d => d.label.includes('Force Multiplier'));
+      const agpDs = tlChart.data.datasets.find(d => d.label.includes('ag/p'));
+      assert.ok(fmDs && agpDs, 'expected both FM and ag/p line datasets');
+      assert.deepStrictEqual(agpDs.borderDash, [6, 4]);
+      assert.strictEqual(agpDs.pointStyle, 'triangle');
+      assert.strictEqual(fmDs.pointStyle, 'circle');
+      assert.strictEqual(fmDs.data[1], null);
+      const footerLines = tlChart.options.plugins.tooltip.callbacks.footer([{ dataIndex: 0 }]);
+      assert.ok(String(footerLines).includes('$2.345/M tok'));
+      assert.ok(String(footerLines).includes('Claude'));
+
+      // 3. Section 3d TIER2 registration & static-export-safe toggles
+      assert.strictEqual(api.hasWorkflowRoiInTier2, true);
+      assert.strictEqual(api.tier2HasWorkflowRoiInOrder, true);
+      assert.ok(api.setWorkflowBucket && api.setWorkflowDays, 'expected workflow toggle functions');
+      fetchCalls.length = 0;
+      await api.setWorkflowBucket('large');
+      assert.ok(fetchCalls.some(u => u.includes('/api/workflow-roi') && u.includes('bucket=large')));
+      assert.ok(mockElements.wfGoldfishRuns.textContent.includes('2.0 runs/tree'));
+      assert.ok(mockElements.wfGoldfishShare.textContent.includes('22.0% cost'));
+      assert.ok(mockElements.wfGoldfishCatchRate.textContent.includes('25.0% catch'));
+      assert.ok(mockElements.wfAllBucketHint.className.includes('hidden'));
+      const wmChart = chartConfigs.workMixChart;
+      assert.ok(wmChart, 'workMixChart should be created');
+      assert.strictEqual(wmChart.options.animation, false);
+      assert.strictEqual(wmChart.options.animations, false);
+      assert.strictEqual(wmChart.options.scales.y.beginAtZero, true);
+
+      // XSS escape check + days toggle + all-bucket hint
+      await api.setWorkflowDays('90');
+      assert.ok(fetchCalls.some(u => u.includes('/api/workflow-roi') && u.includes('days=90') && u.includes('bucket=large')));
+      assert.ok(!mockElements.workflowCohortTableBody.innerHTML.includes('<script>'));
+      assert.ok(mockElements.workflowCohortTableBody.innerHTML.includes('&lt;script&gt;'));
+
+      await api.setWorkflowBucket('all');
+      assert.ok(!mockElements.wfAllBucketHint.className.includes('hidden'));
+
+      // 4. Session modal enrichment (standalone + Goldfish fleet)
+      mockSessionPayload = {
+        conversation: { id: 'solo-1', title: 'Solo Task', active_agent_seconds: 120, active_pairing_seconds: 300, total_steps: 4, tokens: 1000 },
+        steps: [],
+        top_consumers: [],
+        fleet_summary: {
+          subagent_count: 0,
+          total_tokens: 1000,
+          total_steps: 4,
+          total_agent_seconds: 120,
+          workflow_cohort: 'direct',
+          goldfish_runs: 0,
+          goldfish_cost_pct: 0.0,
+          goldfish_verdicts: [],
+          pre_edit_pairing_seconds: 120,
+          post_edit_pairing_seconds: 180,
+          verify_cmds: 0,
+          verify_passed: 0,
+          verify_pass_rate: null,
+          post_edit_steering: { total_turns: 0, approvals: 0, defects: 0, reworks: 0, gates: 0, neutrals: 0 },
+          git_correlation: null
+        }
+      };
+      await api.inspectSession('solo-1');
+      assert.ok(mockElements.modalWorkflowBadge.textContent.includes('direct'));
+      assert.ok(mockElements.modalEditSplit.textContent.includes('Pre-edit 2m') && mockElements.modalEditSplit.textContent.includes('Post-edit 3m'));
+      assert.strictEqual(mockElements.modalGit.textContent, '—');
+
+      mockSessionPayload = {
+        conversation: { id: 'gf-root', title: 'GF Task', active_agent_seconds: 600, active_pairing_seconds: 900, total_steps: 20, tokens: 50000 },
+        steps: [],
+        top_consumers: [],
+        fleet_summary: {
+          subagent_count: 2,
+          total_tokens: 90000,
+          total_steps: 40,
+          total_agent_seconds: 1200,
+          workflow_cohort: 'goldfish',
+          goldfish_runs: 2,
+          goldfish_cost_pct: 24.5,
+          goldfish_verdicts: [
+            { conversation_id: 'gf-1', subagent_type: 'codebase-reality-goldfish', verdict: 'blocked', blockers: 1, majors: 0, minors: 0 }
+          ],
+          pre_edit_pairing_seconds: 300,
+          post_edit_pairing_seconds: 600,
+          verify_cmds: 4,
+          verify_passed: 3,
+          verify_pass_rate: 75.0,
+          post_edit_steering: { total_turns: 5, approvals: 2, defects: 1, reworks: 1, gates: 0, neutrals: 1 },
+          git_correlation: {
+            repo_root: '/repo',
+            matched_commits: 2,
+            net_lines_added: 120,
+            net_lines_deleted: 30,
+            revert_commits_48h: 1,
+            followup_fix_commits_48h: 0,
+            lines_authored_7d: 100,
+            lines_survived_7d: 85,
+            survival_7d_rate: 85.0
+          }
+        }
+      };
+      await api.inspectSession('gf-root');
+      assert.ok(mockElements.modalWorkflowBadge.textContent.includes('goldfish'));
+      assert.ok(mockElements.modalWorkflowBadge.textContent.includes('24.5%'));
+      assert.ok(mockElements.modalWorkflowBadge.title.includes('blocked'));
+      assert.ok(mockElements.modalVerifyPass.textContent.includes('75.0%'));
+      assert.ok(mockElements.modalSteering.textContent.includes('2') && mockElements.modalSteering.textContent.includes('1'));
+      assert.ok(mockElements.modalGit.textContent.includes('85.0%'));
+      console.log('OK');
+    })().catch(err => {
+      console.error(err);
+      process.exit(1);
+    });
+    """
+
+    proc = subprocess.run(
+        ["node", "-e", node_script, str(script_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+
+def test_dashboard_export_standalone_html_workflow_roi_shim(tmp_path, monkeypatch):
+    """Verify exported standalone HTML resolves /api/workflow-roi?days=90&bucket=small from STATIC_DATA."""
+    import context_monitor.dashboard.server as server_mod
+    from context_monitor.db import init_db
+
+    db_file = tmp_path / "analytics.db"
+    init_db(db_file)
+    monkeypatch.setattr(server_mod, "init_db", lambda: init_db(db_file))
+    monkeypatch.setattr(
+        server_mod, "get_db_connection", lambda: _get_ro_conn(db_file)
+    )
+    out_html = tmp_path / "dashboard.html"
+    server_mod.export_standalone_html(out_html)
+    html = out_html.read_text(encoding="utf-8")
+    assert '"workflow_roi"' in html
+    assert '"90:small"' in html
+    assert "/api/workflow-roi" in html
+
+
+def _get_ro_conn(db_file):
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_file))
+    conn.row_factory = sqlite3.Row
+    return conn
+
 
 
 
