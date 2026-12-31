@@ -33,11 +33,11 @@ from context_monitor.db import (  # noqa: E402
     init_db,
     refresh_conversation_rollups,
 )
+from context_monitor.git_correlation import correlate_all_projects  # noqa: E402
 from context_monitor.fork import extract_native_fork_info  # noqa: E402
 from context_monitor.formats import BlockParser, format_block_storage_content  # noqa: E402
 from context_monitor.pricing import (  # noqa: E402
     DEFAULT_MODEL,
-    calculate_step_cost,
     extract_model_switch,
     extract_native_step_tokens,
     get_model_context_limit,
@@ -70,12 +70,29 @@ from context_monitor.project import (  # noqa: E402
     resolve_project_name,
 )
 from context_monitor.quota import sync_and_get_quota_state  # noqa: E402
-from context_monitor.timings import compute_session_timings  # noqa: E402
+from context_monitor.timings import (  # noqa: E402
+    compute_edit_phase_timings,
+    compute_session_timings,
+)
 from context_monitor.tools import (  # noqa: E402
+    EDIT_ACTION_TOOLS,
     count_edited_lines,
     extract_tool_target_path,
 )
 from context_monitor.velocity import compute_active_velocity  # noqa: E402
+from context_monitor.workflow_roi import (  # noqa: E402
+    SWARM_COORDINATION_TOOLS,
+    classify_user_turn,
+    extract_background_task_id,
+    extract_send_message_text,
+    is_brain_artifact_path,
+    is_plan_exec_path,
+    is_verify_command,
+    parse_background_task_completion,
+    parse_goldfish_verdict,
+    parse_tool_result_outcome,
+    summarize_verify_outcomes,
+)
 
 CHARS_PER_TOKEN = 3.8
 
@@ -341,6 +358,12 @@ def parse_conversation(
     steps = []
     tool_execs = []
     pending_tool_calls = []
+    pending_bg_tasks: dict[str, dict] = {}
+    send_message_texts: list[str] = []
+    own_user_inputs: list[tuple[int, str]] = []
+    first_repo_edit_step: int | None = None
+    has_plan_artifact = 0
+    swarm_tool_calls = 0
     seen_files = set()
     parsed_blocks = []
     block_parser = BlockParser()
@@ -470,20 +493,19 @@ def parse_conversation(
                 tool_or_source = "Agent"
                 category = "Agent Reasoning & Text"
                 if isinstance(tool_calls, list) and tool_calls:
-                    pending_tool_calls = [
-                        (
-                            str(tc.get("name") or ""),
-                            tc.get("args") if isinstance(tc.get("args"), dict) else {},
-                        )
-                        for tc in tool_calls
-                        if isinstance(tc, dict)
-                    ]
-                    tool_names = [tc[0] for tc in pending_tool_calls]
-                    primary_tool_name = tool_names[0] if tool_names else ""
-                    detail = f"Tools called: {', '.join(tool_names)}"
+                    pending_tool_calls = []
+                    tool_names: list[str] = []
 
                     # Record tool executions and volume metrics
-                    for tc_name, tc_args in pending_tool_calls:
+                    for i, tc in enumerate(tool_calls):
+                        if not isinstance(tc, dict):
+                            continue
+                        call_id = f"{step_idx}_{i}"
+                        tc_name = str(tc.get("name") or "")
+                        tc_args = (
+                            tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                        )
+                        tool_names.append(tc_name)
                         project_tracker.observe_tool_args(tc_args)
 
                         raw_cmd = tc_args.get("CommandLine")
@@ -569,20 +591,47 @@ def parse_conversation(
                             mcp_tool = parts[2] if len(parts) > 2 else tc_name
                             stored_tool_name = tc_name
 
-                        tool_execs.append(
-                            {
-                                "conversation_id": cid,
-                                "step_index": step_idx,
-                                "tool_name": stored_tool_name,
-                                "mcp_server": mcp_server,
-                                "mcp_tool": mcp_tool,
-                                "target_path": clean_path,
-                                "command_line": clean_cmd,
-                                "exit_code": exit_code,
-                                "is_error": is_error,
-                                "is_inherited": 1 if is_inherited else 0,
-                            }
-                        )
+                        if not is_inherited:
+                            if clean_path and is_plan_exec_path(clean_path):
+                                has_plan_artifact = 1
+                            if stored_tool_name in SWARM_COORDINATION_TOOLS:
+                                swarm_tool_calls += 1
+                            if (
+                                first_repo_edit_step is None
+                                and stored_tool_name in EDIT_ACTION_TOOLS
+                                and not is_brain_artifact_path(clean_path)
+                            ):
+                                first_repo_edit_step = step_idx
+                            if tc_name == "send_message":
+                                msg_text = tc_args.get("Message")
+                                if isinstance(msg_text, str) and msg_text.strip():
+                                    send_message_texts.append(msg_text)
+
+                        te_dict = {
+                            "conversation_id": cid,
+                            "step_index": step_idx,
+                            "call_id": call_id,
+                            "tool_name": stored_tool_name,
+                            "mcp_server": mcp_server,
+                            "mcp_tool": mcp_tool,
+                            "target_path": clean_path,
+                            "command_line": clean_cmd,
+                            "exit_code": None,
+                            "is_error": 0,
+                            "is_verify_cmd": (
+                                1
+                                if (
+                                    stored_tool_name == "run_command"
+                                    and is_verify_command(clean_cmd)
+                                )
+                                else 0
+                            ),
+                            "is_inherited": 1 if is_inherited else 0,
+                        }
+                        tool_execs.append(te_dict)
+                        pending_tool_calls.append((tc_name, tc_args, te_dict))
+                    primary_tool_name = tool_names[0] if tool_names else ""
+                    detail = f"Tools called: {', '.join(tool_names)}"
                 else:
                     pending_tool_calls = []
                     clean = re.sub(r"\s+", " ", content).strip()
@@ -591,6 +640,7 @@ def parse_conversation(
             elif step_type == "USER_INPUT":
                 if not is_inherited:
                     user_prompts += 1
+                    own_user_inputs.append((step_idx, content))
                 activity = "User Request"
                 tool_or_source = "User"
                 category = "User Requests"
@@ -613,6 +663,13 @@ def parse_conversation(
                 tool_or_source = "Task"
                 category = "System: Background Task Outputs"
                 pending_tool_calls = []
+                bg_completion = parse_background_task_completion(content)
+                if bg_completion is not None:
+                    bg_task_id, bg_exit_code = bg_completion
+                    bg_te = pending_bg_tasks.pop(bg_task_id, None)
+                    if bg_te is not None:
+                        bg_te["exit_code"] = bg_exit_code
+                        bg_te["is_error"] = 1 if bg_exit_code not in (None, 0) else 0
                 detail = extract_system_message_detail(content)
                 if not seen_planner_response and not is_inherited:
                     if not detected_parent_id:
@@ -634,11 +691,24 @@ def parse_conversation(
 
             elif step_type == "GENERIC" or pending_tool_calls:
                 tool_info = (
-                    pending_tool_calls.pop(0) if pending_tool_calls else ("", {})
+                    pending_tool_calls.pop(0) if pending_tool_calls else ("", {}, None)
                 )
                 tool_name = tool_info[0]
                 tool_args = tool_info[1]
+                te_ref = tool_info[2] if len(tool_info) > 2 else None
                 primary_tool_name = tool_name
+                if te_ref is not None:
+                    out_exit_code, out_is_error = parse_tool_result_outcome(
+                        tool_name,
+                        content,
+                        step_exit_code=exit_code,
+                        step_is_error=bool(is_error),
+                    )
+                    te_ref["exit_code"] = out_exit_code
+                    te_ref["is_error"] = out_is_error
+                    bg_tid = extract_background_task_id(content)
+                    if bg_tid:
+                        pending_bg_tasks[bg_tid] = te_ref
 
                 if (
                     not is_inherited
@@ -904,6 +974,69 @@ def parse_conversation(
     duration_seconds, active_agent_seconds, active_pairing_seconds = (
         compute_session_timings(own_steps, is_subagent=bool(detected_parent_id))
     )
+    pre_edit_pair, post_edit_pair, pre_edit_agent, post_edit_agent = (
+        compute_edit_phase_timings(
+            own_steps,
+            first_repo_edit_step=first_repo_edit_step,
+            is_subagent=bool(detected_parent_id),
+        )
+    )
+    post_edit_user_turns = 0
+    post_edit_approvals = 0
+    post_edit_defects = 0
+    post_edit_reworks = 0
+    post_edit_gates = 0
+    if first_repo_edit_step is not None:
+        for u_step_idx, u_content in own_user_inputs:
+            if u_step_idx <= first_repo_edit_step:
+                continue
+            post_edit_user_turns += 1
+            u_cls = classify_user_turn(u_content)
+            if u_cls == "approval":
+                post_edit_approvals += 1
+            elif u_cls == "defect_report":
+                post_edit_defects += 1
+            elif u_cls == "rework_steering":
+                post_edit_reworks += 1
+            elif u_cls == "workflow_gate":
+                post_edit_gates += 1
+    verify_cmds, verify_passes, verify_fails, first_verify_passed = (
+        summarize_verify_outcomes(tool_execs)
+    )
+    goldfish_verdict_name: str | None = None
+    goldfish_blockers = 0
+    goldfish_majors = 0
+    goldfish_minors = 0
+    if detected_subagent_type and "goldfish" in detected_subagent_type.lower():
+        gv = parse_goldfish_verdict(
+            "\n\n".join(send_message_texts), detected_subagent_type
+        )
+        goldfish_verdict_name = gv.verdict
+        goldfish_blockers = gv.blockers
+        goldfish_majors = gv.majors
+        goldfish_minors = gv.minors
+    workflow_metrics = {
+        "first_repo_edit_step": first_repo_edit_step,
+        "pre_edit_pairing_seconds": pre_edit_pair,
+        "post_edit_pairing_seconds": post_edit_pair,
+        "pre_edit_agent_seconds": pre_edit_agent,
+        "post_edit_agent_seconds": post_edit_agent,
+        "has_plan_artifact": has_plan_artifact,
+        "swarm_tool_calls": swarm_tool_calls,
+        "post_edit_user_turns": post_edit_user_turns,
+        "post_edit_approvals": post_edit_approvals,
+        "post_edit_defects": post_edit_defects,
+        "post_edit_reworks": post_edit_reworks,
+        "post_edit_gates": post_edit_gates,
+        "goldfish_verdict": goldfish_verdict_name,
+        "goldfish_blockers": goldfish_blockers,
+        "goldfish_majors": goldfish_majors,
+        "goldfish_minors": goldfish_minors,
+        "verify_cmds": verify_cmds,
+        "verify_passes": verify_passes,
+        "verify_fails": verify_fails,
+        "first_verify_passed": first_verify_passed,
+    }
 
     total_tokens = int(total_chars / CHARS_PER_TOKEN)
 
@@ -1030,6 +1163,9 @@ def parse_conversation(
         "steps": steps,
         "tool_executions": tool_execs,
         "parsed_blocks": parsed_blocks,
+        "send_message_texts": send_message_texts,
+        "first_repo_edit_step": first_repo_edit_step,
+        "workflow_metrics": workflow_metrics,
     }
 
 
@@ -1617,6 +1753,10 @@ def run_backfill(
                 ):
                     conv["active_pairing_seconds"] = 0.0
                     data["active_pairing_seconds"] = 0.0
+                    wm_zero = data.get("workflow_metrics")
+                    if isinstance(wm_zero, dict):
+                        wm_zero["pre_edit_pairing_seconds"] = 0.0
+                        wm_zero["post_edit_pairing_seconds"] = 0.0
                     conv["velocity"] = compute_active_velocity(
                         est_tokens=vel_est_tokens,
                         billed_tokens=(
@@ -1638,6 +1778,22 @@ def run_backfill(
                         active_pairing_seconds=conv.get("active_pairing_seconds", 0.0),
                     )
                     data["velocity"] = conv["velocity"]
+
+                wm_final = data.get("workflow_metrics")
+                conv_subagent_type = conv.get("subagent_type")
+                if (
+                    isinstance(wm_final, dict)
+                    and conv_subagent_type
+                    and "goldfish" in str(conv_subagent_type).lower()
+                ):
+                    gv = parse_goldfish_verdict(
+                        "\n\n".join(data.get("send_message_texts") or []),
+                        str(conv_subagent_type),
+                    )
+                    wm_final["goldfish_verdict"] = gv.verdict
+                    wm_final["goldfish_blockers"] = gv.blockers
+                    wm_final["goldfish_majors"] = gv.majors
+                    wm_final["goldfish_minors"] = gv.minors
 
                 # Inherit project from swarm or ancestors if missing
                 if conv.get("project"):
@@ -1858,11 +2014,16 @@ def run_backfill(
                 )
                 conn.executemany(
                     """
-                    INSERT INTO tool_executions (conversation_id, step_index, tool_name, mcp_server, mcp_tool, target_path, command_line, exit_code, is_error, is_inherited)
-                    VALUES (:conversation_id, :step_index, :tool_name, :mcp_server, :mcp_tool, :target_path, :command_line, :exit_code, :is_error, :is_inherited)
+                    INSERT INTO tool_executions (conversation_id, step_index, tool_name, mcp_server, mcp_tool, target_path, command_line, exit_code, is_error, is_inherited, call_id, is_verify_cmd)
+                    VALUES (:conversation_id, :step_index, :tool_name, :mcp_server, :mcp_tool, :target_path, :command_line, :exit_code, :is_error, :is_inherited, :call_id, :is_verify_cmd)
                 """,
                     tools,
                 )
+
+                # Upsert workflow metrics
+                wm_row = data.get("workflow_metrics")
+                if isinstance(wm_row, dict):
+                    _upsert_workflow_metrics(conn, conv["id"], wm_row)
 
                 # Insert transcript blocks
                 if data.get("parsed_blocks"):
@@ -1926,6 +2087,18 @@ def run_backfill(
                   AND active_pairing_seconds != 0.0
                 """
             )
+            conn.execute(
+                """
+                UPDATE workflow_metrics
+                SET pre_edit_pairing_seconds = 0.0,
+                    post_edit_pairing_seconds = 0.0
+                WHERE conversation_id IN (
+                    SELECT id FROM conversations
+                    WHERE parent_id IS NOT NULL OR depth > 0 OR subagent_role IS NOT NULL
+                )
+                  AND (pre_edit_pairing_seconds != 0.0 OR post_edit_pairing_seconds != 0.0)
+                """
+            )
             conn.commit()
         except Exception:
             pass
@@ -1963,6 +2136,417 @@ def run_backfill(
     print(f"  Total Estimated Tokens     : {total_tokens_computed:,}")
     print(f"  Database Location          : {target_db}")
     print("-" * 50 + "\n")
+
+
+def _upsert_workflow_metrics(
+    conn: sqlite3.Connection, cid: str, wm_row: dict[str, Any]
+) -> None:
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO workflow_metrics (
+            conversation_id, first_repo_edit_step,
+            pre_edit_pairing_seconds, post_edit_pairing_seconds,
+            pre_edit_agent_seconds, post_edit_agent_seconds,
+            has_plan_artifact, swarm_tool_calls,
+            post_edit_user_turns, post_edit_approvals,
+            post_edit_defects, post_edit_reworks, post_edit_gates,
+            goldfish_verdict, goldfish_blockers, goldfish_majors, goldfish_minors,
+            verify_cmds, verify_passes, verify_fails, first_verify_passed
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            cid,
+            wm_row.get("first_repo_edit_step"),
+            float(wm_row.get("pre_edit_pairing_seconds", 0.0) or 0.0),
+            float(wm_row.get("post_edit_pairing_seconds", 0.0) or 0.0),
+            float(wm_row.get("pre_edit_agent_seconds", 0.0) or 0.0),
+            float(wm_row.get("post_edit_agent_seconds", 0.0) or 0.0),
+            int(wm_row.get("has_plan_artifact", 0) or 0),
+            int(wm_row.get("swarm_tool_calls", 0) or 0),
+            int(wm_row.get("post_edit_user_turns", 0) or 0),
+            int(wm_row.get("post_edit_approvals", 0) or 0),
+            int(wm_row.get("post_edit_defects", 0) or 0),
+            int(wm_row.get("post_edit_reworks", 0) or 0),
+            int(wm_row.get("post_edit_gates", 0) or 0),
+            wm_row.get("goldfish_verdict"),
+            int(wm_row.get("goldfish_blockers", 0) or 0),
+            int(wm_row.get("goldfish_majors", 0) or 0),
+            int(wm_row.get("goldfish_minors", 0) or 0),
+            int(wm_row.get("verify_cmds", 0) or 0),
+            int(wm_row.get("verify_passes", 0) or 0),
+            int(wm_row.get("verify_fails", 0) or 0),
+            wm_row.get("first_verify_passed"),
+        ),
+    )
+
+
+def _parse_tool_use_block_payload(content: str) -> tuple[str, dict[str, Any] | None]:
+    if not content:
+        return "", None
+    name = ""
+    raw_json = content.strip()
+    if not raw_json.startswith("{") and "\n" in content:
+        first_line, rest = content.split("\n", 1)
+        name = first_line.strip()
+        raw_json = rest.strip()
+    if not raw_json.startswith("{"):
+        return name, None
+    try:
+        parsed = json.loads(raw_json)
+    except Exception:
+        return name, None
+    return name, parsed if isinstance(parsed, dict) else None
+
+
+def backfill_workflow_metrics_from_db(
+    conn: sqlite3.Connection, *, batch_size: int = 500
+) -> dict[str, int]:
+    """Repair tool_executions exit codes/call_ids/is_verify_cmd and rebuild workflow_metrics from SQLite only."""
+    conv_rows = conn.execute(
+        """
+        SELECT id, parent_id, depth, subagent_role, subagent_type
+        FROM conversations
+        ORDER BY id
+        """
+    ).fetchall()
+
+    conversations_updated = 0
+    tools_updated = 0
+    verify_cmds_marked = 0
+    step_batch_size = max(1, int(batch_size))
+
+    wm_insert_sql = """
+        INSERT OR REPLACE INTO workflow_metrics (
+            conversation_id, first_repo_edit_step,
+            pre_edit_pairing_seconds, post_edit_pairing_seconds,
+            pre_edit_agent_seconds, post_edit_agent_seconds,
+            has_plan_artifact, swarm_tool_calls,
+            post_edit_user_turns, post_edit_approvals,
+            post_edit_defects, post_edit_reworks, post_edit_gates,
+            goldfish_verdict, goldfish_blockers, goldfish_majors, goldfish_minors,
+            verify_cmds, verify_passes, verify_fails, first_verify_passed
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+    te_update_sql = """
+        UPDATE tool_executions
+        SET call_id = ?, exit_code = ?, is_error = ?, is_verify_cmd = ?
+        WHERE id = ?
+    """
+
+    for start in range(0, len(conv_rows), step_batch_size):
+        batch = conv_rows[start : start + step_batch_size]
+        cids = [str(r[0]) for r in batch]
+        placeholders = ",".join("?" for _ in cids)
+
+        steps_by_cid: dict[str, list[dict[str, Any]]] = {cid: [] for cid in cids}
+        own_step_idx_by_cid: dict[str, set[int]] = {cid: set() for cid in cids}
+        for row in conn.execute(
+            f"""
+            SELECT conversation_id, step_index, created_at, step_type,
+                   characters, est_tokens, thinking_tokens
+            FROM steps
+            WHERE conversation_id IN ({placeholders})
+              AND COALESCE(is_inherited, 0) = 0
+            ORDER BY conversation_id, step_index ASC
+            """,
+            cids,
+        ).fetchall():
+            cid = str(row[0])
+            s_idx = int(row[1])
+            own_step_idx_by_cid[cid].add(s_idx)
+            steps_by_cid[cid].append(
+                {
+                    "step_index": s_idx,
+                    "created_at": row[2] or "",
+                    "step_type": row[3] or "",
+                    "characters": row[4] or 0,
+                    "est_tokens": row[5] or 0,
+                    "thinking_tokens": row[6] or 0,
+                }
+            )
+
+        tools_by_cid: dict[str, list[dict[str, Any]]] = {cid: [] for cid in cids}
+        for row in conn.execute(
+            f"""
+            SELECT id, conversation_id, step_index, tool_name, target_path,
+                   command_line, exit_code, is_error, COALESCE(is_inherited, 0),
+                   call_id, COALESCE(is_verify_cmd, 0)
+            FROM tool_executions
+            WHERE conversation_id IN ({placeholders})
+            ORDER BY conversation_id, step_index ASC, id ASC
+            """,
+            cids,
+        ).fetchall():
+            cid = str(row[1])
+            tools_by_cid[cid].append(
+                {
+                    "id": int(row[0]),
+                    "conversation_id": cid,
+                    "step_index": int(row[2]),
+                    "tool_name": row[3] or "",
+                    "target_path": row[4],
+                    "command_line": row[5],
+                    "exit_code": row[6],
+                    "is_error": int(row[7] or 0),
+                    "is_inherited": int(row[8] or 0),
+                    "call_id": row[9],
+                    "is_verify_cmd": int(row[10] or 0),
+                }
+            )
+
+        cmd_tu_by_cid_step: dict[str, dict[int, list[tuple[str, str | None]]]] = {
+            cid: {} for cid in cids
+        }
+        cmd_tu_call_ids_by_cid: dict[str, set[str]] = {cid: set() for cid in cids}
+        tr_by_cid_call_id: dict[str, dict[str, list[tuple[int, str]]]] = {
+            cid: {} for cid in cids
+        }
+        bg_by_cid: dict[str, dict[str, int | None]] = {cid: {} for cid in cids}
+        send_msgs_by_cid: dict[str, list[str]] = {cid: [] for cid in cids}
+        user_blocks_by_cid: dict[str, list[tuple[int, str]]] = {cid: [] for cid in cids}
+
+        for row in conn.execute(
+            f"""
+            SELECT conversation_id, step_index, block_type, content, call_id
+            FROM transcript_blocks
+            WHERE conversation_id IN ({placeholders})
+              AND block_type IN ('tool_use', 'tool_result', 'system', 'user')
+            ORDER BY conversation_id, step_index ASC, id ASC
+            """,
+            cids,
+        ).fetchall():
+            cid = str(row[0])
+            s_idx = int(row[1])
+            b_type = row[2]
+            content = row[3] or ""
+            call_id = row[4]
+
+            if b_type == "tool_use":
+                tu_name, payload = _parse_tool_use_block_payload(content)
+                if payload is not None:
+                    if call_id and "CommandLine" in payload:
+                        cmd_str = payload.get("CommandLine")
+                        norm_cmd = (
+                            str(cmd_str).strip("\"'")
+                            if cmd_str not in (None, "")
+                            else None
+                        )
+                        cmd_tu_by_cid_step[cid].setdefault(s_idx, []).append(
+                            (str(call_id), norm_cmd)
+                        )
+                        cmd_tu_call_ids_by_cid[cid].add(str(call_id))
+                    if (
+                        (tu_name == "send_message" or "Message" in payload)
+                        and s_idx in own_step_idx_by_cid[cid]
+                    ):
+                        msg_text = extract_send_message_text(content)
+                        if msg_text and msg_text.strip():
+                            send_msgs_by_cid[cid].append(msg_text)
+            elif b_type == "tool_result" and call_id:
+                tr_by_cid_call_id[cid].setdefault(str(call_id), []).append(
+                    (s_idx, content)
+                )
+            elif b_type == "system":
+                bg_comp = parse_background_task_completion(content)
+                if bg_comp is not None:
+                    bg_tid, bg_code = bg_comp
+                    bg_by_cid[cid][bg_tid] = bg_code
+            elif b_type == "user" and s_idx in own_step_idx_by_cid[cid]:
+                user_blocks_by_cid[cid].append((s_idx, content))
+
+        te_updates: list[tuple[str | None, int | None, int, int, int]] = []
+        wm_rows: list[tuple[Any, ...]] = []
+
+        for r in batch:
+            cid = str(r[0])
+            parent_id = r[1]
+            depth = r[2] or 0
+            subagent_role = r[3]
+            subagent_type = r[4] or ""
+            is_subagent = bool(
+                parent_id is not None or depth > 0 or subagent_role is not None
+            )
+
+            conv_tools = tools_by_cid[cid]
+            cmd_tu_by_step = cmd_tu_by_cid_step[cid]
+            cmd_tu_call_ids = cmd_tu_call_ids_by_cid[cid]
+            tr_by_call_id = tr_by_cid_call_id[cid]
+            bg_map = bg_by_cid[cid]
+
+            step_cmd_ordinal: dict[int, int] = {}
+            for te in conv_tools:
+                if te["tool_name"] != "run_command":
+                    continue
+                s_idx = te["step_index"]
+                new_is_verify = 1 if is_verify_command(te["command_line"]) else 0
+                new_call_id = te["call_id"]
+                new_exit_code = te["exit_code"]
+                new_is_error = te["is_error"]
+
+                tu_candidates = cmd_tu_by_step.get(s_idx, [])
+                matched_call_id: str | None = None
+                if new_call_id and str(new_call_id) in cmd_tu_call_ids:
+                    matched_call_id = str(new_call_id)
+                elif tu_candidates:
+                    ord_idx = step_cmd_ordinal.get(s_idx, 0)
+                    step_cmd_ordinal[s_idx] = ord_idx + 1
+                    if ord_idx < len(tu_candidates):
+                        matched_call_id = tu_candidates[ord_idx][0]
+                    if te["command_line"]:
+                        for cand_cid, cand_cmd in tu_candidates:
+                            if cand_cmd == te["command_line"]:
+                                matched_call_id = cand_cid
+                                break
+                if matched_call_id and not new_call_id:
+                    new_call_id = matched_call_id
+
+                if matched_call_id:
+                    tr_candidates = tr_by_call_id.get(matched_call_id, [])
+                    tr_content = next(
+                        (c for tr_s, c in tr_candidates if tr_s > s_idx),
+                        None,
+                    )
+                    if tr_content is not None:
+                        out_code, out_err = parse_tool_result_outcome(
+                            "run_command", tr_content
+                        )
+                        if out_code is None:
+                            bg_tid = extract_background_task_id(tr_content)
+                            if bg_tid and bg_tid in bg_map:
+                                bg_code = bg_map[bg_tid]
+                                out_code = bg_code
+                                out_err = 1 if bg_code not in (None, 0) else 0
+                        new_exit_code = out_code
+                        new_is_error = out_err
+
+                if new_is_verify and not te["is_verify_cmd"]:
+                    verify_cmds_marked += 1
+
+                if (
+                    new_call_id != te["call_id"]
+                    or new_exit_code != te["exit_code"]
+                    or new_is_error != te["is_error"]
+                    or new_is_verify != te["is_verify_cmd"]
+                ):
+                    te_updates.append(
+                        (
+                            new_call_id,
+                            new_exit_code,
+                            new_is_error,
+                            new_is_verify,
+                            te["id"],
+                        )
+                    )
+                    te["call_id"] = new_call_id
+                    te["exit_code"] = new_exit_code
+                    te["is_error"] = new_is_error
+                    te["is_verify_cmd"] = new_is_verify
+
+            has_plan_artifact = 0
+            swarm_tool_calls = 0
+            first_repo_edit_step: int | None = None
+            for te in conv_tools:
+                if te["is_inherited"]:
+                    continue
+                t_path = te["target_path"]
+                t_name = te["tool_name"]
+                if t_path and is_plan_exec_path(t_path):
+                    has_plan_artifact = 1
+                if t_name in SWARM_COORDINATION_TOOLS:
+                    swarm_tool_calls += 1
+                if (
+                    first_repo_edit_step is None
+                    and t_name in EDIT_ACTION_TOOLS
+                    and not is_brain_artifact_path(t_path)
+                ):
+                    first_repo_edit_step = te["step_index"]
+
+            pre_edit_pair, post_edit_pair, pre_edit_agent, post_edit_agent = (
+                compute_edit_phase_timings(
+                    steps_by_cid[cid],
+                    first_repo_edit_step=first_repo_edit_step,
+                    is_subagent=is_subagent,
+                )
+            )
+
+            post_edit_user_turns = 0
+            post_edit_approvals = 0
+            post_edit_defects = 0
+            post_edit_reworks = 0
+            post_edit_gates = 0
+            if first_repo_edit_step is not None:
+                for u_step_idx, u_content in user_blocks_by_cid[cid]:
+                    if u_step_idx <= first_repo_edit_step:
+                        continue
+                    post_edit_user_turns += 1
+                    u_cls = classify_user_turn(u_content)
+                    if u_cls == "approval":
+                        post_edit_approvals += 1
+                    elif u_cls == "defect_report":
+                        post_edit_defects += 1
+                    elif u_cls == "rework_steering":
+                        post_edit_reworks += 1
+                    elif u_cls == "workflow_gate":
+                        post_edit_gates += 1
+
+            verify_cmds, verify_passes, verify_fails, first_verify_passed = (
+                summarize_verify_outcomes(conv_tools)
+            )
+
+            goldfish_verdict_name: str | None = None
+            goldfish_blockers = 0
+            goldfish_majors = 0
+            goldfish_minors = 0
+            if subagent_type and "goldfish" in str(subagent_type).lower():
+                gv = parse_goldfish_verdict(
+                    "\n\n".join(send_msgs_by_cid[cid]), str(subagent_type)
+                )
+                goldfish_verdict_name = gv.verdict
+                goldfish_blockers = gv.blockers
+                goldfish_majors = gv.majors
+                goldfish_minors = gv.minors
+
+            wm_rows.append(
+                (
+                    cid,
+                    first_repo_edit_step,
+                    float(pre_edit_pair),
+                    float(post_edit_pair),
+                    float(pre_edit_agent),
+                    float(post_edit_agent),
+                    has_plan_artifact,
+                    swarm_tool_calls,
+                    post_edit_user_turns,
+                    post_edit_approvals,
+                    post_edit_defects,
+                    post_edit_reworks,
+                    post_edit_gates,
+                    goldfish_verdict_name,
+                    goldfish_blockers,
+                    goldfish_majors,
+                    goldfish_minors,
+                    verify_cmds,
+                    verify_passes,
+                    verify_fails,
+                    first_verify_passed,
+                )
+            )
+
+        if te_updates:
+            conn.executemany(te_update_sql, te_updates)
+            tools_updated += len(te_updates)
+        if wm_rows:
+            conn.executemany(wm_insert_sql, wm_rows)
+            conversations_updated += len(wm_rows)
+        conn.commit()
+
+    return {
+        "conversations_updated": conversations_updated,
+        "tools_updated": tools_updated,
+        "verify_cmds_marked": verify_cmds_marked,
+    }
 
 
 if __name__ == "__main__":
@@ -2011,14 +2595,64 @@ if __name__ == "__main__":
         action="store_true",
         help="Bypass prior EMA smoothing when recalibrating quota capacity after backfill",
     )
-    args = parser.parse_args()
-    run_backfill(
-        conversation_id=args.conversation_id,
-        force=args.force,
-        db_path=args.db_path,
-        conversations_dir=args.conversations_dir,
-        missing_only=args.missing_only,
-        since=args.since,
-        include_children=args.include_children,
-        recalibrate_quota=args.recalibrate_quota,
+    parser.add_argument(
+        "--workflow-roi-only",
+        action="store_true",
+        help="Repair tool_executions exit codes/verify flags and rebuild workflow_metrics from existing SQLite data only",
     )
+    parser.add_argument(
+        "--correlate-git",
+        action="store_true",
+        help="Correlate root sessions with local git history into git_session_correlations",
+    )
+    parser.add_argument(
+        "--git-days",
+        type=int,
+        default=90,
+        help="Lookback window in days for --correlate-git (default: 90)",
+    )
+    parser.add_argument(
+        "--project",
+        type=str,
+        default=None,
+        help="Optional project filter for --correlate-git",
+    )
+    args = parser.parse_args()
+    target_db = Path(args.db_path) if args.db_path else DEFAULT_DB_PATH
+    init_db(target_db)
+
+    run_full = (not args.workflow_roi_only and not args.correlate_git) or (
+        args.correlate_git and args.force and not args.workflow_roi_only
+    )
+    if run_full:
+        run_backfill(
+            conversation_id=args.conversation_id,
+            force=args.force,
+            db_path=target_db,
+            conversations_dir=args.conversations_dir,
+            missing_only=args.missing_only,
+            since=args.since,
+            include_children=args.include_children,
+            recalibrate_quota=args.recalibrate_quota,
+        )
+
+    if args.workflow_roi_only or args.correlate_git:
+        conn = get_db_connection(target_db)
+        try:
+            if args.workflow_roi_only:
+                wm_stats = backfill_workflow_metrics_from_db(conn)
+                print(
+                    f"Workflow ROI DB backfill complete: "
+                    f"{wm_stats['conversations_updated']} conversations, "
+                    f"{wm_stats['tools_updated']} tools updated, "
+                    f"{wm_stats['verify_cmds_marked']} verify commands marked."
+                )
+            if args.correlate_git:
+                git_stats = correlate_all_projects(
+                    conn,
+                    since_days=args.git_days,
+                    project=args.project,
+                )
+                print(f"Git correlation complete: {git_stats}")
+        finally:
+            conn.close()
