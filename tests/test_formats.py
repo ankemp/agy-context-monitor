@@ -128,3 +128,42 @@ def test_format_block_storage_content_caps_tool_result_preserves_tool_use():
     stored_tool_use = format_block_storage_content(big_tool_use, max_chars=8192)
     assert "<truncated " not in stored_tool_use
     assert json.loads(stored_tool_use.strip()) == big_args
+
+
+def test_parse_step_clears_pending_tool_calls_on_interrupted_turn():
+    parser = BlockParser()
+    parser.parse_step(
+        {
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "read_file", "args": {"Path": "/a.py"}}],
+        },
+        step_index=1,
+    )
+    parser.parse_step({"type": "USER_INPUT", "content": "stop and check b"}, step_index=2)
+    parser.parse_step(
+        {
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "read_file", "args": {"Path": "/b.py"}}],
+        },
+        step_index=3,
+    )
+    blocks = parser.parse_step({"type": "GENERIC", "content": "contents of b"}, step_index=4)
+    assert len(blocks) == 1
+    assert blocks[0].kind == BlockType.TOOL_RESULT
+    assert blocks[0].call_id == "3_0"
+
+
+def test_parse_step_preserves_pending_tool_calls_across_system_message():
+    parser = BlockParser()
+    parser.parse_step(
+        {
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "read_file", "args": {"Path": "/a.py"}}],
+        },
+        step_index=1,
+    )
+    parser.parse_step({"type": "SYSTEM_MESSAGE", "content": "notice"}, step_index=2)
+    blocks = parser.parse_step({"type": "GENERIC", "content": "contents of a"}, step_index=3)
+    assert len(blocks) == 1
+    assert blocks[0].kind == BlockType.TOOL_RESULT
+    assert blocks[0].call_id == "1_0"

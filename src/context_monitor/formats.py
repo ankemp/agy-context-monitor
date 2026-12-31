@@ -71,11 +71,14 @@ class BlockParser:
             else (str(raw_content) if raw_content is not None else "")
         )
 
-        if step_type == "USER_INPUT":
-            blocks.append(
-                ContentBlock(kind=BlockType.USER, text=content, step_index=step_index)
-            )
+        if step_type in ("USER_INPUT", "CHECKPOINT", "CONVERSATION_HISTORY"):
+            self._pending_tool_calls.clear()
+            if step_type == "USER_INPUT":
+                blocks.append(
+                    ContentBlock(kind=BlockType.USER, text=content, step_index=step_index)
+                )
         elif step_type == "PLANNER_RESPONSE":
+            self._pending_tool_calls.clear()
             raw_thinking = step.get("thinking")
             thinking = (
                 raw_thinking

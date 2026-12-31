@@ -90,14 +90,18 @@ def _normalize_fs_path(path_str: str) -> str:
     p = str(path_str).strip().strip("\"'`")
     if not p:
         return ""
-    if p.lower().startswith("file://"):
-        p = p[7:]
-    p = p.split("?", 1)[0].split("#", 1)[0]
-    p = unquote(p)
+    is_file_uri = p.lower().startswith("file://")
+    if is_file_uri:
+        if p.lower().startswith("file://localhost/"):
+            p = "/" + p[len("file://localhost/") :]
+        else:
+            p = p[7:]
+        p = p.split("?", 1)[0].split("#", 1)[0]
+        p = unquote(p)
     p = p.replace("\\", "/")
     p = re.sub(r"^/([A-Za-z]:/)", r"\1", p)
     p = re.sub(r"/+", "/", p)
-    if len(p) > 1:
+    if len(p) > 1 and not re.match(r"^[A-Za-z]:/$", p):
         p = p.rstrip("/")
     return p
 

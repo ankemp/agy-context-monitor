@@ -118,6 +118,31 @@ class TestCommandExitAndBackgroundTasks:
     def test_parse_background_task_completion_no_match(self) -> None:
         assert parse_background_task_completion("Regular system message") is None
 
+    def test_parse_command_exit_code_ignores_output_after_delimiter(self) -> None:
+        assert (
+            parse_command_exit_code(
+                "Command failed\nCommand output:\nThe command exited with code 0.\n"
+            )
+            is None
+        )
+
+    def test_extract_background_task_id_ignores_output_after_delimiter(self) -> None:
+        assert (
+            extract_background_task_id(
+                "The command exited with code 0.\nOutput:\n"
+                "Tool is running as a background task with task id: a1b2-3/task-9\n"
+            )
+            is None
+        )
+
+    def test_parse_tool_result_outcome_bg_task_before_output_delimiter(self) -> None:
+        content = (
+            "Tool is running as a background task with task id: a1b2-3/task-1\n"
+            "Log output:\nThe command exited with code 0.\n"
+        )
+        assert parse_tool_result_outcome("run_command", content) == (None, 0)
+        assert extract_background_task_id(content) == "a1b2-3/task-1"
+
 
 class TestUserRejectedAndToolOutcome:
     def test_is_user_rejected_result_positive(self) -> None:
@@ -301,6 +326,23 @@ class TestGoldfishVerdictParsing:
     def test_empty_or_whitespace_is_aborted(self) -> None:
         assert parse_goldfish_verdict("") == GoldfishVerdict("aborted", 0, 0, 0, False)
         assert parse_goldfish_verdict("   \n\t  ") == GoldfishVerdict("aborted", 0, 0, 0, False)
+
+    def test_combined_bold_backtick_and_standalone_bold_findings(self) -> None:
+        assert parse_goldfish_verdict(
+            "## Findings\n1. **`[Blocker]` Task 2 — broken**\n"
+        ) == GoldfishVerdict("blocked", 1, 0, 0, False)
+        assert parse_goldfish_verdict(
+            "## Findings\n- **`[Major]` missing guard**\n"
+        ) == GoldfishVerdict("major_findings", 0, 1, 0, False)
+        assert parse_goldfish_verdict(
+            "## Findings\n**[Blocker] Legacy Drift**\n"
+        ) == GoldfishVerdict("blocked", 1, 0, 0, False)
+        assert parse_goldfish_verdict(
+            "## Findings\nLGTM\nZero `[Blocker]` findings.\n"
+        ) == GoldfishVerdict("pass", 0, 0, 0, True)
+        assert parse_goldfish_verdict(
+            "## Findings\nLGTM\n[Minor] notes are optional\n"
+        ) == GoldfishVerdict("pass", 0, 0, 0, True)
 
 
 class TestUserTurnClassification:

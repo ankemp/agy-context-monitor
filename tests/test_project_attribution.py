@@ -918,3 +918,12 @@ def test_project_registry_populates_git_folders_preserving_case_and_excluding_no
     assert reg.match_path("/Users/akemp/Workspace/NonGitDocs/readme.md") == "DPS"
     assert reg.match_path("/Users/akemp/Workspace/EnvNonGit/notes.txt") == "DPS"
 
+
+def test_normalize_fs_path_file_uri_and_plain_paths():
+    from context_monitor.project import _normalize_fs_path
+
+    assert _normalize_fs_path("file://localhost/Users/me/repo") == "/Users/me/repo"
+    assert _normalize_fs_path("file://localhost/C:/repo") == "C:/repo"
+    assert _normalize_fs_path("/Users/me/Workspace/c#/app.cs") == "/Users/me/Workspace/c#/app.cs"
+    assert _normalize_fs_path("/Users/me/100%20pure/a.py") == "/Users/me/100%20pure/a.py"
+

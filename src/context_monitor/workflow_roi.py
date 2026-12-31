@@ -41,6 +41,10 @@ USER_TURN_CLASSES: tuple[str, ...] = (
 
 _RE_CMD_EXIT = re.compile(r"\b(?:The )?[Cc]ommand exited with code (-?\d+)\.")
 _RE_BG_TASK_ID = re.compile(r"task id:\s*([a-f0-9-]+/task-\d+)", re.I)
+_RE_OUTPUT_DELIMITER = re.compile(
+    r"^\s*(?:Command\s+output|Log\s+output|Output):",
+    re.I | re.M,
+)
 _RE_BG_COMPLETION = re.compile(
     r'Task id "([a-f0-9-]+/task-\d+)" finished with result:(.*)',
     re.S,
@@ -72,8 +76,11 @@ _RE_CLEAN_PASS = re.compile(
     re.I | re.M,
 )
 _RE_FINDING_ITEM = re.compile(
-    r"^\s*(?:[-*]|\d+\.|#{2,4}(?:\s+\d+\.)?)\s*(?:\*\*|`)?"
-    r"\[(Blocker|Major|Minor)\](?:`|\*\*)?",
+    r"^\s*(?:"
+    r"(?:[-*]|\d+\.|#{2,4}(?:\s+\d+\.)?)\s*(?:\*\*|`)*\[(Blocker|Major|Minor)\](?:`|\*\*)*"
+    r"|"
+    r"(?:\*\*`?|`\*\*)\[(Blocker|Major|Minor)\]`?(?:[^*\n]*\*\*)?"
+    r")",
     re.M | re.I,
 )
 
@@ -116,10 +123,17 @@ class GoldfishVerdict:
     is_clean_pass: bool
 
 
+def _extract_result_header(content: str) -> str:
+    if not content:
+        return ""
+    match = _RE_OUTPUT_DELIMITER.search(content)
+    return content[: match.start()] if match else content
+
+
 def parse_command_exit_code(content: str) -> int | None:
     if not content:
         return None
-    match = _RE_CMD_EXIT.search(content)
+    match = _RE_CMD_EXIT.search(_extract_result_header(content))
     if not match:
         return None
     return int(match.group(1))
@@ -128,7 +142,7 @@ def parse_command_exit_code(content: str) -> int | None:
 def extract_background_task_id(content: str) -> str | None:
     if not content:
         return None
-    match = _RE_BG_TASK_ID.search(content)
+    match = _RE_BG_TASK_ID.search(_extract_result_header(content))
     return match.group(1) if match else None
 
 
@@ -166,14 +180,17 @@ def parse_tool_result_outcome(
 ) -> tuple[int | None, int]:
     text = content or ""
     if tool_name in COMMAND_ACTION_TOOLS:
-        code = parse_command_exit_code(text)
-        if code is not None:
-            return (code, 1 if code != 0 else 0)
-        if extract_background_task_id(text) is not None:
+        header = _extract_result_header(text)
+        exit_m = _RE_CMD_EXIT.search(header)
+        bg_m = _RE_BG_TASK_ID.search(header)
+        if bg_m is not None and (exit_m is None or bg_m.start() < exit_m.start()):
             return (None, 0)
+        if exit_m is not None:
+            code = int(exit_m.group(1))
+            return (code, 1 if code != 0 else 0)
         if is_user_rejected_result(text):
             return (None, 1)
-        if step_exit_code is not None and "command" in text.lower():
+        if step_exit_code is not None and "command" in header.lower():
             return (step_exit_code, 1 if step_exit_code != 0 else 0)
         return (None, 0)
 
@@ -218,7 +235,7 @@ def parse_goldfish_verdict(
     majors = 0
     minors = 0
     for match in _RE_FINDING_ITEM.finditer(scope):
-        level = match.group(1).lower()
+        level = (match.group(1) or match.group(2) or "").lower()
         if level == "blocker":
             blockers += 1
         elif level == "major":
