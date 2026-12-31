@@ -6,8 +6,13 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from unittest.mock import patch
+
 from context_monitor.db import init_db
 from context_monitor.git_correlation import (
+    _find_git_root,
+    _normalize_numstat_path,
+    _to_repo_relative,
     correlate_all_projects,
     correlate_project_git_history,
     load_repo_commits,
@@ -430,3 +435,86 @@ def test_correlate_skips_missing_repo_and_all_projects(tmp_path: Path) -> None:
     all_stats = correlate_all_projects(conn, since_days=90, registry=reg, now_utc=now)
     assert all_stats["matched_commits"] == 1
     assert all_stats["projects_processed"] == 2
+
+
+def test_normalize_numstat_path_rootward_brace_renames() -> None:
+    assert _normalize_numstat_path("{old_dir => }/file.py") == "file.py"
+    assert _normalize_numstat_path("a/{old => }/b.py") == "a/b.py"
+
+
+def test_find_git_root_rejects_empty_and_relative_paths() -> None:
+    assert _find_git_root("") is None
+    assert _find_git_root("src/app.py") is None
+
+
+def test_resolve_project_git_root_ignores_relative_paths_and_matches_case_insensitively(
+    tmp_path: Path,
+) -> None:
+    conn = _make_db()
+    repo = _init_repo(tmp_path / "dps-repo")
+    base = datetime(2026, 1, 10, 12, 0, tzinfo=timezone.utc)
+    _insert_conv(conn, "c1", "dps", base, base + timedelta(hours=1))
+    _insert_edit(conn, "c1", 1, "src/app.py")
+    conn.commit()
+
+    # Relative target_path rows must never resolve to the process CWD repo
+    empty_reg = _make_registry({})
+    assert resolve_project_git_root(conn, "dps", empty_reg, excluded_prefixes=()) is None
+
+    # Case-insensitive lookup in reg.git_folders
+    ci_reg = _make_registry({"DPS": (str(repo),)})
+    assert resolve_project_git_root(conn, "dps", ci_reg, excluded_prefixes=()) == repo
+
+
+def test_to_repo_relative_rejects_relative_and_traversal_paths(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    repo_resolved = repo.resolve()
+    assert _to_repo_relative("src/app.py", repo, repo_resolved) is None
+    assert _to_repo_relative(f"{repo}/../escape.py", repo, repo_resolved) is None
+
+
+def test_load_repo_commits_uses_quotepath_false_and_utf8_replace(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        stdout = (
+            "__COMMIT__\x1fdeadbeef\x1f2026-01-01T10:00:00+00:00\x1f"
+            "subj with \r and \u2028 line sep\n"
+            "notanint\t5\ta.py\n"
+            "3\t1\tcafé.py\n"
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+    with patch("context_monitor.git_correlation.subprocess.run", side_effect=fake_run):
+        commits = load_repo_commits(repo)
+
+    cmd = captured["cmd"]
+    kwargs = captured["kwargs"]
+    assert isinstance(cmd, list)
+    assert "-c" in cmd
+    idx = cmd.index("-c")
+    assert cmd[idx + 1] == "core.quotepath=false"
+    assert isinstance(kwargs, dict)
+    assert kwargs.get("encoding") == "utf-8"
+    assert kwargs.get("errors") == "replace"
+
+    assert len(commits) == 1
+    assert commits[0].file_stats == {"café.py": (3, 1)}
+    assert "\r" in commits[0].subject
+    assert "\u2028" in commits[0].subject
+
+
+def test_load_repo_commits_non_ascii_filename_in_real_repo(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    t0 = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
+    _commit_files(repo, {"café.py": "print('hi')\n"}, "feat: unicode path", t0)
+
+    commits = load_repo_commits(repo)
+    assert len(commits) == 1
+    assert "café.py" in commits[0].file_stats
+    assert commits[0].file_stats["café.py"] == (1, 0)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import posixpath
 import re
 import sqlite3
 import subprocess
@@ -86,7 +87,11 @@ def _has_git_dir(path: Path) -> bool:
 
 
 def _find_git_root(target_path: str) -> Path | None:
+    if not target_path:
+        return None
     p = Path(target_path)
+    if not p.is_absolute():
+        return None
     candidates = [p] + list(p.parents)
     for candidate in candidates:
         if _has_git_dir(candidate):
@@ -121,7 +126,7 @@ def _normalize_numstat_path(raw_path: str) -> str:
     path = re.sub(r"/+", "/", path)
     if path.startswith("./"):
         path = path[2:]
-    return path
+    return path.lstrip("/")
 
 
 def _to_repo_relative(
@@ -129,10 +134,14 @@ def _to_repo_relative(
     repo_root: Path,
     repo_root_resolved: Path,
 ) -> str | None:
-    if not target_path or is_brain_artifact_path(target_path):
+    if (
+        not target_path
+        or not Path(target_path).is_absolute()
+        or is_brain_artifact_path(target_path)
+    ):
         return None
-    norm_target = _normalize_slash(target_path)
-    norm_root = _normalize_slash(str(repo_root)).rstrip("/")
+    norm_target = posixpath.normpath(_normalize_slash(target_path))
+    norm_root = posixpath.normpath(_normalize_slash(str(repo_root))).rstrip("/")
     if norm_target.startswith(norm_root + "/"):
         rel = norm_target[len(norm_root) + 1 :]
         return re.sub(r"/+", "/", rel) if rel else None
@@ -158,7 +167,18 @@ def resolve_project_git_root(
         return None
 
     reg = registry if registry is not None else load_project_registry()
-    for folder in reg.git_folders.get(project, ()):
+    folders = reg.git_folders.get(project)
+    if folders is None and reg.active:
+        canonical = reg.lookup_name(project)
+        if canonical is not None:
+            folders = reg.git_folders.get(canonical)
+    if folders is None:
+        proj_lower = project.lower()
+        for key, val in reg.git_folders.items():
+            if key.lower() == proj_lower:
+                folders = val
+                break
+    for folder in folders or ():
         candidate = Path(folder)
         if _has_git_dir(candidate):
             return candidate
@@ -197,13 +217,16 @@ def resolve_project_git_root(
         target = row[0]
         if not target or is_brain_artifact_path(target):
             continue
+        target_path = Path(target)
+        if not target_path.is_absolute():
+            continue
         if _is_excluded_path(target, prefixes):
             continue
-        parent_key = str(Path(target).parent)
+        parent_key = str(target_path.parent)
         if parent_key not in root_cache:
             root_cache[parent_key] = _find_git_root(parent_key)
         found = root_cache[parent_key]
-        if found is not None:
+        if found is not None and not _is_excluded_path(str(found), prefixes):
             counts[found] += 1
 
     if not counts:
@@ -223,6 +246,8 @@ def load_repo_commits(
 
     cmd = [
         "git",
+        "-c",
+        "core.quotepath=false",
         "-C",
         str(repo_root),
         "log",
@@ -238,6 +263,8 @@ def load_repo_commits(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_seconds,
             check=False,
         )
@@ -264,7 +291,7 @@ def load_repo_commits(
                 )
             )
 
-    for line in result.stdout.splitlines():
+    for line in result.stdout.split("\n"):
         if line.startswith(_COMMIT_MARKER + "\x1f"):
             _flush()
             parts = line.split("\x1f", 3)
@@ -284,8 +311,11 @@ def load_repo_commits(
         rel_path = _normalize_numstat_path(path_raw)
         if not rel_path:
             continue
-        added = 0 if added_raw == "-" else int(added_raw)
-        deleted = 0 if deleted_raw == "-" else int(deleted_raw)
+        try:
+            added = 0 if added_raw == "-" else int(added_raw)
+            deleted = 0 if deleted_raw == "-" else int(deleted_raw)
+        except ValueError:
+            continue
         if rel_path in cur_stats:
             prev_a, prev_d = cur_stats[rel_path]
             cur_stats[rel_path] = (prev_a + added, prev_d + deleted)
