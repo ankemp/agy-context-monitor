@@ -9478,12 +9478,13 @@ def _seed_unmigrated_legacy_db(db_file: Path) -> None:
     """Creates a pre-cache SQLite DB lacking cache_read_tokens, cache_savings_cost, and models_used."""
     import sqlite3
 
-    now_utc = datetime.now(timezone.utc).replace(minute=30, second=0, microsecond=0)
-    reset_utc = now_utc + timedelta(days=6)
+    now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+    today_utc = now_utc.replace(hour=0, minute=0, second=0)
+    reset_utc = today_utc + timedelta(days=5, hours=12, minutes=30)
     start_utc = reset_utc - timedelta(days=7)
     before_boundary = (start_utc - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
     after_boundary = (start_utc + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    child_ts = (now_utc - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    child_ts = (today_utc - timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
     start_hour = start_utc.strftime("%Y-%m-%dT%H")
 
     conn = sqlite3.connect(str(db_file))

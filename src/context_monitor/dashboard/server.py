@@ -758,7 +758,7 @@ def export_standalone_html(
             days = (params.get('days') || '30').toLowerCase();
             bucket = (params.get('bucket') || 'medium').toLowerCase();
           }}
-          const key = `${{days}}:${{bucket}}`;
+          const key = days + ':' + bucket;
           return okJson(wfMap[key] || wfMap['30:medium'] || {{}});
         }}
         if (pathOnly === '/api/conversations') return okJson(STATIC_DATA.conversations);

@@ -39,7 +39,6 @@ from context_monitor.formats import BlockParser, format_block_storage_content  #
 from context_monitor.html_report import generate_html_report  # noqa: E402
 from context_monitor.pricing import (  # noqa: E402
     DEFAULT_MODEL,
-    calculate_step_cost,
     extract_model_switch,
     extract_native_step_tokens,
     get_model_context_limit,
@@ -1461,7 +1460,6 @@ def _sync_stale_fleet_children(
             """
             SELECT
                 c.id,
-                COALESCE(c.total_steps, 0) AS total_steps,
                 c.updated_at,
                 (SELECT MAX(s.step_index) FROM steps s WHERE s.conversation_id = c.id) AS max_step_index
             FROM conversations c
@@ -1475,9 +1473,8 @@ def _sync_stale_fleet_children(
             child_id = row[0]
             if not child_id or child_id in visited:
                 continue
-            total_steps = int(row[1] or 0)
-            updated_at = row[2]
-            max_step_index = row[3]
+            updated_at = row[1]
+            max_step_index = row[2]
 
             raw_tx = (
                 base_brain
