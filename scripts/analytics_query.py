@@ -64,6 +64,10 @@ from context_monitor.tools import (  # noqa: E402
     EDIT_ACTION_TOOLS,
     FILE_VIEW_TOOLS,
 )
+from context_monitor.workflow_roi_queries import (  # noqa: E402
+    query_command_resilience_summary,
+    query_workflow_roi_data,
+)
 from context_monitor.velocity import (  # noqa: E402
     compute_active_velocity,
     safe_float_metric,
@@ -1059,6 +1063,46 @@ def print_velocity(conn):
     print(
         f" Force Multiplier                     : {force_multiplier:.1f}x ({effective_output_hours:.1f}h effective output / {pairing_dur} active pairing)"
     )
+
+    cutoff_30d = (
+        (datetime.now(timezone.utc) - timedelta(days=30))
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    row_30d = cur.execute(
+        """
+        SELECT
+            SUM(COALESCE(active_pairing_seconds, 0)) AS pairing_30d,
+            SUM(COALESCE(active_agent_seconds, 0)) AS agent_30d
+        FROM conversations
+        WHERE COALESCE(NULLIF(created_at, ''), updated_at) >= ?
+        """,
+        (cutoff_30d,),
+    ).fetchone()
+    pairing_30d = max(0.0, float((row_30d["pairing_30d"] if row_30d else 0) or 0.0))
+    agent_30d = max(0.0, float((row_30d["agent_30d"] if row_30d else 0) or 0.0))
+    _, r30, c30, e30 = query_saved_action_counts(cur, since_iso=cutoff_30d)
+    saved_30d = calculate_saved_seconds(r30, c30, e30)
+    fm_30d, eff_30d, _ = calculate_force_multiplier(pairing_30d, agent_30d, saved_30d)
+    print(
+        f" Force Multiplier (30d)               : {fm_30d:.1f}x ({eff_30d / 3600.0:.1f}h effective output)"
+    )
+
+    res = query_command_resilience_summary(conn)
+    if res["cmd_pass_rate"] is not None:
+        print(
+            f" Command Pass Rate                    : {res['cmd_pass_rate']:.1f}% ({res['cmd_total'] - res['cmd_failed']:,}/{res['cmd_total']:,} resolved)"
+        )
+    if res["verify_pass_rate"] is not None:
+        fpv_suffix = (
+            f", first-pass {res['first_pass_verify_rate']:.1f}%"
+            if res["first_pass_verify_rate"] is not None
+            else ""
+        )
+        print(
+            f" Verify Pass Rate                     : {res['verify_pass_rate']:.1f}% ({res['verify_passed']:,}/{res['verify_total']:,}{fpv_suffix})"
+        )
     print("=" * 75 + "\n")
 
 
@@ -1536,6 +1580,29 @@ def generate_global_report(
             f"| `{p_name}` | ${c:,.2f} | {wk_quota_pct:.2f}% | {pct:.1f}% | {r['session_count']:,} | {format_tokens(act_tok)} |"
         )
 
+    cutoff_30d = (
+        (datetime.now(timezone.utc) - timedelta(days=30))
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    row_30d = cur.execute(
+        """
+        SELECT
+            SUM(COALESCE(active_pairing_seconds, 0)) AS pairing_30d,
+            SUM(COALESCE(active_agent_seconds, 0)) AS agent_30d
+        FROM conversations
+        WHERE COALESCE(NULLIF(created_at, ''), updated_at) >= ?
+        """,
+        (cutoff_30d,),
+    ).fetchone()
+    pairing_30d = max(0.0, float((row_30d["pairing_30d"] if row_30d else 0) or 0.0))
+    agent_30d = max(0.0, float((row_30d["agent_30d"] if row_30d else 0) or 0.0))
+    _, r30, c30, e30 = query_saved_action_counts(cur, since_iso=cutoff_30d)
+    saved_30d = calculate_saved_seconds(r30, c30, e30)
+    fm_30d, _, _ = calculate_force_multiplier(pairing_30d, agent_30d, saved_30d)
+    res_summary = query_command_resilience_summary(conn)
+
     lines.extend(
         [
             "\n## 7. Developer Velocity & Token Throughput\n",
@@ -1544,8 +1611,17 @@ def generate_global_report(
             f"- Pairing Throughput (TPH): `{pair_tph:,.1f} tok/hr`",
             f"- Autonomy Multiplier: `{autonomy:.1f}x`",
             f"- Force Multiplier: `{force_multiplier:.1f}x`",
+            f"- Force Multiplier (30d): `{fm_30d:.1f}x`",
         ]
     )
+    if res_summary["cmd_pass_rate"] is not None:
+        lines.append(
+            f"- Command Pass Rate: `{res_summary['cmd_pass_rate']:.1f}%` ({res_summary['cmd_total'] - res_summary['cmd_failed']:,}/{res_summary['cmd_total']:,})"
+        )
+    if res_summary["verify_pass_rate"] is not None:
+        lines.append(
+            f"- Verify Pass Rate: `{res_summary['verify_pass_rate']:.1f}%` ({res_summary['verify_passed']:,}/{res_summary['verify_total']:,})"
+        )
 
     report_text = "\n".join(lines) + "\n"
     output_path = Path(output_path)
@@ -1572,6 +1648,44 @@ def print_models(conn):
         print(
             f"  {mname:<30} | {info['step_count']:<10,}| {format_tokens(toks):<12} | {share:5.1f}%"
         )
+    print("=" * 75 + "\n")
+
+
+def print_workflow_roi(conn, bucket: str = "medium", days: str | int = 30):
+    days_val = None if str(days).strip().lower() == "all" else int(days)
+    data = query_workflow_roi_data(conn, days=days_val, bucket=bucket)
+    print("\n" + "=" * 75)
+    print(
+        f" WORKFLOW ROI COHORTS (bucket={data['bucket']}, days={data['days'] or 'all'})"
+    )
+    print("=" * 75)
+    print(
+        f"  {'Cohort':<12} | {'Trees':>5} | {'ag/p':>5} | {'Verify%':>7} | {'$/1k ln':>7} | {'OvCost%':>7} | {'Git7d%':>6}"
+    )
+    print("  " + "-" * 68)
+    for c in data["cohorts"]:
+        ag_p = f"{c['agent_per_pairing']:.2f}" if c["agent_per_pairing"] is not None else "-"
+        v_pct = f"{c['verify_pass_rate']:.1f}%" if c["verify_pass_rate"] is not None else "-"
+        cost_1k = f"${c['cost_per_1k_lines']:.2f}" if c["cost_per_1k_lines"] is not None else "-"
+        ov_pct = f"{c['overhead_cost_pct']:.1f}%"
+        git_7d = f"{c['git_survival_7d_rate']:.1f}%" if c["git_survival_7d_rate"] is not None else "-"
+        print(
+            f"  {c['cohort']:<12} | {c['trees']:>5} | {ag_p:>5} | {v_pct:>7} | {cost_1k:>7} | {ov_pct:>7} | {git_7d:>6}"
+        )
+
+    gs = data["goldfish_summary"]
+    print("\n  Goldfish Summary:")
+    catch_str = f"{gs['catch_rate']:.1f}%" if gs["catch_rate"] is not None else "-"
+    r1_str = f"{gs['round1_pass_rate']:.1f}%" if gs["round1_pass_rate"] is not None else "-"
+    print(
+        f"    Trees: {gs['trees']} | Runs: {gs['total_runs']} ({gs['runs_per_tree']:.1f}/tree) "
+        f"| Cost Share: {gs['cost_share_pct']:.1f}% | Time Share: {gs['time_share_pct']:.1f}%"
+    )
+    print(
+        f"    Verdicts: pass={gs['pass_count']} minor={gs['minor_only_count']} "
+        f"major={gs['major_count']} blocked={gs['blocked_count']} aborted={gs['aborted_count']} "
+        f"| Catch: {catch_str} | R1 Pass: {r1_str}"
+    )
     print("=" * 75 + "\n")
 
 
@@ -1639,6 +1753,23 @@ def main():
         "--models", action="store_true", help="Display model comparison"
     )
     parser.add_argument(
+        "--workflow-roi",
+        action="store_true",
+        help="Display workflow ROI cohort and Goldfish summary",
+    )
+    parser.add_argument(
+        "--bucket",
+        type=str,
+        default="medium",
+        help="Size bucket for --workflow-roi (small, medium, large, zero_edit, all)",
+    )
+    parser.add_argument(
+        "--days",
+        type=str,
+        default="30",
+        help="Day window for --workflow-roi (30, 90, all)",
+    )
+    parser.add_argument(
         "--report", action="store_true", help="Generate global_analytics.md artifact"
     )
     parser.add_argument(
@@ -1671,6 +1802,8 @@ def main():
             print_timeline(conn, args.timeline)
         elif args.models:
             print_models(conn)
+        elif args.workflow_roi:
+            print_workflow_roi(conn, bucket=args.bucket, days=args.days)
         elif args.report:
             generate_global_report(conn)
         elif args.json:

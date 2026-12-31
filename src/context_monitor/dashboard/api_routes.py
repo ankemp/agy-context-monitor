@@ -5,7 +5,7 @@ import os
 import json
 import re
 from collections.abc import Sequence
-from datetime import datetime, timedelta, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
@@ -40,12 +40,20 @@ from context_monitor.timings import (
     calculate_saved_seconds,
 )
 from context_monitor.tools import (
+    COMMAND_ACTION_TOOLS,
     DIR_LIST_TOOLS,
     EDIT_ACTION_TOOLS,
     FILE_PATTERN_SEARCH_TOOLS,
     FILE_VIEW_TOOLS,
+    READ_ACTION_TOOLS,
+    SAVED_TIME_TOOLS,
 )
 from context_monitor.velocity import compute_active_velocity, query_rolling_velocity
+from context_monitor.workflow_roi_queries import (
+    query_command_resilience_summary,
+    query_session_workflow_enrichment,
+    query_workflow_roi_data as query_workflow_roi_data,
+)
 
 CHARS_PER_TOKEN = 3.8
 
@@ -649,6 +657,54 @@ def query_summary_data(conn, tz=None, project=None, *, sync_quota: bool = False)
     )
     force_multiplier = round(fm, 1)
     effective_output_hours = round(eff_sec / 3600.0, 1)
+    agent_ratio_all_time = (
+        round(total_agent_work / total_pairing_work, 1)
+        if total_pairing_work > 0
+        else 0.0
+    )
+    saved_ratio_all_time = (
+        round(saved_seconds / total_pairing_work, 1)
+        if total_pairing_work > 0
+        else 0.0
+    )
+
+    cutoff_30d = (
+        (datetime.now(timezone.utc) - timedelta(days=30))
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    conv_30d_clauses = ["COALESCE(NULLIF(created_at, ''), updated_at) >= ?"]
+    conv_30d_params: list[Any] = [cutoff_30d]
+    if project == "(unassigned)":
+        conv_30d_clauses.append("(project IS NULL OR project = '')")
+    elif project and project != "all":
+        conv_30d_clauses.append("project = ?")
+        conv_30d_params.append(project)
+    row_30d = cur.execute(
+        f"""
+        SELECT
+            SUM(COALESCE(active_pairing_seconds, 0)) AS pairing_30d,
+            SUM(COALESCE(active_agent_seconds, 0)) AS agent_30d
+        FROM conversations
+        WHERE {' AND '.join(conv_30d_clauses)}
+        """,
+        tuple(conv_30d_params),
+    ).fetchone()
+    pairing_30d = max(0.0, float((row_30d["pairing_30d"] if row_30d else 0) or 0.0))
+    agent_30d = max(0.0, float((row_30d["agent_30d"] if row_30d else 0) or 0.0))
+    _, reads_30d, cmds_30d, edits_30d = query_saved_action_counts(
+        cur, project=project, since_iso=cutoff_30d
+    )
+    saved_30d = calculate_saved_seconds(reads_30d, cmds_30d, edits_30d)
+    fm_30d, eff_sec_30d, _ = calculate_force_multiplier(
+        pairing_30d, agent_30d, saved_30d
+    )
+    force_multiplier_30d = round(fm_30d, 1)
+    effective_output_hours_30d = round(eff_sec_30d / 3600.0, 1)
+    agent_ratio_30d = round(agent_30d / pairing_30d, 1) if pairing_30d > 0 else 0.0
+
+    resilience_summary = query_command_resilience_summary(conn, project=project)
 
     # Phase breakdown
     phase_rows = cur.execute(
@@ -908,6 +964,19 @@ def query_summary_data(conn, tz=None, project=None, *, sync_quota: bool = False)
         "saved_hours": saved_hours,
         "force_multiplier": force_multiplier,
         "effective_output_hours": effective_output_hours,
+        "force_multiplier_30d": force_multiplier_30d,
+        "effective_output_hours_30d": effective_output_hours_30d,
+        "agent_ratio_all_time": agent_ratio_all_time,
+        "saved_ratio_all_time": saved_ratio_all_time,
+        "agent_ratio_30d": agent_ratio_30d,
+        "cmd_total": resilience_summary["cmd_total"],
+        "cmd_failed": resilience_summary["cmd_failed"],
+        "cmd_pass_rate": resilience_summary["cmd_pass_rate"],
+        "verify_total": resilience_summary["verify_total"],
+        "verify_passed": resilience_summary["verify_passed"],
+        "verify_failed": resilience_summary["verify_failed"],
+        "verify_pass_rate": resilience_summary["verify_pass_rate"],
+        "first_pass_verify_rate": resilience_summary["first_pass_verify_rate"],
         "saved_reads": reads_cnt,
         "saved_cmds": cmds_cnt,
         "saved_edits": edits_cnt,
@@ -1167,9 +1236,33 @@ def _make_timeline_item(
     threep_quota_pct: float | None = None,
     gemini_weekly_capacity: float | None = None,
     threep_weekly_capacity: float | None = None,
+    output_tokens: int = 0,
+    pairing_seconds: float = 0.0,
+    agent_seconds: float = 0.0,
+    saved_seconds: int = 0,
+    top_model_family: str | None = None,
 ) -> dict[str, Any]:
     billed_in = int(billed_input_tokens or 0)
     cached_in = int(cache_read_tokens or 0)
+    out_tok = max(0, int(output_tokens or 0))
+    uncached_in = max(0, billed_in - cached_in)
+    pair_s = max(0.0, float(pairing_seconds or 0.0))
+    agent_s = max(0.0, float(agent_seconds or 0.0))
+    saved_s = max(0, int(saved_seconds or 0))
+    if pair_s > 0:
+        pair_hr = pair_s / 3600.0
+        fm_val = round(calculate_force_multiplier(pair_s, agent_s, saved_s)[0], 1)
+        agent_per_pair = round(agent_s / pair_s, 2)
+        out_per_pair_hr = round(out_tok / pair_hr, 1)
+        uncached_per_pair_hr = round(uncached_in / pair_hr, 1)
+    else:
+        fm_val = None
+        agent_per_pair = None
+        out_per_pair_hr = None
+        uncached_per_pair_hr = None
+    blended_cost_per_mtok = (
+        round(float(cost or 0.0) / (tokens / 1_000_000.0), 3) if tokens > 0 else None
+    )
     item: dict[str, Any] = {
         "day": day,
         "sessions": sessions,
@@ -1177,10 +1270,20 @@ def _make_timeline_item(
         "tokens": tokens,
         "cost": round(cost, 2),
         "billed_input_tokens": billed_in,
+        "output_tokens": out_tok,
         "cache_read_tokens": cached_in,
-        "uncached_input_tokens": max(0, billed_in - cached_in),
+        "uncached_input_tokens": uncached_in,
         "cache_hit_rate": _compute_cache_hit_rate(cached_in, billed_in),
         "cache_savings_cost": round(float(cache_savings_cost or 0.0), 4),
+        "pairing_seconds": round(pair_s, 1),
+        "agent_seconds": round(agent_s, 1),
+        "saved_seconds": saved_s,
+        "force_multiplier": fm_val,
+        "agent_per_pairing": agent_per_pair,
+        "output_tok_per_pairing_hr": out_per_pair_hr,
+        "uncached_input_per_pairing_hr": uncached_per_pair_hr,
+        "blended_cost_per_mtok": blended_cost_per_mtok,
+        "top_model_family": top_model_family,
         "projects": projects if projects is not None else {},
         "models": models if models is not None else {},
         "model_costs": (
@@ -1629,11 +1732,16 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                 "tokens": 0,
                 "cost": 0.0,
                 "billed_input_tokens": 0,
+                "output_tokens": 0,
                 "cache_read_tokens": 0,
                 "cache_savings_cost": 0.0,
+                "pairing_seconds": 0.0,
+                "agent_seconds": 0.0,
+                "saved_seconds": 0,
                 "projects": {},
                 "models": {},
                 "model_costs": {},
+                "family_stats": {},
                 "has_model_rows": False,
                 "gemini_cost": 0.0,
                 "threep_cost": 0.0,
@@ -1647,6 +1755,7 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
         daily_map[day_str]["tokens"] += tokens
         daily_map[day_str]["cost"] += cost
         daily_map[day_str]["billed_input_tokens"] += billed_in
+        daily_map[day_str]["output_tokens"] += max(0, tokens - billed_in)
         daily_map[day_str]["cache_read_tokens"] += cache_read
         daily_map[day_str]["cache_savings_cost"] += cache_savings
         day_sessions[day_str].add(cid)
@@ -1691,10 +1800,136 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
             if cap > 0:
                 dm["gemini_quota_pct"] += (cost / cap) * 100.0
 
+        family = get_model_family(resolved_model)
+        fstats = dm["family_stats"]
+        if family in fstats:
+            fstats[family][0] += cost
+            fstats[family][1] += tokens
+        else:
+            fstats[family] = [cost, tokens]
+
         if is_project_filtered:
-            family = get_model_family(resolved_model)
             dm["models"][family] = dm["models"].get(family, 0) + tokens
             dm["model_costs"][family] = dm["model_costs"].get(family, 0.0) + cost
+
+    # Direct conversations.project filter for daily pairing/agent/saved seconds
+    lev_conv_where: list[str] = [
+        "COALESCE(NULLIF(created_at, ''), updated_at) IS NOT NULL",
+        "COALESCE(NULLIF(created_at, ''), updated_at) != ''",
+    ]
+    lev_conv_params: list[Any] = []
+    if is_project_filtered:
+        if project == "(unassigned)":
+            lev_conv_where.append("(project IS NULL OR project = '')")
+        else:
+            lev_conv_where.append("project = ?")
+            lev_conv_params.append(project)
+    if not is_cycle_mode and num_days is not None:
+        try:
+            lev_cutoff = (today - timedelta(days=num_days + 1)).isoformat()
+            lev_conv_where.append("COALESCE(NULLIF(created_at, ''), updated_at) >= ?")
+            lev_conv_params.append(lev_cutoff)
+        except OverflowError:
+            pass
+    elif is_cycle_mode:
+        lev_cutoff = (
+            (start_dt_utc - timedelta(days=1)).strftime("%Y-%m-%d")
+            if has_valid_reset and start_dt_utc is not None
+            else (today - timedelta(days=8)).isoformat()
+        )
+        lev_conv_where.append("COALESCE(NULLIF(created_at, ''), updated_at) >= ?")
+        lev_conv_params.append(lev_cutoff)
+
+    lev_conv_rows = cur.execute(
+        f"""
+        SELECT
+            COALESCE(NULLIF(created_at, ''), updated_at) AS ts,
+            COALESCE(active_pairing_seconds, 0.0) AS pairing_s,
+            COALESCE(active_agent_seconds, 0.0) AS agent_s
+        FROM conversations
+        WHERE {' AND '.join(lev_conv_where)}
+        """,
+        tuple(lev_conv_params),
+    ).fetchall()
+    for lr in lev_conv_rows:
+        local_dt = parse_to_local_dt(lr["ts"], target_tz)
+        if local_dt is None:
+            continue
+        d_key = local_dt.strftime("%Y-%m-%d")
+        dm = daily_map.get(d_key)
+        if dm is not None:
+            dm["pairing_seconds"] += max(0.0, float(lr["pairing_s"] or 0.0))
+            dm["agent_seconds"] += max(0.0, float(lr["agent_s"] or 0.0))
+
+    te_non_inh = non_inherited_sql(cur, "tool_executions", "te")
+    te_where = [
+        f"te.tool_name IN ({','.join('?' for _ in SAVED_TIME_TOOLS)})",
+        "COALESCE(NULLIF(c.created_at, ''), c.updated_at) IS NOT NULL",
+        "COALESCE(NULLIF(c.created_at, ''), c.updated_at) != ''",
+    ]
+    te_params: list[Any] = list(SAVED_TIME_TOOLS)
+    if is_project_filtered:
+        if project == "(unassigned)":
+            te_where.append("(c.project IS NULL OR c.project = '')")
+        else:
+            te_where.append("c.project = ?")
+            te_params.append(project)
+    if not is_cycle_mode and num_days is not None:
+        try:
+            te_cutoff = (today - timedelta(days=num_days + 1)).isoformat()
+            te_where.append("COALESCE(NULLIF(c.created_at, ''), c.updated_at) >= ?")
+            te_params.append(te_cutoff)
+        except OverflowError:
+            pass
+    elif is_cycle_mode:
+        te_cutoff = (
+            (start_dt_utc - timedelta(days=1)).strftime("%Y-%m-%d")
+            if has_valid_reset and start_dt_utc is not None
+            else (today - timedelta(days=8)).isoformat()
+        )
+        te_where.append("COALESCE(NULLIF(c.created_at, ''), c.updated_at) >= ?")
+        te_params.append(te_cutoff)
+
+    day_tool_counts: dict[str, dict[str, int]] = {}
+    te_rows = cur.execute(
+        f"""
+        SELECT
+            COALESCE(NULLIF(c.created_at, ''), c.updated_at) AS ts,
+            te.tool_name,
+            COUNT(*) AS cnt
+        FROM tool_executions te
+        JOIN conversations c ON c.id = te.conversation_id
+        WHERE {' AND '.join(te_where)}{te_non_inh}
+        GROUP BY ts, te.tool_name
+        """,
+        tuple(te_params),
+    ).fetchall()
+    for tr in te_rows:
+        local_dt = parse_to_local_dt(tr["ts"], target_tz)
+        if local_dt is None:
+            continue
+        d_key = local_dt.strftime("%Y-%m-%d")
+        if d_key not in daily_map:
+            continue
+        bucket = day_tool_counts.setdefault(d_key, {})
+        tname = tr["tool_name"]
+        bucket[tname] = bucket.get(tname, 0) + int(tr["cnt"] or 0)
+    for d_key, counts in day_tool_counts.items():
+        reads_c = sum(counts.get(t, 0) for t in READ_ACTION_TOOLS)
+        cmds_c = sum(counts.get(t, 0) for t in COMMAND_ACTION_TOOLS)
+        edits_c = sum(counts.get(t, 0) for t in EDIT_ACTION_TOOLS)
+        daily_map[d_key]["saved_seconds"] = calculate_saved_seconds(
+            reads_c, cmds_c, edits_c
+        )
+
+    for dm in daily_map.values():
+        fstats = dm["family_stats"]
+        if fstats:
+            dm["top_model_family"] = min(
+                fstats.items(), key=lambda kv: (-kv[1][0], -kv[1][1], kv[0])
+            )[0]
+        else:
+            dm["top_model_family"] = None
 
     for day_str, dm in daily_map.items():
         sample_dt = day_sample_dt.get(day_str)
@@ -1807,6 +2042,11 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                             threep_quota_pct=item["threep_quota_pct"],
                             gemini_weekly_capacity=item["gemini_weekly_capacity"],
                             threep_weekly_capacity=item["threep_weekly_capacity"],
+                            output_tokens=item["output_tokens"],
+                            pairing_seconds=item["pairing_seconds"],
+                            agent_seconds=item["agent_seconds"],
+                            saved_seconds=item["saved_seconds"],
+                            top_model_family=item["top_model_family"],
                         )
                     )
                 else:
@@ -1841,6 +2081,11 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
                         threep_quota_pct=item["threep_quota_pct"],
                         gemini_weekly_capacity=item["gemini_weekly_capacity"],
                         threep_weekly_capacity=item["threep_weekly_capacity"],
+                        output_tokens=item["output_tokens"],
+                        pairing_seconds=item["pairing_seconds"],
+                        agent_seconds=item["agent_seconds"],
+                        saved_seconds=item["saved_seconds"],
+                        top_model_family=item["top_model_family"],
                     )
                 )
             else:
@@ -3425,6 +3670,7 @@ def query_session_details(conn, cid, tz=None, *, sync_quota: bool = False):
         "active_billed_tpm": fleet_vel["active_billed_tpm"],
         "pairing_billed_tph": fleet_vel["pairing_billed_tph"],
         "velocity": fleet_vel,
+        **query_session_workflow_enrichment(conn, effective_root, swarm_nodes),
     }
 
     # Build nested tree topology for visualization

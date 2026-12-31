@@ -1472,3 +1472,130 @@ def test_print_models_and_cli_dispatch(
     assert "GLOBAL AGGREGATE ANALYTICS" not in out_cli
 
 
+def test_workflow_roi_cli_velocity_and_clean_markdown(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """Verifies --workflow-roi, 30d FM + real command/verify pass rates in --velocity/--report, and zero dashboard imports."""
+    db_file = tmp_path / "roi_cli.db"
+    init_db(db_file)
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, active_agent_seconds, active_pairing_seconds,
+                user_prompts, tool_calls_count, failed_tool_calls,
+                lines_written, lines_edited, billed_cost,
+                billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_type
+            ) VALUES (
+                'cli-root', 'CLI ROI Root', 'proj-cli', 'Gemini 2.5 Pro', ?, ?,
+                10, 50000, 600.0, 300.0,
+                5, 20, 1,
+                400, 200, 3.0,
+                40000, 10000,
+                NULL, 'cli-root', 0, NULL
+            )
+            """,
+            (now_iso, now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, active_agent_seconds, active_pairing_seconds,
+                user_prompts, tool_calls_count, failed_tool_calls,
+                lines_written, lines_edited, billed_cost,
+                billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_type
+            ) VALUES (
+                'cli-gf', 'Goldfish Check', 'proj-cli', 'Claude Sonnet 4.5', ?, ?,
+                4, 15000, 150.0, 0.0,
+                0, 4, 0,
+                0, 0, 1.0,
+                12000, 3000,
+                'cli-root', 'cli-root', 1, 'codebase-reality-goldfish'
+            )
+            """,
+            (now_iso, now_iso),
+        )
+        conn.executemany(
+            """
+            INSERT INTO workflow_metrics (
+                conversation_id, first_repo_edit_step,
+                pre_edit_pairing_seconds, post_edit_pairing_seconds,
+                pre_edit_agent_seconds, post_edit_agent_seconds,
+                has_plan_artifact, swarm_tool_calls,
+                post_edit_user_turns, post_edit_approvals, post_edit_defects,
+                post_edit_reworks, post_edit_gates,
+                goldfish_verdict, goldfish_blockers, goldfish_majors, goldfish_minors,
+                verify_cmds, verify_passes, verify_fails, first_verify_passed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("cli-root", 2, 100.0, 200.0, 200.0, 400.0, 1, 0, 2, 1, 0, 0, 0, None, 0, 0, 0, 2, 2, 0, 1),
+                ("cli-gf", None, 0.0, 0.0, 150.0, 0.0, 0, 0, 0, 0, 0, 0, 0, "pass", 0, 0, 0, 0, 0, 0, None),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO tool_executions (
+                conversation_id, step_index, tool_name, target_path,
+                command_line, exit_code, is_error, is_verify_cmd, is_inherited
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("cli-root", 2, "edit_file", "/repo/src/app.py", None, None, 0, 0, 0),
+                ("cli-root", 3, "run_command", None, "pytest -q", 0, 0, 1, 0),
+                ("cli-root", 4, "run_command", None, "ruff check .", 0, 0, 1, 0),
+            ],
+        )
+        conn.commit()
+
+    # Ensure analytics_query.py never imports context_monitor.dashboard
+    script_src = (_root / "scripts" / "analytics_query.py").read_text(encoding="utf-8")
+    assert "context_monitor.dashboard" not in script_src
+
+    with (
+        patch(
+            "context_monitor.quota.discover_language_server_credentials",
+            return_value=(None, None),
+        ),
+        patch("analytics_query.DEFAULT_DB_PATH", db_file),
+        patch(
+            "analytics_query.get_db_connection",
+            lambda: get_db_connection(db_file),
+        ),
+    ):
+        with patch.object(
+            sys,
+            "argv",
+            ["analytics_query.py", "--workflow-roi", "--bucket", "medium", "--days", "30"],
+        ):
+            analytics_query.main()
+        roi_out = capsys.readouterr().out
+        assert "WORKFLOW ROI" in roi_out
+        assert "goldfish" in roi_out
+        assert "Goldfish" in roi_out
+        assert not EMOJI_PATTERN.search(roi_out)
+
+        with patch.object(sys, "argv", ["analytics_query.py", "--velocity"]):
+            analytics_query.main()
+        vel_out = capsys.readouterr().out
+        assert "30d" in vel_out
+        assert "Command Pass Rate" in vel_out
+        assert "Verify Pass Rate" in vel_out
+
+        report_file = tmp_path / "roi_report.md"
+        with get_db_connection(db_file) as conn:
+            report_text = analytics_query.generate_global_report(
+                conn, output_path=report_file
+            )
+        assert "Force Multiplier (30d)" in report_text
+        assert "Command Pass Rate" in report_text
+        assert "Verify Pass Rate" in report_text
+        assert not EMOJI_PATTERN.search(report_text)
+
+
+

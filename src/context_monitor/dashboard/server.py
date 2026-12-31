@@ -514,6 +514,23 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                     return api_routes.query_activity_matrix(
                         conn, target_tz, project_param
                     )
+                elif path == "/api/workflow-roi":
+                    days_param = qs.get("days", ["30"])[0]
+                    bucket_param = qs.get("bucket", ["medium"])[0]
+                    if str(days_param).strip().lower() == "all":
+                        days_val = None
+                    else:
+                        try:
+                            days_val = int(days_param)
+                        except (ValueError, TypeError):
+                            days_val = 30
+                    return api_routes.query_workflow_roi_data(
+                        conn,
+                        tz=target_tz,
+                        project=project_param,
+                        days=days_val,
+                        bucket=bucket_param,
+                    )
                 elif path == "/api/conversations":
                     limit = int(qs.get("limit", [200])[0])
                     view_mode = qs.get("view", qs.get("mode", ["hierarchy"]))[0]
@@ -641,6 +658,17 @@ def build_static_bundle(
         else []
     )
     quota_resets = api_routes.query_quota_resets(conn, target_tz)
+    workflow_roi = {
+        f"{d}:{b}": api_routes.query_workflow_roi_data(
+            conn,
+            tz=target_tz,
+            project=project,
+            days=(None if d == "all" else int(d)),
+            bucket=b,
+        )
+        for d in ("30", "90", "all")
+        for b in ("small", "medium", "large", "zero_edit", "all")
+    }
     return {
         "summary": summary,
         "timeline": timeline,
@@ -653,6 +681,7 @@ def build_static_bundle(
         "conversations": conversations,
         "quota": quota,
         "quota_resets": quota_resets,
+        "workflow_roi": workflow_roi,
     }
 
 
@@ -719,6 +748,19 @@ def export_standalone_html(
         if (noHash.includes('/api/mcp')) return okJson(STATIC_DATA.mcp);
         if (noHash.includes('/api/hot-files')) return okJson(STATIC_DATA.hot_files);
         if (noHash.includes('/api/activity-matrix')) return okJson(STATIC_DATA.activity_matrix);
+        if (noHash.includes('/api/workflow-roi')) {{
+          const wfMap = STATIC_DATA.workflow_roi || {{}};
+          let days = '30';
+          let bucket = 'medium';
+          const qIdx = noHash.indexOf('?');
+          if (qIdx !== -1 && typeof URLSearchParams !== 'undefined') {{
+            const params = new URLSearchParams(noHash.slice(qIdx + 1));
+            days = (params.get('days') || '30').toLowerCase();
+            bucket = (params.get('bucket') || 'medium').toLowerCase();
+          }}
+          const key = `${{days}}:${{bucket}}`;
+          return okJson(wfMap[key] || wfMap['30:medium'] || {{}});
+        }}
         if (pathOnly === '/api/conversations') return okJson(STATIC_DATA.conversations);
         if (pathOnly.startsWith('/api/conversations/')) {{
           if (parts.length === 4 && parts[3] === 'subagents') {{
