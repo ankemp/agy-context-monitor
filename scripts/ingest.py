@@ -81,14 +81,30 @@ from context_monitor.quota import (  # noqa: E402
     sync_and_get_quota_state,
 )
 from context_monitor.settings import should_generate_artifacts  # noqa: E402
-from context_monitor.timings import compute_session_timings  # noqa: E402
+from context_monitor.timings import (  # noqa: E402
+    compute_edit_phase_timings,
+    compute_session_timings,
+)
 from context_monitor.tools import (  # noqa: E402
+    EDIT_ACTION_TOOLS,
     count_edited_lines,
     extract_tool_target_path,
 )
 from context_monitor.velocity import (  # noqa: E402
     compute_active_velocity,
     safe_float_metric,
+)
+from context_monitor.workflow_roi import (  # noqa: E402
+    SWARM_COORDINATION_TOOLS,
+    classify_user_turn,
+    extract_background_task_id,
+    is_brain_artifact_path,
+    is_plan_exec_path,
+    is_verify_command,
+    parse_background_task_completion,
+    parse_goldfish_verdict,
+    parse_tool_result_outcome,
+    summarize_verify_outcomes,
 )
 
 CHARS_PER_TOKEN = 3.8
@@ -418,6 +434,12 @@ def analyze_transcript(
     failed_tool_calls = 0
     seen_files = set()
     pending_tool_calls = []
+    pending_bg_tasks: dict[str, dict] = {}
+    send_message_texts: list[str] = []
+    own_user_inputs: list[tuple[int, str]] = []
+    first_repo_edit_step: int | None = None
+    has_plan_artifact = 0
+    swarm_tool_calls = 0
     tool_execs = []
     parsed_blocks = []
     block_parser = BlockParser()
@@ -546,18 +568,17 @@ def analyze_transcript(
                 tool_or_source = "Agent"
                 category = "Agent Reasoning & Text"
                 if isinstance(tool_calls, list) and tool_calls:
-                    pending_tool_calls = [
-                        (
-                            str(tc.get("name") or ""),
-                            tc.get("args") if isinstance(tc.get("args"), dict) else {},
+                    pending_tool_calls = []
+                    tool_names: list[str] = []
+                    for i, tc in enumerate(tool_calls):
+                        if not isinstance(tc, dict):
+                            continue
+                        call_id = f"{step_idx}_{i}"
+                        tc_name = str(tc.get("name") or "")
+                        tc_args = (
+                            tc.get("args") if isinstance(tc.get("args"), dict) else {}
                         )
-                        for tc in tool_calls
-                        if isinstance(tc, dict)
-                    ]
-                    tool_names = [tc[0] for tc in pending_tool_calls]
-                    primary_tool_name = tool_names[0] if tool_names else ""
-                    detail = f"Tools called: {', '.join(tool_names)}"
-                    for tc_name, tc_args in pending_tool_calls:
+                        tool_names.append(tc_name)
                         project_tracker.observe_tool_args(tc_args)
                         clean_path = extract_tool_target_path(tc_args)
                         raw_cmd = tc_args.get("CommandLine")
@@ -639,19 +660,46 @@ def analyze_transcript(
                             mcp_tool = parts[2] if len(parts) > 2 else tc_name
                             stored_tool_name = tc_name
 
-                        tool_execs.append(
-                            {
-                                "step_index": step_idx,
-                                "tool_name": stored_tool_name,
-                                "mcp_server": mcp_server,
-                                "mcp_tool": mcp_tool,
-                                "target_path": clean_path,
-                                "command_line": cmd_line,
-                                "exit_code": exit_code,
-                                "is_error": is_error,
-                                "is_inherited": 1 if is_inherited else 0,
-                            }
-                        )
+                        if not is_inherited:
+                            if clean_path and is_plan_exec_path(clean_path):
+                                has_plan_artifact = 1
+                            if stored_tool_name in SWARM_COORDINATION_TOOLS:
+                                swarm_tool_calls += 1
+                            if (
+                                first_repo_edit_step is None
+                                and stored_tool_name in EDIT_ACTION_TOOLS
+                                and not is_brain_artifact_path(clean_path)
+                            ):
+                                first_repo_edit_step = step_idx
+                            if tc_name == "send_message":
+                                msg_text = tc_args.get("Message")
+                                if isinstance(msg_text, str) and msg_text.strip():
+                                    send_message_texts.append(msg_text)
+
+                        te_dict = {
+                            "step_index": step_idx,
+                            "call_id": call_id,
+                            "tool_name": stored_tool_name,
+                            "mcp_server": mcp_server,
+                            "mcp_tool": mcp_tool,
+                            "target_path": clean_path,
+                            "command_line": cmd_line,
+                            "exit_code": None,
+                            "is_error": 0,
+                            "is_verify_cmd": (
+                                1
+                                if (
+                                    stored_tool_name == "run_command"
+                                    and is_verify_command(cmd_line)
+                                )
+                                else 0
+                            ),
+                            "is_inherited": 1 if is_inherited else 0,
+                        }
+                        tool_execs.append(te_dict)
+                        pending_tool_calls.append((tc_name, tc_args, te_dict))
+                    primary_tool_name = tool_names[0] if tool_names else ""
+                    detail = f"Tools called: {', '.join(tool_names)}"
                 else:
                     pending_tool_calls = []
                     clean = re.sub(r"\s+", " ", content).strip()
@@ -660,6 +708,7 @@ def analyze_transcript(
             elif step_type == "USER_INPUT":
                 if not is_inherited:
                     user_prompts += 1
+                    own_user_inputs.append((step_idx, content))
                 activity = "User Request"
                 tool_or_source = "User"
                 category = "User Requests"
@@ -685,6 +734,13 @@ def analyze_transcript(
                 tool_or_source = "System Task"
                 category = "System: Background Task Outputs"
                 pending_tool_calls = []
+                bg_completion = parse_background_task_completion(content)
+                if bg_completion is not None:
+                    bg_task_id, bg_exit_code = bg_completion
+                    bg_te = pending_bg_tasks.pop(bg_task_id, None)
+                    if bg_te is not None:
+                        bg_te["exit_code"] = bg_exit_code
+                        bg_te["is_error"] = 1 if bg_exit_code not in (None, 0) else 0
                 detail = extract_system_message_detail(content)
                 if not seen_planner_response and not is_inherited:
                     if not detected_parent_id:
@@ -707,11 +763,24 @@ def analyze_transcript(
 
             elif step_type == "GENERIC":
                 tool_info = (
-                    pending_tool_calls.pop(0) if pending_tool_calls else ("", {})
+                    pending_tool_calls.pop(0) if pending_tool_calls else ("", {}, None)
                 )
                 tool_name = tool_info[0]
                 tool_args = tool_info[1]
+                te_ref = tool_info[2] if len(tool_info) > 2 else None
                 primary_tool_name = tool_name
+                if te_ref is not None:
+                    out_exit_code, out_is_error = parse_tool_result_outcome(
+                        tool_name,
+                        content,
+                        step_exit_code=exit_code,
+                        step_is_error=bool(is_error),
+                    )
+                    te_ref["exit_code"] = out_exit_code
+                    te_ref["is_error"] = out_is_error
+                    bg_tid = extract_background_task_id(content)
+                    if bg_tid:
+                        pending_bg_tasks[bg_tid] = te_ref
 
                 if is_subagent_dispatch_output(tool_name, content):
                     activity = "Subagent Dispatched"
@@ -1021,6 +1090,69 @@ def analyze_transcript(
     duration_seconds, active_agent_seconds, active_pairing_seconds = (
         compute_session_timings(own_steps, is_subagent=bool(detected_parent_id))
     )
+    pre_edit_pair, post_edit_pair, pre_edit_agent, post_edit_agent = (
+        compute_edit_phase_timings(
+            own_steps,
+            first_repo_edit_step=first_repo_edit_step,
+            is_subagent=bool(detected_parent_id),
+        )
+    )
+    post_edit_user_turns = 0
+    post_edit_approvals = 0
+    post_edit_defects = 0
+    post_edit_reworks = 0
+    post_edit_gates = 0
+    if first_repo_edit_step is not None:
+        for u_step_idx, u_content in own_user_inputs:
+            if u_step_idx <= first_repo_edit_step:
+                continue
+            post_edit_user_turns += 1
+            u_cls = classify_user_turn(u_content)
+            if u_cls == "approval":
+                post_edit_approvals += 1
+            elif u_cls == "defect_report":
+                post_edit_defects += 1
+            elif u_cls == "rework_steering":
+                post_edit_reworks += 1
+            elif u_cls == "workflow_gate":
+                post_edit_gates += 1
+    verify_cmds, verify_passes, verify_fails, first_verify_passed = (
+        summarize_verify_outcomes(tool_execs)
+    )
+    goldfish_verdict_name: str | None = None
+    goldfish_blockers = 0
+    goldfish_majors = 0
+    goldfish_minors = 0
+    if detected_subagent_type and "goldfish" in detected_subagent_type.lower():
+        gv = parse_goldfish_verdict(
+            "\n\n".join(send_message_texts), detected_subagent_type
+        )
+        goldfish_verdict_name = gv.verdict
+        goldfish_blockers = gv.blockers
+        goldfish_majors = gv.majors
+        goldfish_minors = gv.minors
+    workflow_metrics = {
+        "first_repo_edit_step": first_repo_edit_step,
+        "pre_edit_pairing_seconds": pre_edit_pair,
+        "post_edit_pairing_seconds": post_edit_pair,
+        "pre_edit_agent_seconds": pre_edit_agent,
+        "post_edit_agent_seconds": post_edit_agent,
+        "has_plan_artifact": has_plan_artifact,
+        "swarm_tool_calls": swarm_tool_calls,
+        "post_edit_user_turns": post_edit_user_turns,
+        "post_edit_approvals": post_edit_approvals,
+        "post_edit_defects": post_edit_defects,
+        "post_edit_reworks": post_edit_reworks,
+        "post_edit_gates": post_edit_gates,
+        "goldfish_verdict": goldfish_verdict_name,
+        "goldfish_blockers": goldfish_blockers,
+        "goldfish_majors": goldfish_majors,
+        "goldfish_minors": goldfish_minors,
+        "verify_cmds": verify_cmds,
+        "verify_passes": verify_passes,
+        "verify_fails": verify_fails,
+        "first_verify_passed": first_verify_passed,
+    }
 
     if first_model is None and native_step_models:
         first_model, cur_model, models_used, model_transitions = (
@@ -1171,6 +1303,9 @@ def analyze_transcript(
         "fork_step_index": fork_step_index,
         "dispatched_subagents": dispatched_subagents,
         "has_explicit_model": has_explicit_model,
+        "send_message_texts": send_message_texts,
+        "first_repo_edit_step": first_repo_edit_step,
+        "workflow_metrics": workflow_metrics,
     }
     if detected_subagent_role:
         result["subagent_role"] = detected_subagent_role
@@ -1828,6 +1963,10 @@ def _sync_to_sqlite_body(
 
         if parent_id is not None or subagent_role is not None or depth > 0:
             analysis["active_pairing_seconds"] = 0.0
+            wm_zero = analysis.get("workflow_metrics")
+            if isinstance(wm_zero, dict):
+                wm_zero["pre_edit_pairing_seconds"] = 0.0
+                wm_zero["post_edit_pairing_seconds"] = 0.0
             vel_est_tokens = (
                 analysis.get("total_tokens", 0)
                 if analysis.get("fork_step_index") is not None
@@ -1844,6 +1983,21 @@ def _sync_to_sqlite_body(
                 active_agent_seconds=analysis.get("active_agent_seconds", 0.0),
                 active_pairing_seconds=0.0,
             )
+
+        wm_final = analysis.get("workflow_metrics")
+        if (
+            isinstance(wm_final, dict)
+            and subagent_type
+            and "goldfish" in subagent_type.lower()
+        ):
+            gv = parse_goldfish_verdict(
+                "\n\n".join(analysis.get("send_message_texts") or []),
+                subagent_type,
+            )
+            wm_final["goldfish_verdict"] = gv.verdict
+            wm_final["goldfish_blockers"] = gv.blockers
+            wm_final["goldfish_majors"] = gv.majors
+            wm_final["goldfish_minors"] = gv.minors
         elif "velocity" not in analysis or not analysis["velocity"]:
             vel_est_tokens = (
                 analysis.get("total_tokens", 0)
@@ -2086,6 +2240,8 @@ def _sync_to_sqlite_body(
                         te.get("exit_code"),
                         te.get("is_error", 0),
                         int(te.get("is_inherited", 0) or 0),
+                        te.get("call_id"),
+                        int(te.get("is_verify_cmd", 0) or 0),
                     )
                     for te in tools_to_insert
                 ]
@@ -2093,11 +2249,34 @@ def _sync_to_sqlite_body(
                     """
                     INSERT INTO tool_executions (
                         conversation_id, step_index, tool_name, mcp_server, mcp_tool,
-                        target_path, command_line, exit_code, is_error, is_inherited
+                        target_path, command_line, exit_code, is_error, is_inherited,
+                        call_id, is_verify_cmd
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                     tool_params,
+                )
+
+            retro_updates = [
+                (
+                    te.get("exit_code"),
+                    int(te.get("is_error", 0) or 0),
+                    cid,
+                    te["call_id"],
+                )
+                for te in analysis.get("tool_executions", [])
+                if te["step_index"] <= prev_max_step
+                and te.get("call_id")
+                and (te.get("exit_code") is not None or te.get("is_error"))
+            ]
+            if retro_updates:
+                conn.executemany(
+                    """
+                    UPDATE tool_executions
+                    SET exit_code = ?, is_error = ?
+                    WHERE conversation_id = ? AND call_id = ?
+                """,
+                    retro_updates,
                 )
 
             blocks_to_insert = [
@@ -2174,6 +2353,8 @@ def _sync_to_sqlite_body(
                         te.get("exit_code"),
                         te.get("is_error", 0),
                         int(te.get("is_inherited", 0) or 0),
+                        te.get("call_id"),
+                        int(te.get("is_verify_cmd", 0) or 0),
                     )
                     for te in analysis["tool_executions"]
                 ]
@@ -2181,9 +2362,10 @@ def _sync_to_sqlite_body(
                     """
                     INSERT INTO tool_executions (
                         conversation_id, step_index, tool_name, mcp_server, mcp_tool,
-                        target_path, command_line, exit_code, is_error, is_inherited
+                        target_path, command_line, exit_code, is_error, is_inherited,
+                        call_id, is_verify_cmd
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                     tool_params,
                 )
@@ -2220,6 +2402,46 @@ def _sync_to_sqlite_body(
 
         # Refresh rollups for this conversation
         refresh_conversation_rollups(conn, cid)
+        wm_row = analysis.get("workflow_metrics")
+        if isinstance(wm_row, dict):
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO workflow_metrics (
+                    conversation_id, first_repo_edit_step,
+                    pre_edit_pairing_seconds, post_edit_pairing_seconds,
+                    pre_edit_agent_seconds, post_edit_agent_seconds,
+                    has_plan_artifact, swarm_tool_calls,
+                    post_edit_user_turns, post_edit_approvals,
+                    post_edit_defects, post_edit_reworks, post_edit_gates,
+                    goldfish_verdict, goldfish_blockers, goldfish_majors, goldfish_minors,
+                    verify_cmds, verify_passes, verify_fails, first_verify_passed
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    wm_row.get("first_repo_edit_step"),
+                    float(wm_row.get("pre_edit_pairing_seconds", 0.0) or 0.0),
+                    float(wm_row.get("post_edit_pairing_seconds", 0.0) or 0.0),
+                    float(wm_row.get("pre_edit_agent_seconds", 0.0) or 0.0),
+                    float(wm_row.get("post_edit_agent_seconds", 0.0) or 0.0),
+                    int(wm_row.get("has_plan_artifact", 0) or 0),
+                    int(wm_row.get("swarm_tool_calls", 0) or 0),
+                    int(wm_row.get("post_edit_user_turns", 0) or 0),
+                    int(wm_row.get("post_edit_approvals", 0) or 0),
+                    int(wm_row.get("post_edit_defects", 0) or 0),
+                    int(wm_row.get("post_edit_reworks", 0) or 0),
+                    int(wm_row.get("post_edit_gates", 0) or 0),
+                    wm_row.get("goldfish_verdict"),
+                    int(wm_row.get("goldfish_blockers", 0) or 0),
+                    int(wm_row.get("goldfish_majors", 0) or 0),
+                    int(wm_row.get("goldfish_minors", 0) or 0),
+                    int(wm_row.get("verify_cmds", 0) or 0),
+                    int(wm_row.get("verify_passes", 0) or 0),
+                    int(wm_row.get("verify_fails", 0) or 0),
+                    wm_row.get("first_verify_passed"),
+                ),
+            )
         conn.commit()
 
     if sync_children and brain_dir is not None:

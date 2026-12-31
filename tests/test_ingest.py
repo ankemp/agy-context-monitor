@@ -3390,6 +3390,476 @@ def test_generate_context_usage_report_fallback_routes_bare_3p_and_transition_ch
     assert "| 3.36% |" not in chain_report
 
 
+def _write_jsonl(path: Path, rows: list[dict]) -> Path:
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    return path
+
+
+def test_sync_run_command_back_propagates_exit_code_and_verify_flag(tmp_path: Path):
+    """Synchronous PLANNER_RESPONSE -> GENERIC exit code updates tool_executions."""
+    transcript = _write_jsonl(
+        tmp_path / "transcript.jsonl",
+        [
+            {
+                "step_index": 0,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-04-01T10:00:00Z",
+                "content": "<USER_REQUEST>Run tests</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T10:00:05Z",
+                "content": "Running pytest.",
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {"CommandLine": ".venv/bin/pytest tests/test_x.py -q"},
+                    }
+                ],
+            },
+            {
+                "step_index": 2,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:00:10Z",
+                "content": "1 failed\nCommand exited with code 1.",
+            },
+        ],
+    )
+    analysis = analyze_transcript(transcript, cid="cid-sync-cmd")
+    te = analysis["tool_executions"]
+    assert len(te) == 1
+    assert te[0]["call_id"] == "1_0"
+    assert te[0]["exit_code"] == 1
+    assert te[0]["is_error"] == 1
+    assert te[0]["is_verify_cmd"] == 1
+
+    db_path = tmp_path / "analytics.db"
+    conn = get_db_connection(db_path)
+    init_db(conn)
+    sync_to_sqlite("cid-sync-cmd", "Claude Sonnet 4.6", analysis, db_path=db_path, sync_children=False)
+    row = conn.execute(
+        "SELECT call_id, exit_code, is_error, is_verify_cmd FROM tool_executions WHERE conversation_id = ?",
+        ("cid-sync-cmd",),
+    ).fetchone()
+    conn.close()
+    assert tuple(row) == ("1_0", 1, 1, 1)
+
+
+def test_parallel_tool_calls_preserve_raw_call_id_parity_with_block_parser(tmp_path: Path):
+    """Non-dict tool_call element before dict calls must preserve raw enumerate index."""
+    transcript = _write_jsonl(
+        tmp_path / "transcript.jsonl",
+        [
+            {
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T10:00:00Z",
+                "content": "",
+                "tool_calls": [
+                    "malformed-entry",
+                    {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                    {"name": "read_file", "args": {"Path": "/repo/app.py"}},
+                    {"name": "run_command", "args": {"CommandLine": "git status"}},
+                ],
+            },
+            {
+                "step_index": 6,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:00:02Z",
+                "content": "passed\nCommand exited with code 0.",
+            },
+            {
+                "step_index": 7,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:00:03Z",
+                "content": "Promise was rejected\nAccess denied",
+            },
+            {
+                "step_index": 8,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:00:04Z",
+                "content": "fatal\nCommand exited with code 128.",
+            },
+        ],
+    )
+    analysis = analyze_transcript(transcript, cid="cid-parallel")
+    block_call_ids = [
+        b.call_id
+        for b in analysis["parsed_blocks"]
+        if b.kind.value == "tool_use"
+    ]
+    te_list = analysis["tool_executions"]
+    assert [t["call_id"] for t in te_list] == block_call_ids
+    assert [t["call_id"] for t in te_list] == ["5_1", "5_2", "5_3"]
+    assert [(t["exit_code"], t["is_error"], t["is_verify_cmd"]) for t in te_list] == [
+        (0, 0, 1),
+        (None, 0, 0),
+        (128, 1, 0),
+    ]
+
+
+def test_interrupted_turn_does_not_shift_exit_codes(tmp_path: Path):
+    """Omitted GENERIC result before next USER_INPUT must not steal later exit codes."""
+    transcript = _write_jsonl(
+        tmp_path / "transcript.jsonl",
+        [
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T10:00:00Z",
+                "content": "",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                ],
+            },
+            {
+                "step_index": 2,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-04-01T10:00:10Z",
+                "content": "<USER_REQUEST>cancel and run ls</USER_REQUEST>",
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T10:00:15Z",
+                "content": "",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "ls"}},
+                ],
+            },
+            {
+                "step_index": 4,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:00:16Z",
+                "content": "README.md\nCommand exited with code 2.",
+            },
+        ],
+    )
+    analysis = analyze_transcript(transcript, cid="cid-interrupt")
+    by_call = {t["call_id"]: t for t in analysis["tool_executions"]}
+    assert by_call["1_0"]["exit_code"] is None
+    assert by_call["1_0"]["is_error"] == 0
+    assert by_call["3_0"]["exit_code"] == 2
+    assert by_call["3_0"]["is_error"] == 1
+
+
+def test_background_task_completion_updates_existing_tool_execution_append_only(
+    tmp_path: Path,
+):
+    """Two incremental sync_to_sqlite calls must retroactively update exit_code."""
+    db_path = tmp_path / "analytics.db"
+    conn = get_db_connection(db_path)
+    init_db(conn)
+    transcript = tmp_path / "transcript.jsonl"
+    task_id = "11111111-2222-3333-4444-555555555555/task-7"
+
+    step_rows = [
+        {
+            "step_index": 0,
+            "source": "USER",
+            "type": "USER_INPUT",
+            "created_at": "2026-04-01T10:00:00Z",
+            "content": "<USER_REQUEST>Run full suite</USER_REQUEST>",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-04-01T10:00:05Z",
+            "content": "",
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+            ],
+        },
+    ]
+    _write_jsonl(transcript, step_rows)
+    a1 = analyze_transcript(transcript, cid="cid-bg")
+    sync_to_sqlite("cid-bg", "Claude Sonnet 4.6", a1, db_path=db_path, sync_children=False)
+    row1 = conn.execute(
+        "SELECT id, call_id, exit_code, is_error FROM tool_executions WHERE conversation_id = ?",
+        ("cid-bg",),
+    ).fetchone()
+    assert (row1["call_id"], row1["exit_code"], row1["is_error"]) == ("1_0", None, 0)
+    orig_id = row1["id"]
+
+    step_rows.extend(
+        [
+            {
+                "step_index": 2,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:00:06Z",
+                "content": f"Tool is running as a background task with task id: {task_id}",
+            },
+            {
+                "step_index": 3,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-04-01T10:00:30Z",
+                "content": (
+                    f'[Message] content=Task id "{task_id}" finished with result:\n'
+                    "Duration: 24s\nCommand exited with code 0."
+                ),
+            },
+        ]
+    )
+    _write_jsonl(transcript, step_rows)
+    a2 = analyze_transcript(transcript, cid="cid-bg")
+    sync_to_sqlite("cid-bg", "Claude Sonnet 4.6", a2, db_path=db_path, sync_children=False)
+    row2 = conn.execute(
+        "SELECT id, call_id, exit_code, is_error FROM tool_executions WHERE conversation_id = ?",
+        ("cid-bg",),
+    ).fetchone()
+    wm = conn.execute(
+        "SELECT verify_cmds, verify_passes, verify_fails, first_verify_passed FROM workflow_metrics WHERE conversation_id = ?",
+        ("cid-bg",),
+    ).fetchone()
+    conn.close()
+
+    assert row2["id"] == orig_id
+    assert (row2["call_id"], row2["exit_code"], row2["is_error"]) == ("1_0", 0, 0)
+    assert tuple(wm) == (1, 1, 0, 1)
+
+
+def test_workflow_metrics_root_and_fork_exclude_brain_and_inherited(
+    tmp_path: Path, monkeypatch
+):
+    """workflow_metrics ignores brain edits for first_repo_edit_step and excludes inherited steps."""
+    from context_monitor.fork import ForkInfo
+
+    transcript = _write_jsonl(
+        tmp_path / "transcript.jsonl",
+        [
+            # Inherited steps (step_index <= 1)
+            {
+                "step_index": 0,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T10:00:00Z",
+                "content": "",
+                "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": "/repo/inherited.py", "Target": "a", "Replacement": "b"}},
+                    {"name": "run_command", "args": {"CommandLine": "pytest tests/inherited.py"}},
+                ],
+            },
+            {
+                "step_index": 1,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:00:02Z",
+                "content": "Command exited with code 1.",
+            },
+            # Own steps start at step_index 2
+            {
+                "step_index": 2,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-04-01T10:01:00Z",
+                "content": "<USER_REQUEST>Plan and fix</USER_REQUEST>",
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T10:01:10Z",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "name": "write_file",
+                        "args": {
+                            "Path": "/Users/dev/.gemini/antigravity/brain/cid-fork/implementation_plan.md",
+                            "Content": "# Plan",
+                        },
+                    },
+                    {"name": "read_board", "args": {}},
+                ],
+            },
+            {
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T10:01:20Z",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "name": "edit_file",
+                        "args": {"Path": "/repo/src/app.py", "Target": "x", "Replacement": "y"},
+                    }
+                ],
+            },
+            {
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T10:01:30Z",
+                "content": "",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                ],
+            },
+            {
+                "step_index": 6,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:01:35Z",
+                "content": "Command exited with code 0.",
+            },
+            {
+                "step_index": 7,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-04-01T10:02:00Z",
+                "content": "<USER_REQUEST>Still getting the forbidden error</USER_REQUEST>",
+            },
+            {
+                "step_index": 8,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-04-01T10:02:10Z",
+                "content": "<USER_REQUEST>Instead of that, undo it</USER_REQUEST>",
+            },
+            {
+                "step_index": 9,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-04-01T10:02:20Z",
+                "content": "<USER_REQUEST>/code-review</USER_REQUEST>",
+            },
+            {
+                "step_index": 10,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-04-01T10:02:30Z",
+                "content": "<USER_REQUEST>Looks good, ship it</USER_REQUEST>",
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        "scripts.ingest.extract_native_fork_info",
+        lambda cid, conversations_dir=None: ForkInfo(
+            forked_from_id="parent-0", fork_step_index=1
+        ),
+    )
+    analysis = analyze_transcript(transcript, cid="cid-fork")
+    wm = analysis["workflow_metrics"]
+    assert wm["first_repo_edit_step"] == 4
+    assert wm["has_plan_artifact"] == 1
+    assert wm["swarm_tool_calls"] == 1
+    assert wm["post_edit_user_turns"] == 4
+    assert wm["post_edit_defects"] == 1
+    assert wm["post_edit_reworks"] == 1
+    assert wm["post_edit_gates"] == 1
+    assert wm["post_edit_approvals"] == 1
+    assert wm["verify_cmds"] == 1
+    assert wm["verify_passes"] == 1
+    assert wm["verify_fails"] == 0
+    assert wm["first_verify_passed"] == 1
+    assert wm["pre_edit_pairing_seconds"] > 0
+    assert wm["post_edit_pairing_seconds"] > 0
+    assert round(wm["pre_edit_pairing_seconds"] + wm["post_edit_pairing_seconds"], 2) == analysis["active_pairing_seconds"]
+    assert round(wm["pre_edit_agent_seconds"] + wm["post_edit_agent_seconds"], 2) == analysis["active_agent_seconds"]
+
+
+def test_goldfish_subagent_finalizes_verdict_and_zeroes_pairing_after_lineage(
+    tmp_path: Path,
+):
+    """Existing stub lineage (parent_id + subagent_type) finalizes Goldfish verdict & zeroes pairing."""
+    db_path = tmp_path / "analytics.db"
+    conn = get_db_connection(db_path)
+    init_db(conn)
+    conn.execute(
+        """
+        INSERT INTO conversations (id, title, root_id, depth, total_steps)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        ("root-1", "Root session", "root-1", 0, 1),
+    )
+    conn.execute(
+        """
+        INSERT INTO conversations (id, title, parent_id, root_id, depth, subagent_type, total_steps)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "gf-child-1",
+            "Reality check",
+            "root-1",
+            "root-1",
+            1,
+            "codebase-reality-goldfish",
+            0,
+        ),
+    )
+    conn.commit()
+
+    transcript = _write_jsonl(
+        tmp_path / "transcript.jsonl",
+        [
+            {
+                "step_index": 0,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-04-01T10:00:00Z",
+                "content": "<USER_REQUEST>Audit plan</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T10:00:10Z",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "name": "send_message",
+                        "args": {
+                            "Recipient": "root-1",
+                            "Message": (
+                                "## Findings\n"
+                                "- **[Blocker]** Missing migration column\n"
+                                "- **[Major]** Unindexed query\n"
+                                "- [Minor] Typo in label"
+                            ),
+                        },
+                    }
+                ],
+            },
+        ],
+    )
+    analysis = analyze_transcript(transcript, cid="gf-child-1")
+    assert analysis.get("subagent_type") is None
+    assert analysis["workflow_metrics"]["goldfish_verdict"] is None
+
+    sync_to_sqlite("gf-child-1", "Claude Sonnet 4.6", analysis, db_path=db_path, sync_children=False)
+    wm = conn.execute(
+        """
+        SELECT pre_edit_pairing_seconds, post_edit_pairing_seconds,
+               goldfish_verdict, goldfish_blockers, goldfish_majors, goldfish_minors
+        FROM workflow_metrics WHERE conversation_id = ?
+        """,
+        ("gf-child-1",),
+    ).fetchone()
+    conn.close()
+
+    assert wm["pre_edit_pairing_seconds"] == 0.0
+    assert wm["post_edit_pairing_seconds"] == 0.0
+    assert wm["goldfish_verdict"] == "blocked"
+    assert wm["goldfish_blockers"] == 1
+    assert wm["goldfish_majors"] == 1
+    assert wm["goldfish_minors"] == 1
+
+
+
 
 
 
