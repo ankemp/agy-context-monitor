@@ -41,6 +41,7 @@ __all__ = [
     "get_quota_reset_events",
     "get_latest_quota_reset",
     "has_column",
+    "has_table",
     "non_inherited_sql",
     "query_saved_action_counts",
     "refresh_conversation_rollups",
@@ -130,7 +131,48 @@ CREATE TABLE IF NOT EXISTS tool_executions (
     exit_code INTEGER,
     is_error INTEGER DEFAULT 0,
     is_inherited INTEGER DEFAULT 0,
+    call_id TEXT,
+    is_verify_cmd INTEGER DEFAULT 0,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS workflow_metrics (
+    conversation_id TEXT PRIMARY KEY,
+    first_repo_edit_step INTEGER,
+    pre_edit_pairing_seconds REAL DEFAULT 0.0,
+    post_edit_pairing_seconds REAL DEFAULT 0.0,
+    pre_edit_agent_seconds REAL DEFAULT 0.0,
+    post_edit_agent_seconds REAL DEFAULT 0.0,
+    has_plan_artifact INTEGER DEFAULT 0,
+    swarm_tool_calls INTEGER DEFAULT 0,
+    post_edit_user_turns INTEGER DEFAULT 0,
+    post_edit_approvals INTEGER DEFAULT 0,
+    post_edit_defects INTEGER DEFAULT 0,
+    post_edit_reworks INTEGER DEFAULT 0,
+    post_edit_gates INTEGER DEFAULT 0,
+    goldfish_verdict TEXT,
+    goldfish_blockers INTEGER DEFAULT 0,
+    goldfish_majors INTEGER DEFAULT 0,
+    goldfish_minors INTEGER DEFAULT 0,
+    verify_cmds INTEGER DEFAULT 0,
+    verify_passes INTEGER DEFAULT 0,
+    verify_fails INTEGER DEFAULT 0,
+    first_verify_passed INTEGER,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS git_session_correlations (
+    root_id TEXT PRIMARY KEY,
+    project TEXT,
+    repo_root TEXT,
+    matched_commits INTEGER DEFAULT 0,
+    net_lines_added INTEGER DEFAULT 0,
+    net_lines_deleted INTEGER DEFAULT 0,
+    revert_commits_48h INTEGER DEFAULT 0,
+    followup_fix_commits_48h INTEGER DEFAULT 0,
+    lines_authored_7d INTEGER DEFAULT 0,
+    lines_survived_7d INTEGER DEFAULT 0,
+    computed_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS transcript_blocks (
@@ -222,6 +264,10 @@ CREATE INDEX IF NOT EXISTS idx_tool_exec_path ON tool_executions(target_path);
 CREATE INDEX IF NOT EXISTS idx_tool_exec_name_cov ON tool_executions(tool_name, conversation_id, mcp_server, is_inherited);
 CREATE INDEX IF NOT EXISTS idx_tool_exec_path_cov ON tool_executions(target_path, conversation_id, tool_name, is_inherited) WHERE target_path IS NOT NULL AND target_path != '';
 CREATE INDEX IF NOT EXISTS idx_tool_exec_mcp_cov ON tool_executions(mcp_server, mcp_tool, conversation_id, is_error, is_inherited) WHERE mcp_server IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tool_exec_conv_call ON tool_executions(conversation_id, call_id) WHERE call_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tool_exec_verify_cov ON tool_executions(is_verify_cmd, exit_code, is_error, is_inherited, conversation_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_metrics_verdict ON workflow_metrics(goldfish_verdict) WHERE goldfish_verdict IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_git_corr_project ON git_session_correlations(project);
 CREATE INDEX IF NOT EXISTS idx_blocks_conv_hash ON transcript_blocks(conversation_id, block_hash);
 CREATE INDEX IF NOT EXISTS idx_blocks_conv_step ON transcript_blocks(conversation_id, step_index);
 CREATE INDEX IF NOT EXISTS idx_blocks_tools ON transcript_blocks(block_type) WHERE block_type = 'tools';
@@ -304,8 +350,29 @@ def init_db(db_or_conn: Path | str | sqlite3.Connection | None = None):
             _init_db_conn(conn)
 
 
-_INSPECTABLE_TABLES = frozenset({"conversations", "steps", "tool_executions"})
+_INSPECTABLE_TABLES = frozenset(
+    {
+        "conversations",
+        "steps",
+        "tool_executions",
+        "workflow_metrics",
+        "git_session_correlations",
+    }
+)
 _VALID_SQL_ALIASES = frozenset({"", "s", "t", "te", "steps", "tool_executions"})
+
+
+def has_table(conn_or_cur: sqlite3.Connection | sqlite3.Cursor, table: str) -> bool:
+    """Returns True if the given whitelisted table exists in sqlite_master; False otherwise."""
+    if table not in _INSPECTABLE_TABLES:
+        raise ValueError(f"Unsupported table for existence inspection: {table!r}")
+    try:
+        row = conn_or_cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    return row is not None
 
 
 def has_column(
@@ -336,34 +403,40 @@ def non_inherited_sql(
 
 
 def query_saved_action_counts(
-    cur: sqlite3.Cursor, project: str | None = None
+    cur: sqlite3.Cursor,
+    project: str | None = None,
+    since_iso: str | None = None,
 ) -> tuple[int, int, int, int]:
     """Return (total_views, reads_cnt, cmds_cnt, edits_cnt) excluding inherited rows."""
     te_non_inh = non_inherited_sql(cur, "tool_executions")
     placeholders = ",".join("?" for _ in SAVED_TIME_TOOLS)
-    if not project:
-        where_tool = te_non_inh
-        params: tuple[str, ...] = ()
-    elif project == "(unassigned)":
+    sub_clauses: list[str] = []
+    params_list: list[str] = []
+
+    if project == "(unassigned)":
+        sub_clauses.append("(project IS NULL OR project = '')")
+    elif project:
+        sub_clauses.append("project = ?")
+        params_list.append(project)
+
+    if since_iso:
+        sub_clauses.append("COALESCE(NULLIF(created_at, ''), updated_at) >= ?")
+        params_list.append(since_iso)
+
+    if sub_clauses:
         where_tool = (
             " AND conversation_id IN "
-            "(SELECT id FROM conversations WHERE project IS NULL OR project = '')"
+            f"(SELECT id FROM conversations WHERE {' AND '.join(sub_clauses)})"
             f"{te_non_inh}"
         )
-        params = ()
     else:
-        where_tool = (
-            " AND conversation_id IN "
-            "(SELECT id FROM conversations WHERE project = ?)"
-            f"{te_non_inh}"
-        )
-        params = (project,)
+        where_tool = te_non_inh
 
     rows = cur.execute(
         f"SELECT tool_name, COUNT(*) FROM tool_executions "
         f"WHERE tool_name IN ({placeholders}){where_tool} "
         f"GROUP BY tool_name",
-        SAVED_TIME_TOOLS + params,
+        SAVED_TIME_TOOLS + tuple(params_list),
     ).fetchall()
     counts = {row[0]: int(row[1]) for row in rows}
     total_views = sum(counts.get(t, 0) for t in FILE_VIEW_TOOLS)
@@ -453,6 +526,8 @@ def _init_db_conn(conn: sqlite3.Connection) -> None:
         ("mcp_server", "TEXT"),
         ("mcp_tool", "TEXT"),
         ("is_inherited", "INTEGER DEFAULT 0"),
+        ("call_id", "TEXT"),
+        ("is_verify_cmd", "INTEGER DEFAULT 0"),
     ]
     _add_missing_columns(conn, cur, "tool_executions", tool_new_cols)
 

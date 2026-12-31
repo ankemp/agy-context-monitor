@@ -847,3 +847,74 @@ def test_init_db_v4_migration_runs_in_single_commit(tmp_path, monkeypatch):
     assert conn.execute("SELECT project FROM conversations WHERE id = 'c2'").fetchone()["project"] == "ledger"
 
     conn.close()
+
+
+def test_project_registry_populates_git_folders_preserving_case_and_excluding_non_git(
+    tmp_path,
+):
+    import json
+
+    pdir = tmp_path / "projects"
+    pdir.mkdir()
+    (pdir / "dps.json").write_text(
+        json.dumps(
+            {
+                "id": "p-dps",
+                "name": "DPS",
+                "projectResources": {
+                    "resources": [
+                        {
+                            "gitFolder": {
+                                "folderUri": "file:///Users/akemp/Workspace/Cortex-UI"
+                            }
+                        },
+                        {
+                            "folder": {
+                                "folderUri": "file:///Users/akemp/Workspace/NonGitDocs"
+                            }
+                        },
+                        {
+                            "folderUri": "file:///Users/akemp/Workspace/PlainFolder"
+                        },
+                        {
+                            "gitFolder": {
+                                "folderUri": "file:///Users/akemp/Workspace/Cortex-UI/"
+                            }
+                        },
+                    ]
+                },
+                "environments": {
+                    "environments": [
+                        {
+                            "id": "e1",
+                            "resources": {
+                                "resources": [
+                                    {
+                                        "gitFolder": {
+                                            "folderUri": "file:///Users/akemp/Workspace/Cortex-API"
+                                        }
+                                    },
+                                    {
+                                        "folderUri": "file:///Users/akemp/Workspace/EnvNonGit"
+                                    },
+                                ]
+                            },
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reg = load_project_registry(pdir)
+    assert reg.git_folders == {
+        "DPS": (
+            "/Users/akemp/Workspace/Cortex-UI",
+            "/Users/akemp/Workspace/Cortex-API",
+        )
+    }
+    # Lowercased path_map still indexes non-git folders for project attribution
+    assert reg.match_path("/Users/akemp/Workspace/NonGitDocs/readme.md") == "DPS"
+    assert reg.match_path("/Users/akemp/Workspace/EnvNonGit/notes.txt") == "DPS"
+

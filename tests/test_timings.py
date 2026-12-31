@@ -396,3 +396,46 @@ def test_compute_session_timings_edge_cases():
     assert dur == 15.0
     assert agent == 15.0
     assert pairing == 35.0
+
+
+def test_compute_edit_phase_timings_partition_invariant():
+    from context_monitor import timings
+
+    assert "compute_edit_phase_timings" in timings.__all__
+
+    steps = [
+        {"step_index": 0, "timestamp": "2026-10-20T10:00:00Z", "type": "USER_INPUT", "characters": 100},  # 35s pairing
+        {"step_index": 1, "timestamp": "2026-10-20T10:00:10Z", "type": "PLANNER_RESPONSE"},  # 10s agent
+        {"step_index": 2, "timestamp": "2026-10-20T10:01:10Z", "type": "USER_INPUT", "characters": 50},  # 60s pairing
+        {"step_index": 3, "timestamp": "2026-10-20T10:01:30Z", "type": "PLANNER_RESPONSE"},  # 20s agent (first edit step)
+        {"step_index": 4, "timestamp": "2026-10-20T10:02:00Z", "type": "USER_INPUT", "characters": 25},  # 30s pairing
+        {"step_index": 5, "timestamp": "2026-10-20T10:02:15Z", "type": "PLANNER_RESPONSE"},  # 15s agent
+    ]
+    _, total_agent, total_pair = compute_session_timings(steps, is_subagent=False)
+
+    # first_repo_edit_step = None -> all in pre_edit
+    pre_p, post_p, pre_a, post_a = timings.compute_edit_phase_timings(steps, None)
+    assert (pre_p, post_p, pre_a, post_a) == (total_pair, 0.0, total_agent, 0.0)
+
+    # first_repo_edit_step = 0 -> all in post_edit
+    pre_p, post_p, pre_a, post_a = timings.compute_edit_phase_timings(steps, 0)
+    assert (pre_p, post_p, pre_a, post_a) == (0.0, total_pair, 0.0, total_agent)
+
+    # first_repo_edit_step = 3 -> step 3 itself is counted in post_edit_*
+    pre_p, post_p, pre_a, post_a = timings.compute_edit_phase_timings(steps, 3)
+    assert pre_p == 95.0
+    assert post_p == 30.0
+    assert pre_a == 10.0
+    assert post_a == 35.0
+    assert round(pre_p + post_p, 2) == total_pair
+    assert round(pre_a + post_a, 2) == total_agent
+
+    # is_subagent=True zeroes both pre_edit_pairing and post_edit_pairing
+    pre_p, post_p, pre_a, post_a = timings.compute_edit_phase_timings(
+        steps, 3, is_subagent=True
+    )
+    assert pre_p == 0.0
+    assert post_p == 0.0
+    assert pre_a == 10.0
+    assert post_a == 35.0
+

@@ -112,6 +112,7 @@ class ProjectRegistry:
     path_map: dict[str, str]
     folder_name_map: dict[str, str]
     rel_path_map: dict[str, str]
+    git_folders: dict[str, tuple[str, ...]] = field(default_factory=dict)
     _sorted_path_items: tuple[tuple[str, str], ...] = field(
         init=False, repr=False, compare=False
     )
@@ -250,6 +251,46 @@ def _extract_resource_uris(data: dict[str, Any]) -> tuple[list[str], list[str]]:
     return resource_uris, env_uris
 
 
+def _extract_git_folder_uris(data: dict[str, Any]) -> list[str]:
+    """Extracts folderUri strings strictly from gitFolder entries in project/env resources."""
+    git_uris: list[str] = []
+
+    pr = data.get("projectResources")
+    if isinstance(pr, dict):
+        resources = pr.get("resources")
+        if isinstance(resources, list):
+            for res in resources:
+                if not isinstance(res, dict):
+                    continue
+                gf = res.get("gitFolder")
+                if isinstance(gf, dict):
+                    uri = gf.get("folderUri")
+                    if isinstance(uri, str) and uri.strip():
+                        git_uris.append(uri.strip())
+
+    envs = data.get("environments")
+    if isinstance(envs, dict):
+        env_list = envs.get("environments")
+        if isinstance(env_list, list):
+            for env in env_list:
+                if not isinstance(env, dict):
+                    continue
+                res_obj = env.get("resources")
+                if isinstance(res_obj, dict):
+                    res_list = res_obj.get("resources")
+                    if isinstance(res_list, list):
+                        for res in res_list:
+                            if not isinstance(res, dict):
+                                continue
+                            gf = res.get("gitFolder")
+                            if isinstance(gf, dict):
+                                uri = gf.get("folderUri")
+                                if isinstance(uri, str) and uri.strip():
+                                    git_uris.append(uri.strip())
+
+    return git_uris
+
+
 def load_project_registry(projects_dir: Path | str | None = None) -> ProjectRegistry:
     """Loads and caches the configured project allowlist from ~/.gemini/config/projects.
 
@@ -298,6 +339,7 @@ def load_project_registry(projects_dir: Path | str | None = None) -> ProjectRegi
     path_map: dict[str, str] = {}
     folder_name_map: dict[str, str] = {}
     rel_path_map: dict[str, str] = {}
+    git_folders_acc: dict[str, list[str]] = {}
     ambiguous_folders: set[str] = set()
 
     for entry, _, _ in entries:
@@ -360,6 +402,14 @@ def load_project_registry(projects_dir: Path | str | None = None) -> ProjectRegi
             if norm_path:
                 path_map[norm_path.lower()] = canonical
 
+        for uri in _extract_git_folder_uris(data):
+            norm_path = _normalize_fs_path(uri)
+            if not norm_path:
+                continue
+            bucket = git_folders_acc.setdefault(canonical, [])
+            if norm_path not in bucket:
+                bucket.append(norm_path)
+
     reg = ProjectRegistry(
         active=True,
         projects=tuple(sorted(canonical_names, key=lambda s: (s.lower(), s))),
@@ -367,6 +417,7 @@ def load_project_registry(projects_dir: Path | str | None = None) -> ProjectRegi
         path_map=path_map,
         folder_name_map=folder_name_map,
         rel_path_map=rel_path_map,
+        git_folders={k: tuple(v) for k, v in git_folders_acc.items()},
     )
 
     with _REGISTRY_CACHE_LOCK:

@@ -686,6 +686,177 @@ def test_ensure_rollups_synced_repairs_partial_hourly_model_rollups(tmp_path):
         assert old_cost == pytest.approx(400.0, abs=1e-6)
 
 
+def test_workflow_roi_schema_created_on_fresh_and_legacy_db(tmp_path):
+    from context_monitor.db import has_table
+
+    # 1. Fresh DB
+    fresh_db = tmp_path / "fresh_roi.db"
+    init_db(fresh_db)
+    with get_db_connection(fresh_db) as conn:
+        assert has_table(conn, "workflow_metrics")
+        assert has_table(conn, "git_session_correlations")
+        assert has_table(conn, "tool_executions")
+
+        wf_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(workflow_metrics)").fetchall()
+        }
+        assert {
+            "conversation_id",
+            "first_repo_edit_step",
+            "pre_edit_pairing_seconds",
+            "post_edit_pairing_seconds",
+            "pre_edit_agent_seconds",
+            "post_edit_agent_seconds",
+            "has_plan_artifact",
+            "swarm_tool_calls",
+            "post_edit_user_turns",
+            "post_edit_approvals",
+            "post_edit_defects",
+            "post_edit_reworks",
+            "post_edit_gates",
+            "goldfish_verdict",
+            "goldfish_blockers",
+            "goldfish_majors",
+            "goldfish_minors",
+            "verify_cmds",
+            "verify_passes",
+            "verify_fails",
+            "first_verify_passed",
+        }.issubset(wf_cols)
+
+        git_cols = {
+            r[1]
+            for r in conn.execute(
+                "PRAGMA table_info(git_session_correlations)"
+            ).fetchall()
+        }
+        assert {
+            "root_id",
+            "project",
+            "repo_root",
+            "matched_commits",
+            "net_lines_added",
+            "net_lines_deleted",
+            "revert_commits_48h",
+            "followup_fix_commits_48h",
+            "lines_authored_7d",
+            "lines_survived_7d",
+            "computed_at",
+        }.issubset(git_cols)
+
+        te_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(tool_executions)").fetchall()
+        }
+        assert {"call_id", "is_verify_cmd"}.issubset(te_cols)
+
+        indexes = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+        assert {
+            "idx_tool_exec_conv_call",
+            "idx_tool_exec_verify_cov",
+            "idx_workflow_metrics_verdict",
+            "idx_git_corr_project",
+        }.issubset(indexes)
+
+    # 2. Legacy DB missing new tables and tool_executions columns
+    legacy_db = tmp_path / "legacy_roi.db"
+    lconn = sqlite3.connect(legacy_db)
+    lconn.executescript("""
+        CREATE TABLE conversations (id TEXT PRIMARY KEY, model_name TEXT);
+        CREATE TABLE tool_executions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL,
+            step_index INTEGER NOT NULL,
+            tool_name TEXT NOT NULL,
+            exit_code INTEGER,
+            is_error INTEGER DEFAULT 0
+        );
+    """)
+    lconn.commit()
+    lconn.close()
+
+    init_db(legacy_db)
+    with get_db_connection(legacy_db) as conn:
+        assert has_table(conn, "workflow_metrics")
+        assert has_table(conn, "git_session_correlations")
+        te_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(tool_executions)").fetchall()
+        }
+        assert {"call_id", "is_verify_cmd"}.issubset(te_cols)
+
+
+def test_has_table_whitelist_and_missing_table():
+    from context_monitor.db import has_table
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        assert has_table(conn, "workflow_metrics") is False
+        assert has_table(conn, "git_session_correlations") is False
+        with pytest.raises(ValueError, match="Unsupported table"):
+            has_table(conn, "sqlite_master; DROP TABLE conversations; --")
+        with pytest.raises(ValueError, match="Unsupported table"):
+            has_table(conn, "unknown_table")
+        init_db(conn)
+        assert has_table(conn, "workflow_metrics") is True
+        assert has_table(conn, "git_session_correlations") is True
+    finally:
+        conn.close()
+
+
+def test_query_saved_action_counts_since_iso_and_sql_injection():
+    from context_monitor.db import query_saved_action_counts
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        init_db(conn)
+        conn.executemany(
+            "INSERT INTO conversations (id, project, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            [
+                ("c-old", "alpha", "2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z"),
+                ("c-new-empty-created", "alpha", "", "2026-11-15T00:00:00Z"),
+                ("c-other", "beta", "2026-11-20T00:00:00Z", "2026-11-20T00:00:00Z"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO tool_executions (conversation_id, step_index, tool_name, is_inherited) VALUES (?, ?, ?, ?)",
+            [
+                ("c-old", 1, "read_file", 0),
+                ("c-old", 2, "run_command", 0),
+                ("c-new-empty-created", 1, "read_file", 0),
+                ("c-new-empty-created", 2, "edit_file", 0),
+                ("c-new-empty-created", 3, "read_file", 1),  # inherited excluded
+                ("c-other", 1, "run_command", 0),
+            ],
+        )
+        conn.commit()
+        cur = conn.cursor()
+
+        # All-time across all projects: (views, reads, cmds, edits)
+        assert query_saved_action_counts(cur) == (2, 2, 2, 1)
+        # Filtered by since_iso using COALESCE(NULLIF(created_at, ''), updated_at)
+        assert query_saved_action_counts(cur, since_iso="2026-11-01T00:00:00Z") == (
+            1,
+            1,
+            1,
+            1,
+        )
+        # Filtered by both project and since_iso
+        assert query_saved_action_counts(
+            cur, project="alpha", since_iso="2026-11-01T00:00:00Z"
+        ) == (1, 1, 0, 1)
+        # SQL injection payloads are safely parameterized
+        assert query_saved_action_counts(
+            cur, project="' OR '1'='1", since_iso="2000-01-01' OR '1'='1"
+        ) == (0, 0, 0, 0)
+    finally:
+        conn.close()
+
+
+
 
 
 
