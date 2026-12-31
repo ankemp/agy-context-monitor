@@ -14,6 +14,7 @@ import re
 import sqlite3
 from typing import Any
 
+from context_monitor.db import has_table
 from context_monitor.pricing import DEFAULT_MODEL, resolve_subagent_model
 from context_monitor.project import resolve_project_name
 
@@ -1111,10 +1112,12 @@ def upsert_dispatched_subagent_stubs(
         )
 
     # 2. Upsert valid dispatched subagents
+    linked_child_ids: list[str] = []
     for child in dispatched_subagents:
         ch_id = child.get("id")
         if not ch_id or not is_valid_subagent_id(ch_id):
             continue
+        linked_child_ids.append(ch_id)
 
         ch_role = child.get("role") or "Autonomous Worker"
         ch_type = child.get("type") or "self"
@@ -1190,4 +1193,16 @@ def upsert_dispatched_subagent_stubs(
                 ch_model,
                 ch_model,
             ),
+        )
+
+    if linked_child_ids and has_table(conn, "workflow_metrics"):
+        conn.executemany(
+            """
+            UPDATE workflow_metrics
+            SET pre_edit_pairing_seconds = 0.0,
+                post_edit_pairing_seconds = 0.0
+            WHERE conversation_id = ?
+              AND (pre_edit_pairing_seconds != 0.0 OR post_edit_pairing_seconds != 0.0)
+            """,
+            [(ch_id,) for ch_id in linked_child_ids],
         )

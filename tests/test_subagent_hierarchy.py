@@ -1942,7 +1942,6 @@ class TestSubagentHierarchy(unittest.TestCase):
             extract_invoked_subagent_ids,
             parse_manage_subagents_output,
         )
-        from context_monitor.pricing import recompute_step_costs
 
         # 1. Dispatch output filtering
         self.assertFalse(
@@ -2837,6 +2836,103 @@ def test_subagent_metadata_eager_lazy_parity_edge_cases(tmp_path):
         assert "gemini" in idx
         assert "claude sonnet 4" in idx.split("\n")
         assert "|" not in idx
+    finally:
+        conn.close()
+
+
+def test_upsert_dispatched_subagent_stubs_zeroes_workflow_metrics_pairing(tmp_path):
+    """Linking an already-synced child zeroes both workflow_metrics pairing columns."""
+    from context_monitor.subagent import upsert_dispatched_subagent_stubs
+
+    db_file = tmp_path / "test_stub_zeroing.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    try:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, models_used, total_steps, active_pairing_seconds
+            ) VALUES
+            ('parent-race-1', 'Parent Session', 'proj', 'Gemini Pro', 'Gemini Pro', 5, 60.0),
+            ('child-race-1', 'Child Session', 'proj', 'Gemini Pro', 'Gemini Pro', 5, 120.0)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO workflow_metrics (
+                conversation_id, pre_edit_pairing_seconds, post_edit_pairing_seconds
+            ) VALUES ('child-race-1', 45.0, 75.0)
+            """
+        )
+        conn.commit()
+
+        upsert_dispatched_subagent_stubs(
+            conn,
+            parent_id="parent-race-1",
+            root_id="parent-race-1",
+            parent_depth=0,
+            parent_title="Parent Session",
+            parent_project="proj",
+            parent_model="Gemini Pro",
+            dispatched_subagents=[
+                {"id": "child-race-1", "role": "Worker", "type": "self", "step_index": 2}
+            ],
+        )
+        conn.commit()
+
+        conv_row = conn.execute(
+            "SELECT active_pairing_seconds FROM conversations WHERE id = 'child-race-1'"
+        ).fetchone()
+        assert conv_row["active_pairing_seconds"] == 0.0
+
+        wm_row = conn.execute(
+            "SELECT pre_edit_pairing_seconds, post_edit_pairing_seconds FROM workflow_metrics WHERE conversation_id = 'child-race-1'"
+        ).fetchone()
+        assert wm_row["pre_edit_pairing_seconds"] == 0.0
+        assert wm_row["post_edit_pairing_seconds"] == 0.0
+    finally:
+        conn.close()
+
+
+def test_upsert_dispatched_subagent_stubs_without_workflow_metrics_table(tmp_path):
+    """Pre-migration DB without workflow_metrics table succeeds without OperationalError."""
+    from context_monitor.subagent import upsert_dispatched_subagent_stubs
+
+    db_file = tmp_path / "test_stub_no_wm.db"
+    init_db(db_file)
+    conn = get_db_connection(db_file)
+    try:
+        conn.execute("DROP TABLE workflow_metrics")
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, models_used, total_steps, active_pairing_seconds
+            ) VALUES
+            ('parent-legacy-1', 'Parent Session', 'proj', 'Gemini Pro', 'Gemini Pro', 5, 60.0),
+            ('child-legacy-1', 'Child Session', 'proj', 'Gemini Pro', 'Gemini Pro', 5, 120.0)
+            """
+        )
+        conn.commit()
+
+        upsert_dispatched_subagent_stubs(
+            conn,
+            parent_id="parent-legacy-1",
+            root_id="parent-legacy-1",
+            parent_depth=0,
+            parent_title="Parent Session",
+            parent_project="proj",
+            parent_model="Gemini Pro",
+            dispatched_subagents=[
+                {"id": "child-legacy-1", "role": "Worker", "type": "self", "step_index": 2}
+            ],
+        )
+        conn.commit()
+
+        conv_row = conn.execute(
+            "SELECT active_pairing_seconds, parent_id FROM conversations WHERE id = 'child-legacy-1'"
+        ).fetchone()
+        assert conv_row["active_pairing_seconds"] == 0.0
+        assert conv_row["parent_id"] == "parent-legacy-1"
     finally:
         conn.close()
 

@@ -16,7 +16,7 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Mapping, NamedTuple
 
 from context_monitor.tools import (
     COMMAND_ACTION_TOOLS,
@@ -31,11 +31,14 @@ __all__ = [
     "TABLES_SQL",
     "INDEXES_SQL",
     "VALID_QUOTA_RESET_EVENT_TYPES",
+    "WORKFLOW_METRICS_UPSERT_SQL",
     "RollupStats",
+    "build_workflow_metrics_row",
     "get_db_connection",
     "checkpoint_wal_if_needed",
     "init_db",
     "upsert_quota_state",
+    "upsert_workflow_metrics",
     "get_quota_state",
     "insert_quota_reset_events",
     "get_quota_reset_events",
@@ -402,12 +405,65 @@ def non_inherited_sql(
     return f" AND COALESCE({col}, 0) = 0"
 
 
+WORKFLOW_METRICS_UPSERT_SQL = """
+INSERT OR REPLACE INTO workflow_metrics (
+    conversation_id, first_repo_edit_step,
+    pre_edit_pairing_seconds, post_edit_pairing_seconds,
+    pre_edit_agent_seconds, post_edit_agent_seconds,
+    has_plan_artifact, swarm_tool_calls,
+    post_edit_user_turns, post_edit_approvals,
+    post_edit_defects, post_edit_reworks, post_edit_gates,
+    goldfish_verdict, goldfish_blockers, goldfish_majors, goldfish_minors,
+    verify_cmds, verify_passes, verify_fails, first_verify_passed
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+def build_workflow_metrics_row(
+    cid: str, wm_row: Mapping[str, Any]
+) -> tuple[Any, ...]:
+    """Build the exact 21-column parameter tuple for WORKFLOW_METRICS_UPSERT_SQL."""
+    return (
+        cid,
+        wm_row.get("first_repo_edit_step"),
+        float(wm_row.get("pre_edit_pairing_seconds", 0.0) or 0.0),
+        float(wm_row.get("post_edit_pairing_seconds", 0.0) or 0.0),
+        float(wm_row.get("pre_edit_agent_seconds", 0.0) or 0.0),
+        float(wm_row.get("post_edit_agent_seconds", 0.0) or 0.0),
+        int(wm_row.get("has_plan_artifact", 0) or 0),
+        int(wm_row.get("swarm_tool_calls", 0) or 0),
+        int(wm_row.get("post_edit_user_turns", 0) or 0),
+        int(wm_row.get("post_edit_approvals", 0) or 0),
+        int(wm_row.get("post_edit_defects", 0) or 0),
+        int(wm_row.get("post_edit_reworks", 0) or 0),
+        int(wm_row.get("post_edit_gates", 0) or 0),
+        wm_row.get("goldfish_verdict"),
+        int(wm_row.get("goldfish_blockers", 0) or 0),
+        int(wm_row.get("goldfish_majors", 0) or 0),
+        int(wm_row.get("goldfish_minors", 0) or 0),
+        int(wm_row.get("verify_cmds", 0) or 0),
+        int(wm_row.get("verify_passes", 0) or 0),
+        int(wm_row.get("verify_fails", 0) or 0),
+        wm_row.get("first_verify_passed"),
+    )
+
+
+def upsert_workflow_metrics(
+    conn: sqlite3.Connection, cid: str, wm_row: Mapping[str, Any]
+) -> None:
+    """Upsert a single conversation's workflow_metrics row."""
+    conn.execute(WORKFLOW_METRICS_UPSERT_SQL, build_workflow_metrics_row(cid, wm_row))
+
+
 def query_saved_action_counts(
     cur: sqlite3.Cursor,
     project: str | None = None,
     since_iso: str | None = None,
 ) -> tuple[int, int, int, int]:
     """Return (total_views, reads_cnt, cmds_cnt, edits_cnt) excluding inherited rows."""
+    if project == "all":
+        project = None
     te_non_inh = non_inherited_sql(cur, "tool_executions")
     placeholders = ",".join("?" for _ in SAVED_TIME_TOOLS)
     sub_clauses: list[str] = []

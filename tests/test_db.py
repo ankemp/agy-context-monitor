@@ -852,8 +852,143 @@ def test_query_saved_action_counts_since_iso_and_sql_injection():
         assert query_saved_action_counts(
             cur, project="' OR '1'='1", since_iso="2000-01-01' OR '1'='1"
         ) == (0, 0, 0, 0)
+        # project="all" behaves identically to project=None (with and without since_iso)
+        assert query_saved_action_counts(cur, project="all") == query_saved_action_counts(
+            cur, project=None
+        )
+        assert query_saved_action_counts(
+            cur, project="all", since_iso="2026-11-01T00:00:00Z"
+        ) == query_saved_action_counts(
+            cur, project=None, since_iso="2026-11-01T00:00:00Z"
+        )
     finally:
         conn.close()
+
+
+def test_workflow_metrics_shared_upsert_and_row_builder():
+    import context_monitor.db as db
+    from context_monitor.db import (
+        WORKFLOW_METRICS_UPSERT_SQL,
+        build_workflow_metrics_row,
+        upsert_workflow_metrics,
+    )
+
+    assert "WORKFLOW_METRICS_UPSERT_SQL" in db.__all__
+    assert "build_workflow_metrics_row" in db.__all__
+    assert "upsert_workflow_metrics" in db.__all__
+    assert "INSERT OR REPLACE INTO workflow_metrics" in WORKFLOW_METRICS_UPSERT_SQL
+
+    # Nullable fields preserved as None; float/int fields coerced to 0.0/0 when omitted or None
+    minimal_row = build_workflow_metrics_row(
+        "conv-nulls",
+        {
+            "pre_edit_pairing_seconds": None,
+            "post_edit_agent_seconds": None,
+            "has_plan_artifact": None,
+            "goldfish_verdict": None,
+            "first_verify_passed": None,
+        },
+    )
+    assert len(minimal_row) == 21
+    assert minimal_row == (
+        "conv-nulls",
+        None,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        None,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        None,
+    )
+
+    full_dict = {
+        "first_repo_edit_step": 12,
+        "pre_edit_pairing_seconds": 30.5,
+        "post_edit_pairing_seconds": 45.25,
+        "pre_edit_agent_seconds": 15.0,
+        "post_edit_agent_seconds": 60.75,
+        "has_plan_artifact": 1,
+        "swarm_tool_calls": 3,
+        "post_edit_user_turns": 4,
+        "post_edit_approvals": 2,
+        "post_edit_defects": 1,
+        "post_edit_reworks": 1,
+        "post_edit_gates": 2,
+        "goldfish_verdict": "minor_only",
+        "goldfish_blockers": 0,
+        "goldfish_majors": 0,
+        "goldfish_minors": 2,
+        "verify_cmds": 5,
+        "verify_passes": 4,
+        "verify_fails": 1,
+        "first_verify_passed": 0,
+    }
+    full_row = build_workflow_metrics_row("conv-full", full_dict)
+    assert len(full_row) == 21
+    assert full_row == (
+        "conv-full",
+        12,
+        30.5,
+        45.25,
+        15.0,
+        60.75,
+        1,
+        3,
+        4,
+        2,
+        1,
+        1,
+        2,
+        "minor_only",
+        0,
+        0,
+        2,
+        5,
+        4,
+        1,
+        0,
+    )
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        init_db(conn)
+        conn.row_factory = sqlite3.Row
+        upsert_workflow_metrics(conn, "conv-nulls", {})
+        upsert_workflow_metrics(conn, "conv-full", full_dict)
+        conn.commit()
+
+        r_null = conn.execute(
+            "SELECT * FROM workflow_metrics WHERE conversation_id = ?",
+            ("conv-nulls",),
+        ).fetchone()
+        assert r_null["first_repo_edit_step"] is None
+        assert r_null["goldfish_verdict"] is None
+        assert r_null["first_verify_passed"] is None
+        assert r_null["pre_edit_pairing_seconds"] == 0.0
+        assert r_null["verify_cmds"] == 0
+
+        r_full = conn.execute(
+            "SELECT * FROM workflow_metrics WHERE conversation_id = ?",
+            ("conv-full",),
+        ).fetchone()
+        for col, expected in full_dict.items():
+            assert r_full[col] == expected, f"Mismatch on {col}: {r_full[col]} != {expected}"
+    finally:
+        conn.close()
+
 
 
 
