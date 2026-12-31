@@ -14,6 +14,7 @@ from context_monitor.db import (
     get_quota_reset_events,
     get_quota_state,
     has_column,
+    has_table,
     non_inherited_sql,
     query_saved_action_counts,
 )
@@ -53,6 +54,7 @@ from context_monitor.workflow_roi_queries import (
     query_command_resilience_summary,
     query_session_workflow_enrichment,
     query_workflow_roi_data as query_workflow_roi_data,
+    query_workflow_roi_matrix as query_workflow_roi_matrix,
 )
 
 CHARS_PER_TOKEN = 3.8
@@ -401,8 +403,15 @@ def parse_to_local_dt(iso_str, tz=None):
     if not iso_str:
         return None
     try:
-        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-        target_tz = tz or get_target_tz()
+        text = str(iso_str).strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        target_tz = get_target_tz(tz)
         return dt.astimezone(target_tz)
     except Exception:
         return None
@@ -566,6 +575,8 @@ def _compute_cache_hit_rate(
 
 
 def query_summary_data(conn, tz=None, project=None, *, sync_quota: bool = False):
+    if project == "all":
+        project = None
     cur = conn.cursor()
 
     step_non_inh = non_inherited_sql(cur, "steps")
@@ -1855,65 +1866,84 @@ def query_timeline_data(conn, days=None, tz=None, project=None):
         local_dt = parse_to_local_dt(lr["ts"], target_tz)
         if local_dt is None:
             continue
+        if (
+            is_cycle_mode
+            and has_valid_reset
+            and start_dt_utc is not None
+            and reset_dt_utc is not None
+        ):
+            utc_dt = local_dt.astimezone(timezone.utc)
+            if utc_dt < start_dt_utc or utc_dt >= reset_dt_utc:
+                continue
         d_key = local_dt.strftime("%Y-%m-%d")
         dm = daily_map.get(d_key)
         if dm is not None:
             dm["pairing_seconds"] += max(0.0, float(lr["pairing_s"] or 0.0))
             dm["agent_seconds"] += max(0.0, float(lr["agent_s"] or 0.0))
 
-    te_non_inh = non_inherited_sql(cur, "tool_executions", "te")
-    te_where = [
-        f"te.tool_name IN ({','.join('?' for _ in SAVED_TIME_TOOLS)})",
-        "COALESCE(NULLIF(c.created_at, ''), c.updated_at) IS NOT NULL",
-        "COALESCE(NULLIF(c.created_at, ''), c.updated_at) != ''",
-    ]
-    te_params: list[Any] = list(SAVED_TIME_TOOLS)
-    if is_project_filtered:
-        if project == "(unassigned)":
-            te_where.append("(c.project IS NULL OR c.project = '')")
-        else:
-            te_where.append("c.project = ?")
-            te_params.append(project)
-    if not is_cycle_mode and num_days is not None:
-        try:
-            te_cutoff = (today - timedelta(days=num_days + 1)).isoformat()
+    day_tool_counts: dict[str, dict[str, int]] = {}
+    if has_table(cur, "tool_executions"):
+        te_non_inh = non_inherited_sql(cur, "tool_executions", "te")
+        te_where = [
+            f"te.tool_name IN ({','.join('?' for _ in SAVED_TIME_TOOLS)})",
+            "COALESCE(NULLIF(c.created_at, ''), c.updated_at) IS NOT NULL",
+            "COALESCE(NULLIF(c.created_at, ''), c.updated_at) != ''",
+        ]
+        te_params: list[Any] = list(SAVED_TIME_TOOLS)
+        if is_project_filtered:
+            if project == "(unassigned)":
+                te_where.append("(c.project IS NULL OR c.project = '')")
+            else:
+                te_where.append("c.project = ?")
+                te_params.append(project)
+        if not is_cycle_mode and num_days is not None:
+            try:
+                te_cutoff = (today - timedelta(days=num_days + 1)).isoformat()
+                te_where.append("COALESCE(NULLIF(c.created_at, ''), c.updated_at) >= ?")
+                te_params.append(te_cutoff)
+            except OverflowError:
+                pass
+        elif is_cycle_mode:
+            te_cutoff = (
+                (start_dt_utc - timedelta(days=1)).strftime("%Y-%m-%d")
+                if has_valid_reset and start_dt_utc is not None
+                else (today - timedelta(days=8)).isoformat()
+            )
             te_where.append("COALESCE(NULLIF(c.created_at, ''), c.updated_at) >= ?")
             te_params.append(te_cutoff)
-        except OverflowError:
-            pass
-    elif is_cycle_mode:
-        te_cutoff = (
-            (start_dt_utc - timedelta(days=1)).strftime("%Y-%m-%d")
-            if has_valid_reset and start_dt_utc is not None
-            else (today - timedelta(days=8)).isoformat()
-        )
-        te_where.append("COALESCE(NULLIF(c.created_at, ''), c.updated_at) >= ?")
-        te_params.append(te_cutoff)
 
-    day_tool_counts: dict[str, dict[str, int]] = {}
-    te_rows = cur.execute(
-        f"""
-        SELECT
-            COALESCE(NULLIF(c.created_at, ''), c.updated_at) AS ts,
-            te.tool_name,
-            COUNT(*) AS cnt
-        FROM tool_executions te
-        JOIN conversations c ON c.id = te.conversation_id
-        WHERE {' AND '.join(te_where)}{te_non_inh}
-        GROUP BY ts, te.tool_name
-        """,
-        tuple(te_params),
-    ).fetchall()
-    for tr in te_rows:
-        local_dt = parse_to_local_dt(tr["ts"], target_tz)
-        if local_dt is None:
-            continue
-        d_key = local_dt.strftime("%Y-%m-%d")
-        if d_key not in daily_map:
-            continue
-        bucket = day_tool_counts.setdefault(d_key, {})
-        tname = tr["tool_name"]
-        bucket[tname] = bucket.get(tname, 0) + int(tr["cnt"] or 0)
+        te_rows = cur.execute(
+            f"""
+            SELECT
+                COALESCE(NULLIF(c.created_at, ''), c.updated_at) AS ts,
+                te.tool_name,
+                COUNT(*) AS cnt
+            FROM tool_executions te
+            JOIN conversations c ON c.id = te.conversation_id
+            WHERE {' AND '.join(te_where)}{te_non_inh}
+            GROUP BY ts, te.tool_name
+            """,
+            tuple(te_params),
+        ).fetchall()
+        for tr in te_rows:
+            local_dt = parse_to_local_dt(tr["ts"], target_tz)
+            if local_dt is None:
+                continue
+            if (
+                is_cycle_mode
+                and has_valid_reset
+                and start_dt_utc is not None
+                and reset_dt_utc is not None
+            ):
+                utc_dt = local_dt.astimezone(timezone.utc)
+                if utc_dt < start_dt_utc or utc_dt >= reset_dt_utc:
+                    continue
+            d_key = local_dt.strftime("%Y-%m-%d")
+            if d_key not in daily_map:
+                continue
+            bucket = day_tool_counts.setdefault(d_key, {})
+            tname = tr["tool_name"]
+            bucket[tname] = bucket.get(tname, 0) + int(tr["cnt"] or 0)
     for d_key, counts in day_tool_counts.items():
         reads_c = sum(counts.get(t, 0) for t in READ_ACTION_TOOLS)
         cmds_c = sum(counts.get(t, 0) for t in COMMAND_ACTION_TOOLS)

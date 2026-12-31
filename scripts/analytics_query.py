@@ -1651,9 +1651,8 @@ def print_models(conn):
     print("=" * 75 + "\n")
 
 
-def print_workflow_roi(conn, bucket: str = "medium", days: str | int = 30):
-    days_val = None if str(days).strip().lower() == "all" else int(days)
-    data = query_workflow_roi_data(conn, days=days_val, bucket=bucket)
+def print_workflow_roi(conn, bucket: str = "medium", days: str | int | None = 30):
+    data = query_workflow_roi_data(conn, days=days, bucket=bucket)
     print("\n" + "=" * 75)
     print(
         f" WORKFLOW ROI COHORTS (bucket={data['bucket']}, days={data['days'] or 'all'})"

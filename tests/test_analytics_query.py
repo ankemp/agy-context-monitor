@@ -1598,4 +1598,19 @@ def test_workflow_roi_cli_velocity_and_clean_markdown(
         assert not EMOJI_PATTERN.search(report_text)
 
 
+def test_print_workflow_roi_handles_invalid_and_none_days(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    db_file = tmp_path / "roi_days.db"
+    init_db(db_file)
+    with get_db_connection(db_file) as conn:
+        analytics_query.print_workflow_roi(conn, bucket="medium", days="abc")
+        out_abc = capsys.readouterr().out
+        assert "WORKFLOW ROI COHORTS (bucket=medium, days=30)" in out_abc
+
+        analytics_query.print_workflow_roi(conn, bucket="medium", days=None)
+        out_none = capsys.readouterr().out
+        assert "WORKFLOW ROI COHORTS (bucket=medium, days=all)" in out_none
+
+
 

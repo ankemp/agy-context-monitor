@@ -636,6 +636,17 @@ class DashboardServer(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
+def _json_for_script_tag(obj) -> str:
+    return (
+        json.dumps(obj)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def build_static_bundle(
     conn, target_tz=None, project=None, include_conversations: bool = False
 ) -> dict:
@@ -658,17 +669,9 @@ def build_static_bundle(
         else []
     )
     quota_resets = api_routes.query_quota_resets(conn, target_tz)
-    workflow_roi = {
-        f"{d}:{b}": api_routes.query_workflow_roi_data(
-            conn,
-            tz=target_tz,
-            project=project,
-            days=(None if d == "all" else int(d)),
-            bucket=b,
-        )
-        for d in ("30", "90", "all")
-        for b in ("small", "medium", "large", "zero_edit", "all")
-    }
+    workflow_roi = api_routes.query_workflow_roi_matrix(
+        conn, tz=target_tz, project=project
+    )
     return {
         "summary": summary,
         "timeline": timeline,
@@ -707,7 +710,7 @@ def export_standalone_html(
     embedded_js = f"""
     <script>
       const IS_STATIC_EXPORT = true;
-      const STATIC_DATA = {json.dumps(static_data)};
+      const STATIC_DATA = {_json_for_script_tag(static_data)};
       
       window.fetch = async function(url) {{
         const okJson = (v) => ({{ ok: true, status: 200, json: async () => v }});
@@ -755,8 +758,16 @@ def export_standalone_html(
           const qIdx = noHash.indexOf('?');
           if (qIdx !== -1 && typeof URLSearchParams !== 'undefined') {{
             const params = new URLSearchParams(noHash.slice(qIdx + 1));
-            days = (params.get('days') || '30').toLowerCase();
-            bucket = (params.get('bucket') || 'medium').toLowerCase();
+            const rawDays = params.get('days');
+            if (rawDays !== null) {{
+              const trimmedDays = rawDays.trim().toLowerCase();
+              days = trimmedDays === '' ? 'all' : trimmedDays;
+            }}
+            const rawBucket = params.get('bucket');
+            if (rawBucket !== null) {{
+              const trimmedBucket = rawBucket.trim().toLowerCase();
+              if (trimmedBucket !== '') bucket = trimmedBucket;
+            }}
           }}
           const key = days + ':' + bucket;
           return okJson(wfMap[key] || wfMap['30:medium'] || {{}});

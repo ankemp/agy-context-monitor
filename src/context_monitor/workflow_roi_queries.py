@@ -25,6 +25,7 @@ from context_monitor.workflow_roi import (
 
 __all__ = [
     "query_workflow_roi_data",
+    "query_workflow_roi_matrix",
     "query_command_resilience_summary",
     "query_session_workflow_enrichment",
 ]
@@ -258,16 +259,13 @@ def _empty_cohort_entry(cohort: str) -> dict[str, Any]:
     }
 
 
-def query_workflow_roi_data(
+def _load_workflow_roi_trees(
     conn: sqlite3.Connection,
     tz: str | tzinfo | None = None,
     project: str | None = None,
-    days: int | str | None = 30,
-    bucket: str = "medium",
+    days: int | str | None = None,
 ) -> dict[str, Any]:
-    """Return size-bucketed workflow ROI cohorts, Goldfish summary, and weekly work mix."""
     cur = conn.cursor()
-    eff_bucket = _normalize_bucket(bucket)
     eff_days = _normalize_days(days)
     target_tz = _resolve_tz(tz)
 
@@ -278,7 +276,9 @@ def query_workflow_roi_data(
     )
     has_git_correlations = bool(
         has_git
-        and cur.execute("SELECT 1 FROM git_session_correlations LIMIT 1").fetchone()
+        and cur.execute(
+            "SELECT 1 FROM git_session_correlations WHERE COALESCE(matched_commits, 0) > 0 LIMIT 1"
+        ).fetchone()
     )
 
     conv_rows = cur.execute(
@@ -485,6 +485,30 @@ def query_workflow_roi_data(
                 if r["root_id"] in selected_roots:
                     selected_roots[r["root_id"]]["git"] = r
 
+    return {
+        "now_utc": now_utc,
+        "target_tz": target_tz,
+        "project": project if (project and project != "all") else None,
+        "has_backfilled_metrics": has_backfilled_metrics,
+        "has_git_correlations": has_git_correlations,
+        "selected_roots": selected_roots,
+        "wm_by_conv": wm_by_conv,
+    }
+
+
+def _aggregate_workflow_roi_trees(
+    loaded: dict[str, Any],
+    days: int | str | None = 30,
+    bucket: str = "medium",
+) -> dict[str, Any]:
+    eff_bucket = _normalize_bucket(bucket)
+    eff_days = _normalize_days(days)
+    now_utc: datetime = loaded["now_utc"]
+    cutoff_utc = now_utc - timedelta(days=eff_days) if eff_days is not None else None
+    target_tz: tzinfo = loaded["target_tz"]
+    selected_roots: dict[str, dict[str, Any]] = loaded["selected_roots"]
+    wm_by_conv: dict[str, sqlite3.Row] = loaded["wm_by_conv"]
+
     # Classify cohort, bucket, and accumulate both bucket-filtered cohorts and all-tree summaries
     cohort_buckets: dict[str, list[dict[str, Any]]] = {c: [] for c in WORKFLOW_COHORTS}
 
@@ -507,6 +531,10 @@ def query_workflow_roi_data(
     weekly: dict[str, dict[str, Any]] = {}
 
     for entry in selected_roots.values():
+        if cutoff_utc is not None:
+            if entry["root_dt"] is None or entry["root_dt"] < cutoff_utc:
+                continue
+
         size_bucket = classify_size_bucket(entry["lines"], entry["repo_edits"])
         cohort = classify_workflow_cohort(
             entry["gf_runs"], entry["has_plan_artifact"], entry["swarm_tools"]
@@ -623,7 +651,11 @@ def query_workflow_roi_data(
             else None
         )
 
-        git_items = [x["git"] for x in items if x["git"] is not None]
+        git_items = [
+            x["git"]
+            for x in items
+            if x["git"] is not None and int(x["git"]["matched_commits"] or 0) > 0
+        ]
         git_matched = len(git_items)
         git_authored = sum(int(g["lines_authored_7d"] or 0) for g in git_items)
         git_survived = sum(int(g["lines_survived_7d"] or 0) for g in git_items)
@@ -678,7 +710,7 @@ def query_workflow_roi_data(
             }
         )
 
-    non_aborted_runs = gf_total_runs - aborted_count
+    scored_runs = pass_count + minor_only_count + major_count + blocked_count
     goldfish_summary = {
         "trees": gf_trees,
         "total_runs": gf_total_runs,
@@ -700,8 +732,8 @@ def query_workflow_roi_data(
         "aborted_count": aborted_count,
         "round1_pass_rate": _pct(r1_pass, r1_eligible),
         "catch_rate": (
-            _pct(blocked_count + major_count, non_aborted_runs)
-            if non_aborted_runs > 0
+            _pct(blocked_count + major_count, scored_runs)
+            if scored_runs > 0
             else None
         ),
         "total_blockers": total_blockers,
@@ -734,12 +766,42 @@ def query_workflow_roi_data(
     return {
         "bucket": eff_bucket,
         "days": eff_days,
-        "project": project if (project and project != "all") else None,
-        "has_backfilled_metrics": has_backfilled_metrics,
-        "has_git_correlations": has_git_correlations,
+        "project": loaded["project"],
+        "has_backfilled_metrics": loaded["has_backfilled_metrics"],
+        "has_git_correlations": loaded["has_git_correlations"],
         "cohorts": cohorts_out,
         "goldfish_summary": goldfish_summary,
         "work_mix_weekly": work_mix_weekly,
+    }
+
+
+def query_workflow_roi_data(
+    conn: sqlite3.Connection,
+    tz: str | tzinfo | None = None,
+    project: str | None = None,
+    days: int | str | None = 30,
+    bucket: str = "medium",
+) -> dict[str, Any]:
+    """Return size-bucketed workflow ROI cohorts, Goldfish summary, and weekly work mix."""
+    loaded = _load_workflow_roi_trees(conn, tz=tz, project=project, days=days)
+    return _aggregate_workflow_roi_trees(loaded, days=days, bucket=bucket)
+
+
+def query_workflow_roi_matrix(
+    conn: sqlite3.Connection,
+    tz: str | tzinfo | None = None,
+    project: str | None = None,
+    days_list: tuple[str, ...] = ("30", "90", "all"),
+    buckets: tuple[str, ...] = ("small", "medium", "large", "zero_edit", "all"),
+) -> dict[str, dict[str, Any]]:
+    """Load workflow ROI trees once and return aggregated payloads for all (days, bucket) keys."""
+    norm_days = [_normalize_days(d) for d in days_list]
+    max_days: int | None = None if any(d is None for d in norm_days) else max(norm_days)
+    loaded = _load_workflow_roi_trees(conn, tz=tz, project=project, days=max_days)
+    return {
+        f"{d}:{b}": _aggregate_workflow_roi_trees(loaded, days=d, bucket=b)
+        for d in days_list
+        for b in buckets
     }
 
 
@@ -777,25 +839,27 @@ def query_session_workflow_enrichment(
     wm_by_conv: dict[str, sqlite3.Row] = {}
 
     if has_table(cur, "workflow_metrics") and conv_ids:
-        ph = ",".join("?" for _ in conv_ids)
-        for r in cur.execute(
-            f"SELECT * FROM workflow_metrics WHERE conversation_id IN ({ph})",
-            tuple(conv_ids),
-        ).fetchall():
-            wm_by_conv[r["conversation_id"]] = r
-            if r["has_plan_artifact"]:
-                has_plan_artifact = True
-            swarm_tools += int(r["swarm_tool_calls"] or 0)
-            pre_edit_pairing_s += float(r["pre_edit_pairing_seconds"] or 0.0)
-            post_edit_pairing_s += float(r["post_edit_pairing_seconds"] or 0.0)
-            verify_cmds += int(r["verify_cmds"] or 0)
-            verify_passes += int(r["verify_passes"] or 0)
-            verify_fails += int(r["verify_fails"] or 0)
-            total_turns += int(r["post_edit_user_turns"] or 0)
-            approvals += int(r["post_edit_approvals"] or 0)
-            defects += int(r["post_edit_defects"] or 0)
-            reworks += int(r["post_edit_reworks"] or 0)
-            gates += int(r["post_edit_gates"] or 0)
+        for i in range(0, len(conv_ids), 900):
+            chunk = conv_ids[i : i + 900]
+            ph = ",".join("?" for _ in chunk)
+            for r in cur.execute(
+                f"SELECT * FROM workflow_metrics WHERE conversation_id IN ({ph})",
+                tuple(chunk),
+            ).fetchall():
+                wm_by_conv[r["conversation_id"]] = r
+                if r["has_plan_artifact"]:
+                    has_plan_artifact = True
+                swarm_tools += int(r["swarm_tool_calls"] or 0)
+                pre_edit_pairing_s += float(r["pre_edit_pairing_seconds"] or 0.0)
+                post_edit_pairing_s += float(r["post_edit_pairing_seconds"] or 0.0)
+                verify_cmds += int(r["verify_cmds"] or 0)
+                verify_passes += int(r["verify_passes"] or 0)
+                verify_fails += int(r["verify_fails"] or 0)
+                total_turns += int(r["post_edit_user_turns"] or 0)
+                approvals += int(r["post_edit_approvals"] or 0)
+                defects += int(r["post_edit_defects"] or 0)
+                reworks += int(r["post_edit_reworks"] or 0)
+                gates += int(r["post_edit_gates"] or 0)
 
     goldfish_verdicts = []
     for n in gf_nodes:
@@ -845,6 +909,8 @@ def query_session_workflow_enrichment(
         "post_edit_pairing_seconds": round(post_edit_pairing_s, 1),
         "verify_cmds": verify_cmds,
         "verify_passed": verify_passes,
+        "verify_failed": verify_fails,
+        "verify_resolved": verify_passes + verify_fails,
         "verify_pass_rate": _pct(verify_passes, verify_passes + verify_fails),
         "post_edit_steering": {
             "total_turns": total_turns,

@@ -776,3 +776,368 @@ def test_http_endpoint_and_static_export_bundle(tmp_path: Path):
         html_text = out_html.read_text(encoding="utf-8")
         assert "/api/workflow-roi" in html_text
         assert "STATIC_DATA.workflow_roi" in html_text
+
+
+def test_git_zero_matched_commits_excluded_from_flags_and_rates(tmp_path: Path):
+    db_file = tmp_path / "roi_git_zero.db"
+    _seed_roi_db(db_file)
+    ts_recent = _iso_days_ago(2)
+
+    with get_db_connection(db_file) as conn:
+        # Case 1: Only matched_commits=0 row exists -> has_git_correlations False
+        conn.execute("DELETE FROM git_session_correlations")
+        conn.execute(
+            """
+            INSERT INTO git_session_correlations (
+                root_id, project, repo_root, matched_commits,
+                net_lines_added, net_lines_deleted,
+                revert_commits_48h, followup_fix_commits_48h,
+                lines_authored_7d, lines_survived_7d, computed_at
+            ) VALUES ('gf-root', 'proj-a', '/repo', 0, 0, 0, 0, 0, 0, 0, ?)
+            """,
+            (ts_recent,),
+        )
+        conn.commit()
+        res_zero = query_workflow_roi_data(conn, tz="UTC", days=30, bucket="medium")
+        assert res_zero["has_git_correlations"] is False
+        gf_zero = {c["cohort"]: c for c in res_zero["cohorts"]}["goldfish"]
+        assert gf_zero["git_matched_trees"] == 0
+        assert gf_zero["git_followup_fix_rate"] is None
+        assert gf_zero["git_revert_rate"] is None
+
+        # Case 2: Pair matched_commits=0 with matched_commits=2 (1 followup fix)
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, active_agent_seconds, active_pairing_seconds,
+                user_prompts, tool_calls_count, failed_tool_calls,
+                lines_written, lines_edited, billed_cost,
+                billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_type
+            ) VALUES (
+                'gf-root-2', 'Goldfish Feature 2', 'proj-a', 'Gemini 2.5 Pro', ?, ?,
+                10, 50000, 600.0, 300.0,
+                5, 20, 0,
+                500, 200, 4.0,
+                40000, 10000,
+                NULL, 'gf-root-2', 0, NULL
+            )
+            """,
+            (ts_recent, ts_recent),
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, active_agent_seconds, active_pairing_seconds,
+                user_prompts, tool_calls_count, failed_tool_calls,
+                lines_written, lines_edited, billed_cost,
+                billed_input_tokens, billed_output_tokens,
+                parent_id, root_id, depth, subagent_type
+            ) VALUES (
+                'gf-sub-2b', 'Goldfish Review 2b', 'proj-a', 'Claude Sonnet 4.5', ?, ?,
+                4, 10000, 100.0, 0.0,
+                0, 4, 0,
+                0, 0, 0.5,
+                8000, 2000,
+                'gf-root-2', 'gf-root-2', 1, 'codebase-reality-goldfish'
+            )
+            """,
+            (ts_recent, ts_recent),
+        )
+        conn.execute(
+            """
+            INSERT INTO tool_executions (
+                conversation_id, step_index, tool_name, target_path, is_error, is_verify_cmd, is_inherited
+            ) VALUES ('gf-root-2', 1, 'edit_file', '/repo/src/c.py', 0, 0, 0)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO git_session_correlations (
+                root_id, project, repo_root, matched_commits,
+                net_lines_added, net_lines_deleted,
+                revert_commits_48h, followup_fix_commits_48h,
+                lines_authored_7d, lines_survived_7d, computed_at
+            ) VALUES ('gf-root-2', 'proj-a', '/repo', 2, 500, 50, 0, 1, 500, 400, ?)
+            """,
+            (ts_recent,),
+        )
+        conn.commit()
+        res_pair = query_workflow_roi_data(conn, tz="UTC", days=30, bucket="medium")
+        assert res_pair["has_git_correlations"] is True
+        gf_pair = {c["cohort"]: c for c in res_pair["cohorts"]}["goldfish"]
+        assert gf_pair["trees"] == 2
+        assert gf_pair["git_matched_trees"] == 1
+        assert gf_pair["git_followup_fix_rate"] == 100.0
+        assert gf_pair["git_revert_rate"] == 0.0
+
+
+def test_goldfish_catch_rate_none_when_workflow_metrics_missing(tmp_path: Path):
+    db_file = tmp_path / "legacy_gf.db"
+    conn = sqlite3.connect(db_file)
+    conn.row_factory = sqlite3.Row
+    ts_recent = _iso_days_ago(1)
+    conn.executescript(
+        """
+        CREATE TABLE conversations (
+            id TEXT PRIMARY KEY,
+            root_id TEXT,
+            parent_id TEXT,
+            project TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            user_prompts INTEGER DEFAULT 0,
+            tool_calls_count INTEGER DEFAULT 0,
+            failed_tool_calls INTEGER DEFAULT 0,
+            lines_written INTEGER DEFAULT 0,
+            lines_edited INTEGER DEFAULT 0,
+            billed_cost REAL DEFAULT 0.0,
+            active_agent_seconds REAL DEFAULT 0.0,
+            active_pairing_seconds REAL DEFAULT 0.0,
+            subagent_type TEXT
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO conversations VALUES (
+            'r1', 'r1', NULL, 'proj-a', ?, ?, 2, 5, 0, 100, 50, 1.0, 100.0, 50.0, NULL
+        )
+        """,
+        (ts_recent, ts_recent),
+    )
+    conn.execute(
+        """
+        INSERT INTO conversations VALUES (
+            's1', 'r1', 'r1', 'proj-a', ?, ?, 0, 3, 0, 0, 0, 0.5, 50.0, 0.0, 'spec-adherence-goldfish'
+        )
+        """,
+        (ts_recent, ts_recent),
+    )
+    conn.commit()
+    try:
+        res = query_workflow_roi_data(conn, tz="UTC", days=30, bucket="small")
+        assert res["goldfish_summary"]["total_runs"] == 1
+        assert res["goldfish_summary"]["catch_rate"] is None
+    finally:
+        conn.close()
+
+
+def test_session_workflow_enrichment_chunking_and_verify_fields(tmp_path: Path):
+    db_file = tmp_path / "enrichment.db"
+    init_db(db_file)
+    ts = _iso_days_ago(1)
+
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                total_steps, total_tokens, active_agent_seconds, active_pairing_seconds,
+                parent_id, root_id, depth, billed_cost
+            ) VALUES (
+                'v-root', 'Verify Test', 'proj-a', 'Gemini 2.5 Pro', ?, ?,
+                5, 10000, 100.0, 50.0,
+                NULL, 'v-root', 0, 1.0
+            )
+            """,
+            (ts, ts),
+        )
+        # 1 passed + 1 unresolved (exit_code=NULL, is_error=0) verify command
+        conn.execute(
+            """
+            INSERT INTO workflow_metrics (
+                conversation_id, verify_cmds, verify_passes, verify_fails
+            ) VALUES ('v-root', 2, 1, 0)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO tool_executions (
+                conversation_id, step_index, tool_name, command_line, exit_code, is_error, is_verify_cmd
+            ) VALUES
+                ('v-root', 1, 'run_command', 'pytest -q', 0, 0, 1),
+                ('v-root', 2, 'run_command', 'pytest -q', NULL, 0, 1)
+            """
+        )
+        conn.commit()
+
+        # >950 conversation IDs should not hit SQLite variable limit
+        many_nodes = [{"id": "v-root", "billed_cost": 1.0, "subagent_type": None}] + [
+            {"id": f"fake-{i}", "billed_cost": 0.0, "subagent_type": None}
+            for i in range(960)
+        ]
+        enr = query_session_workflow_enrichment(conn, "v-root", many_nodes)
+        assert enr["verify_cmds"] == 2
+        assert enr["verify_passed"] == 1
+        assert enr["verify_failed"] == 0
+        assert enr["verify_resolved"] == 1
+        assert enr["verify_pass_rate"] == 100.0
+
+        with patch(
+            "context_monitor.dashboard.api_routes.query_quota_data", return_value={}
+        ):
+            detail = api_routes.query_session_details(conn, "v-root", tz="UTC")
+        fs = detail["fleet_summary"]
+        assert fs["verify_cmds"] == 2
+        assert fs["verify_passed"] == 1
+        assert fs["verify_failed"] == 0
+        assert fs["verify_resolved"] == 1
+        assert fs["verify_pass_rate"] == 100.0
+
+
+def test_query_workflow_roi_matrix_matches_individual_calls(tmp_path: Path):
+    from context_monitor.workflow_roi_queries import query_workflow_roi_matrix
+
+    db_file = tmp_path / "matrix.db"
+    _seed_roi_db(db_file)
+    days_list = ("30", "90", "all")
+    buckets = ("small", "medium", "large", "zero_edit", "all")
+
+    with get_db_connection(db_file) as conn:
+        matrix = query_workflow_roi_matrix(
+            conn, tz="UTC", project=None, days_list=days_list, buckets=buckets
+        )
+        assert hasattr(api_routes, "query_workflow_roi_matrix")
+        expected_keys = {f"{d}:{b}" for d in days_list for b in buckets}
+        assert set(matrix.keys()) == expected_keys
+        for d in days_list:
+            for b in buckets:
+                expected = query_workflow_roi_data(
+                    conn,
+                    tz="UTC",
+                    project=None,
+                    days=(None if d == "all" else int(d)),
+                    bucket=b,
+                )
+                assert matrix[f"{d}:{b}"] == expected
+
+
+def test_query_summary_data_project_all_matches_none(tmp_path: Path):
+    db_file = tmp_path / "summary_all.db"
+    _seed_roi_db(db_file)
+
+    with get_db_connection(db_file) as conn:
+        with patch(
+            "context_monitor.dashboard.api_routes.query_quota_data", return_value={}
+        ):
+            s_none = api_routes.query_summary_data(conn, tz="UTC", project=None)
+            s_all = api_routes.query_summary_data(conn, tz="UTC", project="all")
+    assert s_all == s_none
+
+
+def test_query_timeline_data_cycle_bounds_and_missing_tool_executions(tmp_path: Path):
+    db_file = tmp_path / "cycle_bounds.db"
+    init_db(db_file)
+    now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+    reset_dt = (now_utc + timedelta(days=3)).replace(hour=12, minute=0, second=0)
+    start_dt = reset_dt - timedelta(days=7)
+    pre_cycle_ts = (start_dt - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    in_cycle_ts = (start_dt + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    start_day_key = start_dt.strftime("%Y-%m-%d")
+
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO quota_state (
+                bucket_id, group_name, window, remaining_fraction, reset_time, calibrated_capacity, fetched_at
+            ) VALUES (
+                'gemini-weekly', 'Gemini Models', 'weekly', 0.8, ?, 700.0, ?
+            )
+            """,
+            (
+                reset_dt.isoformat().replace("+00:00", "Z"),
+                now_utc.isoformat().replace("+00:00", "Z"),
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                id, title, project, model_name, created_at, updated_at,
+                active_agent_seconds, active_pairing_seconds
+            ) VALUES
+                ('pre-cycle', 'Before Cycle', 'proj-a', 'Gemini 2.5 Pro', ?, ?, 500.0, 400.0),
+                ('in-cycle', 'In Cycle', 'proj-a', 'Gemini 2.5 Pro', ?, ?, 120.0, 60.0)
+            """,
+            (pre_cycle_ts, pre_cycle_ts, in_cycle_ts, in_cycle_ts),
+        )
+        conn.execute(
+            """
+            INSERT INTO tool_executions (conversation_id, step_index, tool_name)
+            VALUES
+                ('pre-cycle', 1, 'write_file'),
+                ('pre-cycle', 2, 'write_file'),
+                ('in-cycle', 1, 'read_file')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO steps (
+                conversation_id, step_index, created_at, source, step_type,
+                est_tokens, model_name, billed_cost,
+                billed_input_tokens, billed_output_tokens, is_inherited
+            ) VALUES (
+                'in-cycle', 1, ?, 'assistant', 'PLANNER_RESPONSE',
+                1000, 'Gemini 2.5 Pro', 0.5, 800, 200, 0
+            )
+            """,
+            (in_cycle_ts,),
+        )
+        conn.execute(
+            """
+            INSERT INTO hourly_step_rollups (
+                hour_key, conversation_id, step_count, est_tokens,
+                billed_tokens, billed_cost, billed_input_tokens,
+                cache_read_tokens, cache_savings_cost
+            ) VALUES (?, 'in-cycle', 1, 1000, 1000, 0.5, 800, 0, 0.0)
+            """,
+            (in_cycle_ts[:13],),
+        )
+        conn.commit()
+
+        tl = api_routes.query_timeline_data(conn, days="cycle", tz="UTC")
+        by_day = {item["day"]: item for item in tl}
+        row = by_day[start_day_key]
+        assert row["pairing_seconds"] == 60.0
+        assert row["agent_seconds"] == 120.0
+        # Only 1 read_file (in-cycle) vs 2 write_file (pre-cycle)
+        assert row["saved_seconds"] > 0
+        assert row["saved_seconds"] < 120
+
+        # Missing tool_executions table must not raise OperationalError
+        conn.execute("DROP TABLE tool_executions")
+        conn.commit()
+        tl_no_te = api_routes.query_timeline_data(conn, days="cycle", tz="UTC")
+        assert isinstance(tl_no_te, list)
+
+
+def test_parse_to_local_dt_naive_utc_and_string_tz():
+    res = api_routes.parse_to_local_dt("2026-10-14 22:00:00", "UTC")
+    assert res is not None
+    assert res.isoformat() == "2026-10-14T22:00:00+00:00"
+
+
+def test_export_standalone_html_escapes_script_tag(tmp_path: Path):
+    db_file = tmp_path / "escape.db"
+    _seed_roi_db(db_file)
+    out_html = tmp_path / "escaped.html"
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            "UPDATE conversations SET title = ? WHERE id = 'gf-root'",
+            ("Bad </script><img src=x onerror=alert(1)>",),
+        )
+        conn.commit()
+
+    with (
+        patch.object(server, "get_db_connection", lambda: get_db_connection(db_file)),
+        patch.object(server, "init_db", lambda: None),
+        patch(
+            "context_monitor.dashboard.api_routes.query_quota_data", return_value={}
+        ),
+    ):
+        server.export_standalone_html(out_html, include_conversations=True, tz="UTC")
+    html_text = out_html.read_text(encoding="utf-8")
+    assert "</script><img" not in html_text
+    assert "\\u003c/script\\u003e" in html_text
