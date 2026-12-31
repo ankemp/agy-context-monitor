@@ -11652,6 +11652,7 @@ def test_dashboard_frontend_leverage_resilience_and_workflow_roi():
         className: '',
         style: {},
         children: [],
+        options: [],
         value: '',
         dataset: {},
         classList: {
@@ -12060,13 +12061,369 @@ def test_dashboard_frontend_leverage_resilience_and_workflow_roi():
     assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
 
 
+def test_dashboard_workflow_roi_no_transitions_and_title_escaping():
+    """Verify #btnTmLeverage and #wfBucket*/#wfDays* omit transition and #btnTmLeverage escapes '&'."""
+    import re
+
+    root = Path(__file__).resolve().parent.parent
+    html = (
+        root / "src" / "context_monitor" / "dashboard" / "templates" / "index.html"
+    ).read_text(encoding="utf-8")
+    js = (
+        root / "src" / "context_monitor" / "dashboard" / "static" / "script.js"
+    ).read_text(encoding="utf-8")
+
+    # #btnTmLeverage title must escape raw '&'
+    btn_leverage_match = re.search(r'<button[^>]*id="btnTmLeverage"[^>]*>', html)
+    assert btn_leverage_match, "Missing #btnTmLeverage button in index.html"
+    btn_leverage_tag = btn_leverage_match.group(0)
+    assert "&amp;" in btn_leverage_tag, "#btnTmLeverage title must use &amp;"
+    assert not re.search(r"\btransition\b", btn_leverage_tag), (
+        "#btnTmLeverage must not include Tailwind transition class"
+    )
+
+    for btn_id in (
+        "wfBucketSmall",
+        "wfBucketMedium",
+        "wfBucketLarge",
+        "wfBucketZero",
+        "wfBucketAll",
+        "wfDays30",
+        "wfDays90",
+        "wfDaysAll",
+    ):
+        m = re.search(rf'<button[^>]*id="{btn_id}"[^>]*>', html)
+        assert m, f"Missing #{btn_id} button in index.html"
+        assert not re.search(r"\btransition\b", m.group(0)), (
+            f"#{btn_id} must not include Tailwind transition class"
+        )
+
+    fn_match = re.search(
+        r"function updateWorkflowToggleButtons\(\)\s*\{.*?\n    \}", js, re.S
+    )
+    assert fn_match, "Missing updateWorkflowToggleButtons() in script.js"
+    assert not re.search(r"\btransition\b", fn_match.group(0)), (
+        "updateWorkflowToggleButtons() must not include transition class"
+    )
+
+
+def test_dashboard_workflow_roi_race_guards_null_ratios_and_escaping():
+    """Verify fetch race guards, null ratios, verify_resolved denom, plain badge text, and XSS escaping."""
+    script_path = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "context_monitor"
+        / "dashboard"
+        / "static"
+        / "script.js"
+    )
+
+    node_script = r"""
+    const assert = require('assert');
+    const fs = require('fs');
+    const code = fs.readFileSync(process.argv[1], 'utf8');
+
+    function createMockEl(id) {
+      return {
+        id: id || '',
+        textContent: '',
+        innerHTML: '',
+        title: '',
+        className: '',
+        style: {},
+        children: [],
+        options: [],
+        value: '',
+        dataset: {},
+        classList: {
+          _set: new Set(),
+          add(...cls) { cls.forEach(c => this._set.add(c)); },
+          remove(...cls) { cls.forEach(c => this._set.delete(c)); },
+          contains(c) { return this._set.has(c); },
+          toggle(c, force) {
+            if (force === undefined) {
+              if (this._set.has(c)) { this._set.delete(c); return false; }
+              this._set.add(c); return true;
+            }
+            if (force) this._set.add(c); else this._set.delete(c);
+            return !!force;
+          }
+        },
+        appendChild(child) { this.children.push(child); return child; },
+        addEventListener() {},
+        setAttribute(k, v) { this[k] = v; },
+        getContext() { return { _id: id }; },
+        closest() { return this; },
+        querySelector() { return null; },
+        querySelectorAll() { return []; }
+      };
+    }
+
+    const mockElements = {};
+    const getEl = (id) => {
+      if (!mockElements[id]) mockElements[id] = createMockEl(id);
+      return mockElements[id];
+    };
+
+    class MockChart {
+      constructor(ctx, config) {
+        this.ctx = ctx;
+        this.config = config;
+        this.data = config.data;
+        this.options = config.options;
+      }
+      update() {}
+      destroy() {}
+      static register() {}
+    }
+
+    const mockDocument = {
+      getElementById: getEl,
+      createElement: (tag) => createMockEl(tag),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    };
+
+    const mockWindow = {
+      location: { search: '', href: 'http://localhost:8765/', pathname: '/', hash: '' },
+      addEventListener: () => {},
+      history: { pushState: () => {}, replaceState: () => {} }
+    };
+
+    const deferredQueue = [];
+    let mockFetchImpl = null;
+    const mockFetch = (url, opts) => {
+      if (mockFetchImpl) return mockFetchImpl(url, opts);
+      return new Promise((resolve, reject) => {
+        deferredQueue.push({ url: String(url || ''), opts, resolve, reject });
+      });
+    };
+
+    function makeWfPayload(days, bucket, cohortName, overrides) {
+      return {
+        bucket,
+        days: days === 'all' ? null : Number(days),
+        project: 'all',
+        has_backfilled_metrics: true,
+        has_git_correlations: false,
+        cohorts: [Object.assign({
+          cohort: cohortName,
+          trees: 1,
+          agent_per_pairing: 1.5,
+          tools_per_prompt: 4.0,
+          pre_edit_pairing_min: 1.0,
+          post_edit_pairing_min: 2.0,
+          verify_pass_rate: 100.0,
+          edits_per_file: 1.2,
+          cost_per_1k_lines: 0.5,
+          overhead_cost_pct: 10.0,
+          post_edit_defect_rate: 0.0,
+          post_edit_rework_rate: 0.0,
+          git_survival_7d_rate: null
+        }, overrides || {})],
+        goldfish_summary: { runs_per_tree: 0, cost_share_pct: 0, catch_rate: null },
+        work_mix_weekly: []
+      };
+    }
+
+    const api = new Function('window', 'document', 'Chart', 'lucide', 'fetch', 'IS_STATIC_EXPORT', 'STATIC_DATA', `
+      ${code}
+      return {
+        renderKPIs,
+        renderWorkflowRoi,
+        inspectSession,
+        refreshTier2Endpoint,
+        fetchAndRenderWorkflowRoi,
+        setTimelineViewMode: window.setTimelineViewMode,
+        setWorkflowBucket: window.setWorkflowBucket,
+        setWorkflowDays: window.setWorkflowDays,
+        handleProjectChange: window.handleProjectChange,
+        getCurrentWorkflowDays: () => currentWorkflowDays,
+        getCurrentWorkflowBucket: () => currentWorkflowBucket,
+        getCurrentProject: () => currentProject
+      };
+    `)(mockWindow, mockDocument, MockChart, { createIcons: () => {} }, mockFetch, false, {});
+
+    (async () => {
+      // 1. setTimelineViewMode('leverage') must NOT re-add 'transition' to #btnTmLeverage
+      api.setTimelineViewMode('leverage');
+      assert.ok(
+        !/\btransition\b/.test(mockElements.btnTmLeverage.className),
+        `#btnTmLeverage should not have transition class, got: ${mockElements.btnTmLeverage.className}`
+      );
+      api.setTimelineViewMode('stacked');
+      assert.ok(
+        !/\btransition\b/.test(mockElements.btnTmLeverage.className),
+        `#btnTmLeverage should stay transition-free when inactive, got: ${mockElements.btnTmLeverage.className}`
+      );
+
+      // 2. Out-of-order response race: setWorkflowDays('all') (late) vs setWorkflowDays('30') (fast)
+      deferredQueue.length = 0;
+      const pAll = api.setWorkflowDays('all');
+      const p30 = api.setWorkflowDays('30');
+      const reqAll = deferredQueue.find(r => r.url.includes('days=all'));
+      const req30 = deferredQueue.find(r => r.url.includes('days=30'));
+      assert.ok(reqAll && req30, 'expected both workflow-roi requests');
+      req30.resolve({ ok: true, status: 200, json: async () => makeWfPayload('30', 'medium', 'cohort-30d') });
+      await p30;
+      assert.strictEqual(api.getCurrentWorkflowDays(), '30');
+      assert.ok(mockElements.workflowCohortTableBody.innerHTML.includes('cohort-30d'));
+      reqAll.resolve({ ok: true, status: 200, json: async () => makeWfPayload('all', 'medium', 'cohort-all-STALE') });
+      await pAll;
+      assert.strictEqual(api.getCurrentWorkflowDays(), '30', 'stale all response must not snap days back');
+      assert.ok(mockElements.workflowCohortTableBody.innerHTML.includes('cohort-30d'));
+      assert.ok(!mockElements.workflowCohortTableBody.innerHTML.includes('cohort-all-STALE'));
+
+      // 3. In-flight refreshTier2Endpoint('workflowRoi') resolving after setWorkflowDays('30') is dropped
+      deferredQueue.length = 0;
+      const pTier2 = api.refreshTier2Endpoint('workflowRoi');
+      const reqTier2 = deferredQueue[0];
+      assert.ok(reqTier2 && reqTier2.url.includes('/api/workflow-roi'));
+      const pUser30 = api.setWorkflowDays('30');
+      const reqUser30 = deferredQueue[1];
+      assert.ok(reqUser30 && reqUser30.url.includes('days=30'));
+      reqUser30.resolve({ ok: true, status: 200, json: async () => makeWfPayload('30', 'medium', 'user-30d-win') });
+      await pUser30;
+      reqTier2.resolve({ ok: true, status: 200, json: async () => makeWfPayload('all', 'medium', 'tier2-stale-overwrite') });
+      await pTier2;
+      assert.ok(mockElements.workflowCohortTableBody.innerHTML.includes('user-30d-win'));
+      assert.ok(!mockElements.workflowCohortTableBody.innerHTML.includes('tier2-stale-overwrite'));
+
+      // 4. handleProjectChange('projB') invalidates in-flight fetchAndRenderWorkflowRoi() from 'projA'
+      mockFetchImpl = (url) => {
+        const u = String(url || '');
+        if (u.includes('/api/workflow-roi')) {
+          return new Promise((resolve, reject) => {
+            deferredQueue.push({ url: u, resolve, reject });
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+      };
+      deferredQueue.length = 0;
+      api.handleProjectChange('projA', false);
+      const projAReqs = deferredQueue.filter(r => r.url.includes('project=projA'));
+      assert.ok(projAReqs.length >= 1, 'expected workflow-roi fetch for projA');
+      const pProjAWf = api.fetchAndRenderWorkflowRoi();
+      const latestProjAReq = deferredQueue[deferredQueue.length - 1];
+      api.handleProjectChange('projB', false);
+      latestProjAReq.resolve({ ok: true, status: 200, json: async () => makeWfPayload('30', 'medium', 'projA-STALE') });
+      await pProjAWf;
+      assert.strictEqual(api.getCurrentProject(), 'projB');
+      assert.ok(!mockElements.workflowCohortTableBody.innerHTML.includes('projA-STALE'));
+
+      // 5. Null agent_per_pairing / edits_per_file render '—' instead of '0.00x' / '0.00'
+      api.renderWorkflowRoi(makeWfPayload('30', 'medium', 'null-ratios', {
+        agent_per_pairing: null,
+        edits_per_file: null
+      }));
+      const wfHtml = mockElements.workflowCohortTableBody.innerHTML;
+      assert.ok(!wfHtml.includes('0.00x'), `null agent_per_pairing rendered 0.00x: ${wfHtml}`);
+      assert.ok(!wfHtml.includes('>0.00<'), `null edits_per_file rendered 0.00: ${wfHtml}`);
+      assert.ok((wfHtml.match(/>—</g) || []).length >= 2, `expected '—' cells for null ratios: ${wfHtml}`);
+
+      // 6. inspectSession: verify_resolved denom + plain-text modalWorkflowBadge + XSS escaping
+      const xss = '<img src=x onerror=alert(1)>';
+      mockFetchImpl = async (url) => {
+        if (String(url).includes('/api/session/s-resolved')) {
+          return {
+            ok: true, status: 200, json: async () => ({
+              conversation: { id: 's-resolved', title: 'Test', active_agent_seconds: 10, active_pairing_seconds: 20, total_steps: 1, tokens: 100 },
+              steps: [{ step_index: 1, activity: xss, tool_or_source: xss, est_tokens: 100, detail: xss }],
+              top_consumers: [{ step_index: 1, activity: xss, tool_or_source: xss, est_tokens: 100, detail: xss }],
+              fleet_summary: {
+                workflow_cohort: 'plan & exec',
+                goldfish_runs: 1,
+                goldfish_cost_pct: 12.5,
+                goldfish_verdicts: [{ subagent_type: 'plan & spec', verdict: 'pass', blockers: 0, majors: 0, minors: 0 }],
+                verify_cmds: 3,
+                verify_passed: 2,
+                verify_resolved: 2,
+                verify_pass_rate: 100.0
+              }
+            })
+          };
+        }
+        return {
+          ok: true, status: 200, json: async () => ({
+            conversation: { id: 's-legacy', title: 'Legacy', active_agent_seconds: 10, active_pairing_seconds: 20, total_steps: 1, tokens: 100 },
+            steps: [],
+            top_consumers: [],
+            fleet_summary: {
+              verify_cmds: 4,
+              verify_passed: 3,
+              verify_pass_rate: 75.0
+            }
+          })
+        };
+      };
+
+      await api.inspectSession('s-resolved');
+      assert.strictEqual(mockElements.modalVerifyPass.textContent, '100.0% (2/2)');
+      assert.ok(mockElements.modalWorkflowBadge.textContent.includes('plan & exec'));
+      assert.ok(!mockElements.modalWorkflowBadge.textContent.includes('&amp;'));
+      assert.ok(mockElements.modalWorkflowBadge.title.includes('plan & spec'));
+      assert.ok(!mockElements.modalWorkflowBadge.title.includes('&amp;'));
+
+      const tcHtml = mockElements.modalTopConsumers.children.map(tr => tr.innerHTML).join('');
+      const stHtml = mockElements.modalStepList.children.map(tr => tr.innerHTML).join('');
+      assert.ok(!tcHtml.includes('<img'), `modalTopConsumers did not escape HTML: ${tcHtml}`);
+      assert.ok(tcHtml.includes('&lt;img'), `modalTopConsumers missing escaped tag: ${tcHtml}`);
+      assert.ok(!stHtml.includes('<img'), `modalStepList did not escape HTML: ${stHtml}`);
+      assert.ok(stHtml.includes('&lt;img'), `modalStepList missing escaped tag: ${stHtml}`);
+
+      await api.inspectSession('s-legacy');
+      assert.strictEqual(mockElements.modalVerifyPass.textContent, '75.0% (3/4)');
+
+      // 7. bloatTableBody escapes phase & detail
+      api.renderKPIs({
+        bloat_steps: [{ step_index: 7, phase: xss, est_tokens: 500, detail: xss }]
+      });
+      const bloatHtml = mockElements.bloatTableBody.children.map(tr => tr.innerHTML).join('');
+      assert.ok(!bloatHtml.includes('<img'), `bloatTableBody did not escape HTML: ${bloatHtml}`);
+      assert.ok(bloatHtml.includes('&lt;img'), `bloatTableBody missing escaped tag: ${bloatHtml}`);
+
+      console.log('OK');
+    })().catch(err => {
+      console.error(err);
+      process.exit(1);
+    });
+    """
+
+    proc = subprocess.run(
+        ["node", "-e", node_script, str(script_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+
 def test_dashboard_export_standalone_html_workflow_roi_shim(tmp_path, monkeypatch):
-    """Verify exported standalone HTML resolves /api/workflow-roi?days=90&bucket=small from STATIC_DATA."""
+    """Verify exported standalone HTML escapes </script> and executes /api/workflow-roi shim in Node.js."""
+    import re
     import context_monitor.dashboard.server as server_mod
     from context_monitor.db import init_db
 
     db_file = tmp_path / "analytics.db"
     init_db(db_file)
+    conn = _get_ro_conn(db_file)
+    conn.execute(
+        "INSERT INTO conversations (id, title, project, created_at, updated_at, duration_seconds, total_steps) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            "xss-conv-1",
+            "Bad </script><img onerror=alert(1)> Title",
+            "demo",
+            "2026-12-01T10:00:00Z",
+            "2026-12-01T10:10:00Z",
+            600.0,
+            5,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
     monkeypatch.setattr(server_mod, "init_db", lambda: init_db(db_file))
     monkeypatch.setattr(
         server_mod, "get_db_connection", lambda: _get_ro_conn(db_file)
@@ -12074,9 +12431,59 @@ def test_dashboard_export_standalone_html_workflow_roi_shim(tmp_path, monkeypatc
     out_html = tmp_path / "dashboard.html"
     server_mod.export_standalone_html(out_html)
     html = out_html.read_text(encoding="utf-8")
+    assert "</script><img onerror=alert(1)>" not in html
+    assert "\\u003c/script\\u003e" in html
     assert '"workflow_roi"' in html
     assert '"90:small"' in html
     assert "/api/workflow-roi" in html
+
+    # Extract the embedded STATIC_DATA + window.fetch shim <script> block and execute in Node.js
+    script_blocks = re.findall(r"<script>(.*?)</script>", html, re.S)
+    shim_script = next((s for s in script_blocks if "const STATIC_DATA =" in s), None)
+    assert shim_script is not None, "Could not find embedded STATIC_DATA <script> block"
+
+    shim_file = tmp_path / "embedded_shim.js"
+    shim_file.write_text(shim_script, encoding="utf-8")
+
+    node_script = r"""
+    const assert = require('assert');
+    const fs = require('fs');
+    const shimCode = fs.readFileSync(process.argv[1], 'utf8');
+    const windowObj = {};
+    const staticData = new Function('window', `${shimCode}\nreturn STATIC_DATA;`)(windowObj);
+    assert.ok(staticData && staticData.workflow_roi, 'expected STATIC_DATA.workflow_roi');
+    assert.ok(typeof windowObj.fetch === 'function', 'expected window.fetch shim');
+
+    (async () => {
+      const r90 = await (await windowObj.fetch('/api/workflow-roi?days=90&bucket=small')).json();
+      assert.deepStrictEqual(r90, staticData.workflow_roi['90:small']);
+      assert.strictEqual(r90.days, 90);
+      assert.strictEqual(r90.bucket, 'small');
+
+      const rAllZero = await (await windowObj.fetch('/api/workflow-roi?days=all&bucket=zero_edit')).json();
+      assert.deepStrictEqual(rAllZero, staticData.workflow_roi['all:zero_edit']);
+      assert.strictEqual(rAllZero.days, null);
+      assert.strictEqual(rAllZero.bucket, 'zero_edit');
+
+      const rEmptyTrim = await (await windowObj.fetch('/api/workflow-roi?days=&bucket=%20small%20')).json();
+      assert.deepStrictEqual(rEmptyTrim, staticData.workflow_roi['all:small']);
+      assert.strictEqual(rEmptyTrim.days, null);
+      assert.strictEqual(rEmptyTrim.bucket, 'small');
+
+      console.log('OK');
+    })().catch(err => {
+      console.error(err);
+      process.exit(1);
+    });
+    """
+
+    proc = subprocess.run(
+        ["node", "-e", node_script, str(shim_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
 
 
 def _get_ro_conn(db_file):

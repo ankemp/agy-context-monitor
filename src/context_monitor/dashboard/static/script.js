@@ -313,10 +313,14 @@
         active: 'px-2.5 py-1 rounded-md bg-brand-600 text-white font-medium shadow-sm transition text-[11px] whitespace-nowrap outline-none focus:outline-none focus:ring-0',
         inactive: 'px-2.5 py-1 rounded-md text-gray-400 hover:text-white transition text-[11px] whitespace-nowrap outline-none focus:outline-none focus:ring-0'
       };
+      const leverageClasses = {
+        active: btnClasses.active.replace(' transition', ''),
+        inactive: btnClasses.inactive.replace(' transition', '')
+      };
       if (btnStacked) btnStacked.className = mode === 'stacked' ? btnClasses.active : btnClasses.inactive;
       if (btnAggregate) btnAggregate.className = mode === 'aggregate' ? btnClasses.active : btnClasses.inactive;
       if (btnCache) btnCache.className = mode === 'cache' ? btnClasses.active : btnClasses.inactive;
-      if (btnLeverage) btnLeverage.className = mode === 'leverage' ? btnClasses.active : btnClasses.inactive;
+      if (btnLeverage) btnLeverage.className = mode === 'leverage' ? leverageClasses.active : leverageClasses.inactive;
       setTimelineRange(currentTimelineDays);
     };
 
@@ -375,6 +379,11 @@
 
     window.handleProjectChange = function(val, updateUrl = true) {
       currentProject = val || 'all';
+      workflowRoiReqSeq += 1;
+      if (workflowRoiAbortController) {
+        try { workflowRoiAbortController.abort(); } catch (_) {}
+        workflowRoiAbortController = null;
+      }
       updateProjectFilterUI(currentProject);
       if (updateUrl) {
         syncProjectToUrl(currentProject);
@@ -988,6 +997,14 @@
       const expectedGen = nonSseFetchGeneration;
       const startedSeq = tier2StaleSeq[key] || 0;
       const flightToken = beginTier2Flight(key);
+      let wfReqSeq = null;
+      if (key === 'workflowRoi') {
+        if (workflowRoiAbortController) {
+          try { workflowRoiAbortController.abort(); } catch (_) {}
+          workflowRoiAbortController = null;
+        }
+        wfReqSeq = ++workflowRoiReqSeq;
+      }
       let succeeded = false;
       const q = buildDashboardQueryParams();
       const url = section.getUrl(q);
@@ -995,6 +1012,9 @@
       return fetchJson(url)
         .then((data) => {
           if (currentProject !== expectedProject || nonSseFetchGeneration !== expectedGen) {
+            return;
+          }
+          if (wfReqSeq !== null && wfReqSeq !== workflowRoiReqSeq) {
             return;
           }
           succeeded = true;
@@ -1006,6 +1026,9 @@
         })
         .catch((err) => {
           if (currentProject !== expectedProject || nonSseFetchGeneration !== expectedGen) {
+            return;
+          }
+          if (wfReqSeq !== null && wfReqSeq !== workflowRoiReqSeq) {
             return;
           }
           staleTier2Keys.add(key);
@@ -1176,12 +1199,21 @@
           clearTier2CooldownTimer(key);
           const startedSeq = tier2StaleSeq[key] || 0;
           const flightToken = beginTier2Flight(key);
+          let wfReqSeq = null;
+          if (key === 'workflowRoi') {
+            if (workflowRoiAbortController) {
+              try { workflowRoiAbortController.abort(); } catch (_) {}
+              workflowRoiAbortController = null;
+            }
+            wfReqSeq = ++workflowRoiReqSeq;
+          }
           const section = TIER2_SECTIONS[key];
           const url = section.getUrl(q);
           tasks.push(
             fetchJson(url, fetchOpts)
               .then((data) => {
                 if (isStale()) return;
+                if (wfReqSeq !== null && wfReqSeq !== workflowRoiReqSeq) return;
                 lastTier2FetchAt[key] = Date.now();
                 if ((tier2StaleSeq[key] || 0) === startedSeq) {
                   staleTier2Keys.delete(key);
@@ -1204,6 +1236,7 @@
               })
               .catch((err) => {
                 if (isStale() || isAbortErr(err)) return;
+                if (wfReqSeq !== null && wfReqSeq !== workflowRoiReqSeq) return;
                 staleTier2Keys.add(key);
                 console.error(`Failed to load ${url.split('?')[0]}`, err);
               })
@@ -1673,11 +1706,13 @@
           tr.className = 'hover:bg-dark-800/60 transition';
           const p = (b.phase || 'other').toLowerCase();
           const badgeCls = phaseBadges[p] || 'bg-gray-500/10 text-gray-400 border-gray-500/20';
+          const safePhase = escapeModelText(b.phase || '');
+          const safeDetail = escapeModelText(b.detail || '');
           tr.innerHTML = `
             <td class="py-1.5 px-2 font-mono text-[10px] text-gray-400">#${b.step_index}</td>
-            <td class="py-1.5 px-2"><span class="px-1.5 py-0.5 rounded text-[9px] uppercase font-semibold border ${badgeCls}">${b.phase}</span></td>
+            <td class="py-1.5 px-2"><span class="px-1.5 py-0.5 rounded text-[9px] uppercase font-semibold border ${badgeCls}">${safePhase}</span></td>
             <td class="py-1.5 px-2 text-right font-mono font-bold text-rose-400 text-[11px]">${formatTokens(b.est_tokens)}</td>
-            <td class="py-1.5 px-2 text-[10px] text-gray-300 max-w-[120px] truncate" title="${b.detail || ''}">${b.detail || '--'}</td>
+            <td class="py-1.5 px-2 text-[10px] text-gray-300 max-w-[120px] truncate" title="${safeDetail}">${safeDetail || '--'}</td>
           `;
           bloatTbody.appendChild(tr);
         }
@@ -3604,8 +3639,8 @@
     }
 
     function updateWorkflowToggleButtons() {
-      const activeCls = 'px-2 py-0.5 rounded-md bg-brand-600 text-white font-medium shadow-sm transition text-[11px] whitespace-nowrap outline-none focus:outline-none';
-      const inactiveCls = 'px-2 py-0.5 rounded-md text-gray-400 hover:text-white transition text-[11px] whitespace-nowrap outline-none focus:outline-none';
+      const activeCls = 'px-2 py-0.5 rounded-md bg-brand-600 text-white font-medium shadow-sm text-[11px] whitespace-nowrap outline-none focus:outline-none';
+      const inactiveCls = 'px-2 py-0.5 rounded-md text-gray-400 hover:text-white text-[11px] whitespace-nowrap outline-none focus:outline-none';
       const bucketMap = {
         small: 'wfBucketSmall',
         medium: 'wfBucketMedium',
@@ -3628,14 +3663,47 @@
       }
     }
 
+    let workflowRoiReqSeq = 0;
+    let workflowRoiAbortController = null;
+
     async function fetchAndRenderWorkflowRoi() {
       updateWorkflowToggleButtons();
+      const reqSeq = ++workflowRoiReqSeq;
+      if (workflowRoiAbortController) {
+        try { workflowRoiAbortController.abort(); } catch (_) {}
+        workflowRoiAbortController = null;
+      }
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      workflowRoiAbortController = controller;
+      const expectedProject = currentProject;
+      const expectedDays = currentWorkflowDays;
+      const expectedBucket = currentWorkflowBucket;
       try {
         const url = TIER2_SECTIONS.workflowRoi.getUrl(buildDashboardQueryParams());
-        const data = await fetchJson(url);
-        if (data) renderWorkflowRoi(data);
+        const opts = controller ? { signal: controller.signal } : undefined;
+        const data = await fetchJson(url, opts);
+        if (
+          reqSeq !== workflowRoiReqSeq ||
+          expectedProject !== currentProject ||
+          expectedDays !== currentWorkflowDays ||
+          expectedBucket !== currentWorkflowBucket
+        ) {
+          return;
+        }
+        if (data) {
+          lastTier2FetchAt['workflowRoi'] = Date.now();
+          staleTier2Keys.delete('workflowRoi');
+          clearTier2CooldownTimer('workflowRoi');
+          renderWorkflowRoi(data);
+        }
       } catch (err) {
+        if (err && (err.name === 'AbortError' || err.code === 20)) return;
+        if (reqSeq !== workflowRoiReqSeq) return;
         console.error('Failed to load /api/workflow-roi', err);
+      } finally {
+        if (controller && workflowRoiAbortController === controller) {
+          workflowRoiAbortController = null;
+        }
       }
     }
 
@@ -3681,11 +3749,11 @@
             return `<tr class="hover:bg-dark-800/60">
               <td class="py-1.5 px-2.5 font-mono text-white">${cohortLabel}</td>
               <td class="py-1.5 px-2 text-right font-mono">${Number(c.trees || 0).toLocaleString()}</td>
-              <td class="py-1.5 px-2 text-right font-mono">${Number(c.agent_per_pairing || 0).toFixed(2)}x</td>
+              <td class="py-1.5 px-2 text-right font-mono">${c.agent_per_pairing != null ? `${Number(c.agent_per_pairing).toFixed(2)}x` : '—'}</td>
               <td class="py-1.5 px-2 text-right font-mono">${Number(c.tools_per_prompt || 0).toFixed(1)}</td>
               <td class="py-1.5 px-2 text-right font-mono text-cyan-300/90">${prePost}</td>
               <td class="py-1.5 px-2 text-right font-mono" title="${escapeModelText(verifyTitle)}">${formatWorkflowPct(c.verify_pass_rate)}</td>
-              <td class="py-1.5 px-2 text-right font-mono">${Number(c.edits_per_file || 0).toFixed(2)}</td>
+              <td class="py-1.5 px-2 text-right font-mono">${c.edits_per_file != null ? Number(c.edits_per_file).toFixed(2) : '—'}</td>
               <td class="py-1.5 px-2 text-right font-mono">${cost1k}</td>
               <td class="py-1.5 px-2 text-right font-mono text-amber-300">${Number(c.overhead_cost_pct || 0).toFixed(1)}%</td>
               <td class="py-1.5 px-2 text-right font-mono">${steering}</td>
@@ -5163,7 +5231,7 @@
         const modalWorkflowBadgeEl = document.getElementById('modalWorkflowBadge');
         if (modalWorkflowBadgeEl) {
           if (fs && fs.workflow_cohort) {
-            const cohortText = escapeModelText(fs.workflow_cohort);
+            const cohortText = String(fs.workflow_cohort);
             const gfRuns = Number(fs.goldfish_runs || 0);
             const gfCostPct = Number(fs.goldfish_cost_pct || 0).toFixed(1);
             modalWorkflowBadgeEl.textContent = gfRuns > 0
@@ -5172,7 +5240,7 @@
             const verdicts = Array.isArray(fs.goldfish_verdicts) ? fs.goldfish_verdicts : [];
             if (verdicts.length > 0) {
               modalWorkflowBadgeEl.title = verdicts.map(v =>
-                `${escapeModelText(v.subagent_type || 'goldfish')}: ${escapeModelText(v.verdict || 'aborted')} (B:${v.blockers || 0}/M:${v.majors || 0}/m:${v.minors || 0})`
+                `${String(v.subagent_type || 'goldfish')}: ${String(v.verdict || 'aborted')} (B:${v.blockers || 0}/M:${v.majors || 0}/m:${v.minors || 0})`
               ).join('\n');
             } else {
               modalWorkflowBadgeEl.title = `Workflow cohort: ${cohortText}`;
@@ -5319,7 +5387,8 @@
         const elModalVerifyPass = document.getElementById('modalVerifyPass');
         if (elModalVerifyPass) {
           if (fs && fs.verify_pass_rate != null) {
-            elModalVerifyPass.textContent = `${Number(fs.verify_pass_rate).toFixed(1)}% (${fs.verify_passed || 0}/${fs.verify_cmds || 0})`;
+            const verifyDenom = fs.verify_resolved != null ? fs.verify_resolved : (fs.verify_cmds || 0);
+            elModalVerifyPass.textContent = `${Number(fs.verify_pass_rate).toFixed(1)}% (${fs.verify_passed || 0}/${verifyDenom})`;
           } else {
             elModalVerifyPass.textContent = '—';
           }
@@ -5356,10 +5425,11 @@
 
         function formatToolBadge(toolOrSource, activity) {
           const isMcp = (activity && activity.startsWith('MCP')) || (toolOrSource && (toolOrSource.includes(':') || toolOrSource.startsWith('`mcp')));
+          const safeTool = escapeModelText(toolOrSource || '');
           if (isMcp) {
-            return `<span class="px-1.5 py-0.5 rounded text-[11px] font-mono bg-cyan-950/60 text-cyan-300 border border-cyan-500/30">${toolOrSource}</span>`;
+            return `<span class="px-1.5 py-0.5 rounded text-[11px] font-mono bg-cyan-950/60 text-cyan-300 border border-cyan-500/30">${safeTool}</span>`;
           }
-          return `<span class="text-indigo-300 font-mono">${toolOrSource}</span>`;
+          return `<span class="text-indigo-300 font-mono">${safeTool}</span>`;
         }
 
         const tcBody = document.getElementById('modalTopConsumers');
@@ -5369,14 +5439,16 @@
             const costStr = (s.billed_cost != null && s.billed_cost > 0)
               ? `$${s.billed_cost.toFixed(4)}${s.weekly_quota_pct != null ? ` <span class="text-[10px] text-cyan-300 font-mono">(${s.weekly_quota_pct.toFixed(2)}% wk)</span>` : ''}`
               : '$0.00';
+            const safeActivity = escapeModelText(s.activity || '');
+            const safeDetail = escapeModelText(s.detail || '');
             const tr = document.createElement('tr');
             tr.innerHTML = `
               <td class="py-2 px-2.5 text-gray-400 font-mono">#${s.step_index}</td>
-              <td class="py-2 px-2.5 font-medium text-white">${s.activity}</td>
+              <td class="py-2 px-2.5 font-medium text-white">${safeActivity}</td>
               <td class="py-2 px-2.5">${formatToolBadge(s.tool_or_source, s.activity)}</td>
               <td class="py-2 px-2.5 text-right font-semibold text-white">${formatTokens(s.est_tokens)}</td>
               <td class="py-2 px-2.5 text-right font-mono text-gray-300 whitespace-nowrap">${costStr}</td>
-              <td class="py-2 px-2.5 text-gray-400 max-w-xs truncate" title="${s.detail || ''}">${s.detail || '--'}</td>
+              <td class="py-2 px-2.5 text-gray-400 max-w-xs truncate" title="${safeDetail}">${safeDetail || '--'}</td>
             `;
             tcBody.appendChild(tr);
           }
@@ -5442,15 +5514,17 @@
             const stepCacheStr = sBilledIn > 0
               ? `<span class="text-cyan-300" title="${formatTokens(sCacheRead)} / ${formatTokens(sBilledIn)} in ($${sCacheSavings.toFixed(3)} saved)">${sCacheRate.toFixed(1)}%</span>`
               : '<span class="text-gray-500">—</span>';
+            const safeStepActivity = escapeModelText(s.activity || '');
+            const safeStepDetail = escapeModelText(s.detail || '');
             const tr = document.createElement('tr');
             tr.innerHTML = `
               <td class="py-1.5 px-2.5 text-gray-400 font-mono">#${s.step_index}</td>
-              <td class="py-1.5 px-2.5 text-gray-300">${s.activity}</td>
+              <td class="py-1.5 px-2.5 text-gray-300">${safeStepActivity}</td>
               <td class="py-1.5 px-2.5">${formatToolBadge(s.tool_or_source, s.activity)}</td>
               <td class="py-1.5 px-2.5 text-right text-gray-400">${formatTokens(s.est_tokens)}</td>
               <td class="py-1.5 px-2.5 text-right font-mono text-gray-300 whitespace-nowrap">${stepCostStr}</td>
               <td class="py-1.5 px-2.5 text-right font-mono whitespace-nowrap">${stepCacheStr}</td>
-              <td class="py-1.5 px-2.5 text-gray-400 max-w-md truncate" title="${s.detail || ''}">${s.detail || '--'}</td>
+              <td class="py-1.5 px-2.5 text-gray-400 max-w-md truncate" title="${safeStepDetail}">${safeStepDetail || '--'}</td>
             `;
             sBody.appendChild(tr);
           }
