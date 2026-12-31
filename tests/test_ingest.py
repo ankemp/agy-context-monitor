@@ -3859,6 +3859,377 @@ def test_goldfish_subagent_finalizes_verdict_and_zeroes_pairing_after_lineage(
     assert wm["goldfish_minors"] == 1
 
 
+def test_ingest_preserves_pending_tool_calls_across_system_and_ephemeral(
+    tmp_path: Path,
+):
+    transcript = _write_jsonl(
+        tmp_path / "transcript.jsonl",
+        [
+            {
+                "step_index": 0,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-04-01T10:00:00Z",
+                "content": "<USER_REQUEST>Run tests</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T10:00:05Z",
+                "content": "Running pytest",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                ],
+            },
+            {
+                "step_index": 2,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-04-01T10:00:06Z",
+                "content": "[Message] sender=other content=ping",
+            },
+            {
+                "step_index": 3,
+                "source": "SYSTEM",
+                "type": "EPHEMERAL_MESSAGE",
+                "created_at": "2026-04-01T10:00:07Z",
+                "content": "Context: 5.0%",
+            },
+            {
+                "step_index": 4,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:00:08Z",
+                "content": "FAILED\nThe command exited with code 2.",
+            },
+        ],
+    )
+    analysis = analyze_transcript(transcript, cid="cid-mid-turn")
+    assert analysis is not None
+    run_tools = [t for t in analysis["tool_executions"] if t["tool_name"] == "run_command"]
+    assert len(run_tools) == 1
+    assert run_tools[0]["exit_code"] == 2
+    assert run_tools[0]["is_error"] == 1
+
+
+def test_ingest_pending_bg_tasks_not_hijacked_by_non_bg_tools(tmp_path: Path):
+    task_id = "aaaa1111-1111-4111-8111-111111111111/task-1"
+    transcript = _write_jsonl(
+        tmp_path / "transcript.jsonl",
+        [
+            {
+                "step_index": 0,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-04-01T10:00:00Z",
+                "content": "<USER_REQUEST>Run bg command</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T10:00:05Z",
+                "content": "",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "pytest slow/"}},
+                    {"name": "manage_task", "args": {"Action": "status", "TaskId": task_id}},
+                    {"name": "read_file", "args": {"Path": "/tmp/log.txt"}},
+                    {"name": "run_command", "args": {"CommandLine": "echo done"}},
+                ],
+            },
+            {
+                "step_index": 2,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:00:06Z",
+                "content": f"Tool is running as a background task with task id: {task_id}",
+            },
+            {
+                "step_index": 3,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:00:07Z",
+                "content": f"Tool is running as a background task with task id: {task_id}",
+            },
+            {
+                "step_index": 4,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:00:08Z",
+                "content": f"Log:\nTool is running as a background task with task id: {task_id}",
+            },
+            {
+                "step_index": 5,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T10:00:09Z",
+                "content": (
+                    "The command exited with code 0.\n"
+                    f"Command output:\nTool is running as a background task with task id: {task_id}"
+                ),
+            },
+            {
+                "step_index": 6,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-04-01T10:00:20Z",
+                "content": f'Task id "{task_id}" finished with result:\nCommand exited with code 1.',
+            },
+        ],
+    )
+    analysis = analyze_transcript(transcript, cid="cid-bg-guard")
+    assert analysis is not None
+    by_call = {t["call_id"]: t for t in analysis["tool_executions"]}
+    assert by_call["1_0"]["exit_code"] == 1
+    assert by_call["1_0"]["is_error"] == 1
+    assert by_call["1_1"]["exit_code"] is None
+    assert by_call["1_2"]["exit_code"] is None
+    assert by_call["1_3"]["exit_code"] == 0
+    assert by_call["1_3"]["is_error"] == 0
+
+
+def test_ingest_child_before_parent_race_resyncs_goldfish_and_stops(tmp_path: Path):
+    """Goldfish child synced before parent gets verdict & zeroed pairing once parent syncs, without infinite re-sync."""
+    from scripts import ingest as ingest_mod
+
+    db_path = tmp_path / "analytics.db"
+    brain_dir = tmp_path / "brain"
+    root_cid = "1111aaaa-1111-4111-8111-111111111111"
+    gf_cid = "2222bbbb-2222-4222-8222-222222222222"
+
+    gf_tx_path = brain_dir / gf_cid / ".system_generated" / "logs" / "transcript.jsonl"
+    gf_tx_path.parent.mkdir(parents=True, exist_ok=True)
+    gf_tx = _write_jsonl(
+        gf_tx_path,
+        [
+            {
+                "step_index": 0,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-04-01T10:00:00Z",
+                "content": "<USER_REQUEST>Audit plan</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T10:00:30Z",
+                "content": "No send_message (will be aborted verdict once lineage exists)",
+            },
+        ],
+    )
+    root_tx_path = brain_dir / root_cid / ".system_generated" / "logs" / "transcript.jsonl"
+    root_tx_path.parent.mkdir(parents=True, exist_ok=True)
+    root_tx = _write_jsonl(
+        root_tx_path,
+        [
+            {
+                "step_index": 0,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "created_at": "2026-04-01T09:59:00Z",
+                "content": "<USER_REQUEST>Run goldfish</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-01T09:59:30Z",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "name": "invoke_subagent",
+                        "args": {
+                            "TypeName": "codebase-reality-goldfish",
+                            "Role": "Reality Reviewer",
+                            "Prompt": "Audit plan",
+                        },
+                    }
+                ],
+            },
+            {
+                "step_index": 2,
+                "source": "TOOL",
+                "type": "GENERIC",
+                "created_at": "2026-04-01T09:59:35Z",
+                "content": f"Started subagent conversation_id: {gf_cid}",
+            },
+        ],
+    )
+
+    init_db(db_path)
+    # 1. Sync child FIRST (before parent exists)
+    gf_analysis = analyze_transcript(gf_tx, cid=gf_cid)
+    assert gf_analysis is not None
+    sync_to_sqlite(
+        gf_cid,
+        gf_analysis.get("latest_model", "Claude Sonnet 4.6"),
+        gf_analysis,
+        db_path=db_path,
+        sync_children=False,
+        brain_dir=brain_dir,
+    )
+
+    with get_db_connection(db_path) as conn:
+        wm_before = conn.execute(
+            "SELECT goldfish_verdict, pre_edit_pairing_seconds FROM workflow_metrics WHERE conversation_id = ?",
+            (gf_cid,),
+        ).fetchone()
+        assert wm_before["goldfish_verdict"] is None
+        assert wm_before["pre_edit_pairing_seconds"] > 0.0
+
+    # 2. Sync parent dispatching that child -> should re-sync child and populate goldfish_verdict='aborted'
+    root_analysis = analyze_transcript(root_tx, cid=root_cid)
+    assert root_analysis is not None
+    sync_to_sqlite(
+        root_cid,
+        root_analysis.get("latest_model", "Claude Sonnet 4.6"),
+        root_analysis,
+        db_path=db_path,
+        sync_children=True,
+        brain_dir=brain_dir,
+    )
+
+    with get_db_connection(db_path) as conn:
+        wm_after = conn.execute(
+            """
+            SELECT goldfish_verdict, pre_edit_pairing_seconds, post_edit_pairing_seconds
+            FROM workflow_metrics WHERE conversation_id = ?
+            """,
+            (gf_cid,),
+        ).fetchone()
+        assert wm_after["goldfish_verdict"] == "aborted"
+        assert wm_after["pre_edit_pairing_seconds"] == 0.0
+        assert wm_after["post_edit_pairing_seconds"] == 0.0
+
+        # 3. Second call to _sync_stale_fleet_children must NOT re-sync once goldfish_verdict is populated
+        synced_again = ingest_mod._sync_stale_fleet_children(
+            conn, root_id=root_cid, current_cid=root_cid, brain_dir=brain_dir
+        )
+        assert synced_again == 0
+
+
+def test_ingest_disqualifies_append_only_when_legacy_call_id_is_null(tmp_path: Path):
+    db_path = tmp_path / "analytics.db"
+    init_db(db_path)
+    cid = "cccc3333-3333-4333-8333-333333333333"
+    task_id = f"{cid}/task-5"
+
+    rows_initial = [
+        {
+            "step_index": 0,
+            "source": "USER",
+            "type": "USER_INPUT",
+            "created_at": "2026-04-01T10:00:00Z",
+            "content": "<USER_REQUEST>Run bg</USER_REQUEST>",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-04-01T10:00:05Z",
+            "content": "",
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "pytest tests/"}},
+            ],
+        },
+        {
+            "step_index": 2,
+            "source": "TOOL",
+            "type": "GENERIC",
+            "created_at": "2026-04-01T10:00:06Z",
+            "content": f"Tool is running as a background task with task id: {task_id}",
+        },
+    ]
+    tx = _write_jsonl(tmp_path / "transcript.jsonl", rows_initial)
+    analysis1 = analyze_transcript(tx, cid=cid)
+    assert analysis1 is not None
+    sync_to_sqlite(cid, "Claude Sonnet 4.6", analysis1, db_path=db_path, sync_children=False)
+
+    # Simulate legacy pre-migration row with call_id = NULL
+    with get_db_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE tool_executions SET call_id = NULL WHERE conversation_id = ?",
+            (cid,),
+        )
+        conn.commit()
+
+    # Append background task completion step
+    rows_initial.append(
+        {
+            "step_index": 3,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "created_at": "2026-04-01T10:00:20Z",
+            "content": f'Task id "{task_id}" finished with result:\nCommand exited with code 0.',
+        }
+    )
+    tx = _write_jsonl(tmp_path / "transcript.jsonl", rows_initial)
+    analysis2 = analyze_transcript(tx, cid=cid)
+    assert analysis2 is not None
+    sync_to_sqlite(cid, "Claude Sonnet 4.6", analysis2, db_path=db_path, sync_children=False)
+
+    with get_db_connection(db_path) as conn:
+        te = conn.execute(
+            "SELECT call_id, exit_code, is_error FROM tool_executions WHERE conversation_id = ?",
+            (cid,),
+        ).fetchone()
+        assert te["call_id"] == "1_0"
+        assert te["exit_code"] == 0
+        assert te["is_error"] == 0
+
+
+def test_sync_to_sqlite_body_computes_fallback_velocity_for_standalone_goldfish(
+    tmp_path: Path,
+):
+    from scripts import ingest as ingest_mod
+
+    db_path = tmp_path / "analytics.db"
+    init_db(db_path)
+    cid = "dddd4444-4444-4444-8444-444444444444"
+    analysis = {
+        "title": "Standalone Goldfish",
+        "start_time": "2026-04-01T10:00:00Z",
+        "end_time": "2026-04-01T10:00:30Z",
+        "total_chars": 19000,
+        "duration_seconds": 30.0,
+        "total_tokens": 5000,
+        "active_context_tokens": 5000,
+        "billed_input_tokens": 4000,
+        "billed_output_tokens": 1000,
+        "active_agent_seconds": 10.0,
+        "active_pairing_seconds": 20.0,
+        "subagent_type": "strategic-goldfish",
+        "parent_id": None,
+        "subagent_role": None,
+        "depth": 0,
+        "send_message_texts": ["## Findings\nLGTM\n"],
+        "steps": [],
+        "parsed_blocks": [],
+        "tool_executions": [],
+        "workflow_metrics": {
+            "pre_edit_pairing_seconds": 20.0,
+            "post_edit_pairing_seconds": 0.0,
+            "pre_edit_agent_seconds": 10.0,
+            "post_edit_agent_seconds": 0.0,
+        },
+        # Intentionally omit "velocity" to verify elif branch is attached to subagent if
+    }
+    with get_db_connection(db_path) as conn:
+        ingest_mod._sync_to_sqlite_body(
+            conn,
+            cid,
+            "Claude Sonnet 4.6",
+            analysis,
+            attach_profile=False,
+            sync_children=False,
+        )
+    assert isinstance(analysis.get("velocity"), dict)
+    assert analysis["velocity"].get("active_context_tpm", 0) > 0
+
+
+
 
 
 

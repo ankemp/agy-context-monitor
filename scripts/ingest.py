@@ -30,8 +30,10 @@ if str(_root / "src") not in sys.path:
 from context_monitor.db import (  # noqa: E402
     DEFAULT_DB_PATH,
     get_db_connection,
+    has_table,
     init_db,
     refresh_conversation_rollups,
+    upsert_workflow_metrics,
 )
 from context_monitor.diff import DiffResult, diff_block_lists  # noqa: E402
 from context_monitor.fork import extract_native_fork_info  # noqa: E402
@@ -85,6 +87,7 @@ from context_monitor.timings import (  # noqa: E402
     compute_session_timings,
 )
 from context_monitor.tools import (  # noqa: E402
+    COMMAND_ACTION_TOOLS,
     EDIT_ACTION_TOOLS,
     count_edited_lines,
     extract_tool_target_path,
@@ -732,7 +735,6 @@ def analyze_transcript(
                 activity = "Background Task Output"
                 tool_or_source = "System Task"
                 category = "System: Background Task Outputs"
-                pending_tool_calls = []
                 bg_completion = parse_background_task_completion(content)
                 if bg_completion is not None:
                     bg_task_id, bg_exit_code = bg_completion
@@ -756,7 +758,6 @@ def analyze_transcript(
                 activity = "System Ephemeral Status"
                 tool_or_source = "Hook / System"
                 category = "System: Ephemeral Injections"
-                pending_tool_calls = []
                 clean = re.sub(r"\s+", " ", content).strip()
                 detail = clean[:60] + ("..." if len(clean) > 60 else "")
 
@@ -777,9 +778,10 @@ def analyze_transcript(
                     )
                     te_ref["exit_code"] = out_exit_code
                     te_ref["is_error"] = out_is_error
-                    bg_tid = extract_background_task_id(content)
-                    if bg_tid:
-                        pending_bg_tasks[bg_tid] = te_ref
+                    if out_exit_code is None and tool_name in COMMAND_ACTION_TOOLS:
+                        bg_tid = extract_background_task_id(content)
+                        if bg_tid:
+                            pending_bg_tasks.setdefault(bg_tid, te_ref)
 
                 if is_subagent_dispatch_output(tool_name, content):
                     activity = "Subagent Dispatched"
@@ -1450,23 +1452,43 @@ def _sync_stale_fleet_children(
     deadline = time.monotonic() + time_budget_sec
     visited: set[str] = {current_cid}
     synced = 0
+    has_wm = has_table(conn, "workflow_metrics")
 
     # Up to 3 passes to pick up grandchildren discovered when a child is synced.
     for _ in range(3):
         if time.monotonic() >= deadline:
             break
 
-        rows = conn.execute(
-            """
-            SELECT
-                c.id,
-                c.updated_at,
-                (SELECT MAX(s.step_index) FROM steps s WHERE s.conversation_id = c.id) AS max_step_index
-            FROM conversations c
-            WHERE (c.root_id = ? OR c.parent_id = ?) AND c.id != ?
-            """,
-            (root_id, root_id, current_cid),
-        ).fetchall()
+        if has_wm:
+            rows = conn.execute(
+                """
+                SELECT
+                    c.id,
+                    c.updated_at,
+                    (SELECT MAX(s.step_index) FROM steps s WHERE s.conversation_id = c.id) AS max_step_index,
+                    c.subagent_type,
+                    (SELECT wm.goldfish_verdict FROM workflow_metrics wm WHERE wm.conversation_id = c.id) AS wm_verdict,
+                    (SELECT 1 FROM workflow_metrics wm WHERE wm.conversation_id = c.id) AS has_wm_row
+                FROM conversations c
+                WHERE (c.root_id = ? OR c.parent_id = ?) AND c.id != ?
+                """,
+                (root_id, root_id, current_cid),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT
+                    c.id,
+                    c.updated_at,
+                    (SELECT MAX(s.step_index) FROM steps s WHERE s.conversation_id = c.id) AS max_step_index,
+                    c.subagent_type,
+                    NULL AS wm_verdict,
+                    1 AS has_wm_row
+                FROM conversations c
+                WHERE (c.root_id = ? OR c.parent_id = ?) AND c.id != ?
+                """,
+                (root_id, root_id, current_cid),
+            ).fetchall()
 
         candidates: list[tuple[int, float, str, str]] = []
         for row in rows:
@@ -1475,6 +1497,9 @@ def _sync_stale_fleet_children(
                 continue
             updated_at = row[1]
             max_step_index = row[2]
+            subagent_type = row[3]
+            wm_verdict = row[4]
+            has_wm_row = row[5]
 
             raw_tx = (
                 base_brain
@@ -1509,6 +1534,14 @@ def _sync_stale_fleet_children(
             else:
                 upd_ts = _parse_iso_to_utc_ts(updated_at)
                 is_stale = upd_ts is None or st.st_mtime > upd_ts + 2.0
+
+            if not is_stale and has_wm:
+                if not has_wm_row or (
+                    subagent_type
+                    and "goldfish" in str(subagent_type).lower()
+                    and wm_verdict is None
+                ):
+                    is_stale = True
 
             if is_stale:
                 candidates.append((1, -st.st_mtime, child_id, child_tx))
@@ -1682,6 +1715,17 @@ def _sync_to_sqlite_body(
 
                 if blocks_match and steps_match:
                     is_append_only = True
+
+        if is_append_only and any(
+            te.get("step_index", 0) <= prev_max_step and te.get("call_id")
+            for te in (analysis.get("tool_executions") or [])
+        ):
+            legacy_null_call_id = cur.execute(
+                "SELECT 1 FROM tool_executions WHERE conversation_id = ? AND call_id IS NULL LIMIT 1",
+                (cid,),
+            ).fetchone()
+            if legacy_null_call_id is not None:
+                is_append_only = False
 
         if is_append_only:
             new_blocks = [
@@ -1980,21 +2024,6 @@ def _sync_to_sqlite_body(
                 active_agent_seconds=analysis.get("active_agent_seconds", 0.0),
                 active_pairing_seconds=0.0,
             )
-
-        wm_final = analysis.get("workflow_metrics")
-        if (
-            isinstance(wm_final, dict)
-            and subagent_type
-            and "goldfish" in subagent_type.lower()
-        ):
-            gv = parse_goldfish_verdict(
-                "\n\n".join(analysis.get("send_message_texts") or []),
-                subagent_type,
-            )
-            wm_final["goldfish_verdict"] = gv.verdict
-            wm_final["goldfish_blockers"] = gv.blockers
-            wm_final["goldfish_majors"] = gv.majors
-            wm_final["goldfish_minors"] = gv.minors
         elif "velocity" not in analysis or not analysis["velocity"]:
             vel_est_tokens = (
                 analysis.get("total_tokens", 0)
@@ -2014,6 +2043,21 @@ def _sync_to_sqlite_body(
                     "active_pairing_seconds", 0.0
                 ),
             )
+
+        wm_final = analysis.get("workflow_metrics")
+        if (
+            isinstance(wm_final, dict)
+            and subagent_type
+            and "goldfish" in str(subagent_type).lower()
+        ):
+            gv = parse_goldfish_verdict(
+                "\n\n".join(analysis.get("send_message_texts") or []),
+                str(subagent_type),
+            )
+            wm_final["goldfish_verdict"] = gv.verdict
+            wm_final["goldfish_blockers"] = gv.blockers
+            wm_final["goldfish_majors"] = gv.majors
+            wm_final["goldfish_minors"] = gv.minors
 
         existing_valid_project = None
         if existing:
@@ -2401,44 +2445,7 @@ def _sync_to_sqlite_body(
         refresh_conversation_rollups(conn, cid)
         wm_row = analysis.get("workflow_metrics")
         if isinstance(wm_row, dict):
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO workflow_metrics (
-                    conversation_id, first_repo_edit_step,
-                    pre_edit_pairing_seconds, post_edit_pairing_seconds,
-                    pre_edit_agent_seconds, post_edit_agent_seconds,
-                    has_plan_artifact, swarm_tool_calls,
-                    post_edit_user_turns, post_edit_approvals,
-                    post_edit_defects, post_edit_reworks, post_edit_gates,
-                    goldfish_verdict, goldfish_blockers, goldfish_majors, goldfish_minors,
-                    verify_cmds, verify_passes, verify_fails, first_verify_passed
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    cid,
-                    wm_row.get("first_repo_edit_step"),
-                    float(wm_row.get("pre_edit_pairing_seconds", 0.0) or 0.0),
-                    float(wm_row.get("post_edit_pairing_seconds", 0.0) or 0.0),
-                    float(wm_row.get("pre_edit_agent_seconds", 0.0) or 0.0),
-                    float(wm_row.get("post_edit_agent_seconds", 0.0) or 0.0),
-                    int(wm_row.get("has_plan_artifact", 0) or 0),
-                    int(wm_row.get("swarm_tool_calls", 0) or 0),
-                    int(wm_row.get("post_edit_user_turns", 0) or 0),
-                    int(wm_row.get("post_edit_approvals", 0) or 0),
-                    int(wm_row.get("post_edit_defects", 0) or 0),
-                    int(wm_row.get("post_edit_reworks", 0) or 0),
-                    int(wm_row.get("post_edit_gates", 0) or 0),
-                    wm_row.get("goldfish_verdict"),
-                    int(wm_row.get("goldfish_blockers", 0) or 0),
-                    int(wm_row.get("goldfish_majors", 0) or 0),
-                    int(wm_row.get("goldfish_minors", 0) or 0),
-                    int(wm_row.get("verify_cmds", 0) or 0),
-                    int(wm_row.get("verify_passes", 0) or 0),
-                    int(wm_row.get("verify_fails", 0) or 0),
-                    wm_row.get("first_verify_passed"),
-                ),
-            )
+            upsert_workflow_metrics(conn, cid, wm_row)
         conn.commit()
 
     if sync_children and brain_dir is not None:

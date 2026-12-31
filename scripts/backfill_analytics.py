@@ -28,10 +28,13 @@ if str(_root / "src") not in sys.path:
 
 from context_monitor.db import (  # noqa: E402
     DEFAULT_DB_PATH,
+    WORKFLOW_METRICS_UPSERT_SQL,
+    build_workflow_metrics_row,
     ensure_rollups_synced,
     get_db_connection,
     init_db,
     refresh_conversation_rollups,
+    upsert_workflow_metrics,
 )
 from context_monitor.git_correlation import correlate_all_projects  # noqa: E402
 from context_monitor.fork import extract_native_fork_info  # noqa: E402
@@ -75,6 +78,7 @@ from context_monitor.timings import (  # noqa: E402
     compute_session_timings,
 )
 from context_monitor.tools import (  # noqa: E402
+    COMMAND_ACTION_TOOLS,
     EDIT_ACTION_TOOLS,
     count_edited_lines,
     extract_tool_target_path,
@@ -650,7 +654,14 @@ def parse_conversation(
                 if not title and clean:
                     title = clean[:50] + ("..." if len(clean) > 50 else "")
 
-            elif step_type in ("EPHEMERAL_MESSAGE", "CHECKPOINT"):
+            elif step_type == "EPHEMERAL_MESSAGE":
+                activity = "Context Bar / Checkpoint"
+                tool_or_source = "System"
+                category = "System: Ephemeral Injections"
+                clean = re.sub(r"\s+", " ", content).strip()
+                detail = clean[:50] + ("..." if len(clean) > 50 else "")
+
+            elif step_type == "CHECKPOINT":
                 activity = "Context Bar / Checkpoint"
                 tool_or_source = "System"
                 category = "System: Ephemeral Injections"
@@ -662,7 +673,6 @@ def parse_conversation(
                 activity = "Background Task Output"
                 tool_or_source = "Task"
                 category = "System: Background Task Outputs"
-                pending_tool_calls = []
                 bg_completion = parse_background_task_completion(content)
                 if bg_completion is not None:
                     bg_task_id, bg_exit_code = bg_completion
@@ -706,9 +716,10 @@ def parse_conversation(
                     )
                     te_ref["exit_code"] = out_exit_code
                     te_ref["is_error"] = out_is_error
-                    bg_tid = extract_background_task_id(content)
-                    if bg_tid:
-                        pending_bg_tasks[bg_tid] = te_ref
+                    if out_exit_code is None and tool_name in COMMAND_ACTION_TOOLS:
+                        bg_tid = extract_background_task_id(content)
+                        if bg_tid:
+                            pending_bg_tasks.setdefault(bg_tid, te_ref)
 
                 if (
                     not is_inherited
@@ -2023,7 +2034,7 @@ def run_backfill(
                 # Upsert workflow metrics
                 wm_row = data.get("workflow_metrics")
                 if isinstance(wm_row, dict):
-                    _upsert_workflow_metrics(conn, conv["id"], wm_row)
+                    upsert_workflow_metrics(conn, conv["id"], wm_row)
 
                 # Insert transcript blocks
                 if data.get("parsed_blocks"):
@@ -2138,49 +2149,6 @@ def run_backfill(
     print("-" * 50 + "\n")
 
 
-def _upsert_workflow_metrics(
-    conn: sqlite3.Connection, cid: str, wm_row: dict[str, Any]
-) -> None:
-    conn.execute(
-        """
-        INSERT OR REPLACE INTO workflow_metrics (
-            conversation_id, first_repo_edit_step,
-            pre_edit_pairing_seconds, post_edit_pairing_seconds,
-            pre_edit_agent_seconds, post_edit_agent_seconds,
-            has_plan_artifact, swarm_tool_calls,
-            post_edit_user_turns, post_edit_approvals,
-            post_edit_defects, post_edit_reworks, post_edit_gates,
-            goldfish_verdict, goldfish_blockers, goldfish_majors, goldfish_minors,
-            verify_cmds, verify_passes, verify_fails, first_verify_passed
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            cid,
-            wm_row.get("first_repo_edit_step"),
-            float(wm_row.get("pre_edit_pairing_seconds", 0.0) or 0.0),
-            float(wm_row.get("post_edit_pairing_seconds", 0.0) or 0.0),
-            float(wm_row.get("pre_edit_agent_seconds", 0.0) or 0.0),
-            float(wm_row.get("post_edit_agent_seconds", 0.0) or 0.0),
-            int(wm_row.get("has_plan_artifact", 0) or 0),
-            int(wm_row.get("swarm_tool_calls", 0) or 0),
-            int(wm_row.get("post_edit_user_turns", 0) or 0),
-            int(wm_row.get("post_edit_approvals", 0) or 0),
-            int(wm_row.get("post_edit_defects", 0) or 0),
-            int(wm_row.get("post_edit_reworks", 0) or 0),
-            int(wm_row.get("post_edit_gates", 0) or 0),
-            wm_row.get("goldfish_verdict"),
-            int(wm_row.get("goldfish_blockers", 0) or 0),
-            int(wm_row.get("goldfish_majors", 0) or 0),
-            int(wm_row.get("goldfish_minors", 0) or 0),
-            int(wm_row.get("verify_cmds", 0) or 0),
-            int(wm_row.get("verify_passes", 0) or 0),
-            int(wm_row.get("verify_fails", 0) or 0),
-            wm_row.get("first_verify_passed"),
-        ),
-    )
-
-
 def _parse_tool_use_block_payload(content: str) -> tuple[str, dict[str, Any] | None]:
     if not content:
         return "", None
@@ -2216,19 +2184,6 @@ def backfill_workflow_metrics_from_db(
     verify_cmds_marked = 0
     step_batch_size = max(1, int(batch_size))
 
-    wm_insert_sql = """
-        INSERT OR REPLACE INTO workflow_metrics (
-            conversation_id, first_repo_edit_step,
-            pre_edit_pairing_seconds, post_edit_pairing_seconds,
-            pre_edit_agent_seconds, post_edit_agent_seconds,
-            has_plan_artifact, swarm_tool_calls,
-            post_edit_user_turns, post_edit_approvals,
-            post_edit_defects, post_edit_reworks, post_edit_gates,
-            goldfish_verdict, goldfish_blockers, goldfish_majors, goldfish_minors,
-            verify_cmds, verify_passes, verify_fails, first_verify_passed
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """
     te_update_sql = """
         UPDATE tool_executions
         SET call_id = ?, exit_code = ?, is_error = ?, is_verify_cmd = ?
@@ -2268,6 +2223,8 @@ def backfill_workflow_metrics_from_db(
             )
 
         tools_by_cid: dict[str, list[dict[str, Any]]] = {cid: [] for cid in cids}
+        tool_by_call_id_by_cid: dict[str, dict[str, str]] = {cid: {} for cid in cids}
+        tools_by_step_by_cid: dict[str, dict[int, set[str]]] = {cid: {} for cid in cids}
         for row in conn.execute(
             f"""
             SELECT id, conversation_id, step_index, tool_name, target_path,
@@ -2280,21 +2237,27 @@ def backfill_workflow_metrics_from_db(
             cids,
         ).fetchall():
             cid = str(row[1])
+            s_idx_te = int(row[2])
+            t_name_te = row[3] or ""
+            c_id_te = row[9]
             tools_by_cid[cid].append(
                 {
                     "id": int(row[0]),
                     "conversation_id": cid,
-                    "step_index": int(row[2]),
-                    "tool_name": row[3] or "",
+                    "step_index": s_idx_te,
+                    "tool_name": t_name_te,
                     "target_path": row[4],
                     "command_line": row[5],
                     "exit_code": row[6],
                     "is_error": int(row[7] or 0),
                     "is_inherited": int(row[8] or 0),
-                    "call_id": row[9],
+                    "call_id": c_id_te,
                     "is_verify_cmd": int(row[10] or 0),
                 }
             )
+            if c_id_te:
+                tool_by_call_id_by_cid[cid][str(c_id_te)] = t_name_te
+            tools_by_step_by_cid[cid].setdefault(s_idx_te, set()).add(t_name_te)
 
         cmd_tu_by_cid_step: dict[str, dict[int, list[tuple[str, str | None]]]] = {
             cid: {} for cid in cids
@@ -2303,7 +2266,9 @@ def backfill_workflow_metrics_from_db(
         tr_by_cid_call_id: dict[str, dict[str, list[tuple[int, str]]]] = {
             cid: {} for cid in cids
         }
-        bg_by_cid: dict[str, dict[str, int | None]] = {cid: {} for cid in cids}
+        bg_by_cid: dict[str, dict[str, list[tuple[int, int | None]]]] = {
+            cid: {} for cid in cids
+        }
         send_msgs_by_cid: dict[str, list[str]] = {cid: [] for cid in cids}
         user_blocks_by_cid: dict[str, list[tuple[int, str]]] = {cid: [] for cid in cids}
 
@@ -2337,13 +2302,27 @@ def backfill_workflow_metrics_from_db(
                             (str(call_id), norm_cmd)
                         )
                         cmd_tu_call_ids_by_cid[cid].add(str(call_id))
-                    if (
-                        (tu_name == "send_message" or "Message" in payload)
-                        and s_idx in own_step_idx_by_cid[cid]
-                    ):
-                        msg_text = extract_send_message_text(content)
-                        if msg_text and msg_text.strip():
-                            send_msgs_by_cid[cid].append(msg_text)
+                    if s_idx in own_step_idx_by_cid[cid]:
+                        is_send_msg = False
+                        if tu_name == "send_message":
+                            is_send_msg = True
+                        elif tu_name == "" and "Message" in payload:
+                            if call_id and str(call_id) in tool_by_call_id_by_cid[cid]:
+                                is_send_msg = (
+                                    tool_by_call_id_by_cid[cid][str(call_id)]
+                                    == "send_message"
+                                )
+                            elif s_idx in tools_by_step_by_cid[cid]:
+                                is_send_msg = (
+                                    "send_message" in tools_by_step_by_cid[cid][s_idx]
+                                    and "Recipient" in payload
+                                )
+                            else:
+                                is_send_msg = True
+                        if is_send_msg:
+                            msg_text = extract_send_message_text(content)
+                            if msg_text and msg_text.strip():
+                                send_msgs_by_cid[cid].append(msg_text)
             elif b_type == "tool_result" and call_id:
                 tr_by_cid_call_id[cid].setdefault(str(call_id), []).append(
                     (s_idx, content)
@@ -2352,7 +2331,7 @@ def backfill_workflow_metrics_from_db(
                 bg_comp = parse_background_task_completion(content)
                 if bg_comp is not None:
                     bg_tid, bg_code = bg_comp
-                    bg_by_cid[cid][bg_tid] = bg_code
+                    bg_by_cid[cid].setdefault(bg_tid, []).append((s_idx, bg_code))
             elif b_type == "user" and s_idx in own_step_idx_by_cid[cid]:
                 user_blocks_by_cid[cid].append((s_idx, content))
 
@@ -2376,6 +2355,13 @@ def backfill_workflow_metrics_from_db(
             bg_map = bg_by_cid[cid]
 
             step_cmd_ordinal: dict[int, int] = {}
+            used_call_ids: set[str] = {
+                str(t["call_id"])
+                for t in conv_tools
+                if t["tool_name"] == "run_command"
+                and t["call_id"]
+                and str(t["call_id"]) in cmd_tu_call_ids
+            }
             for te in conv_tools:
                 if te["tool_name"] != "run_command":
                     continue
@@ -2392,32 +2378,55 @@ def backfill_workflow_metrics_from_db(
                 elif tu_candidates:
                     ord_idx = step_cmd_ordinal.get(s_idx, 0)
                     step_cmd_ordinal[s_idx] = ord_idx + 1
-                    if ord_idx < len(tu_candidates):
-                        matched_call_id = tu_candidates[ord_idx][0]
                     if te["command_line"]:
                         for cand_cid, cand_cmd in tu_candidates:
-                            if cand_cmd == te["command_line"]:
+                            if (
+                                cand_cmd == te["command_line"]
+                                and cand_cid not in used_call_ids
+                            ):
                                 matched_call_id = cand_cid
                                 break
+                    if (
+                        matched_call_id is None
+                        and ord_idx < len(tu_candidates)
+                        and tu_candidates[ord_idx][0] not in used_call_ids
+                    ):
+                        matched_call_id = tu_candidates[ord_idx][0]
+                    if matched_call_id is None:
+                        for cand_cid, _ in tu_candidates:
+                            if cand_cid not in used_call_ids:
+                                matched_call_id = cand_cid
+                                break
+                    if matched_call_id is not None:
+                        used_call_ids.add(matched_call_id)
                 if matched_call_id and not new_call_id:
                     new_call_id = matched_call_id
 
                 if matched_call_id:
                     tr_candidates = tr_by_call_id.get(matched_call_id, [])
-                    tr_content = next(
-                        (c for tr_s, c in tr_candidates if tr_s > s_idx),
+                    tr_match = next(
+                        ((tr_s, c) for tr_s, c in tr_candidates if tr_s > s_idx),
                         None,
                     )
-                    if tr_content is not None:
+                    if tr_match is not None:
+                        tr_s, tr_content = tr_match
                         out_code, out_err = parse_tool_result_outcome(
                             "run_command", tr_content
                         )
                         if out_code is None:
                             bg_tid = extract_background_task_id(tr_content)
                             if bg_tid and bg_tid in bg_map:
-                                bg_code = bg_map[bg_tid]
-                                out_code = bg_code
-                                out_err = 1 if bg_code not in (None, 0) else 0
+                                bg_match = next(
+                                    (
+                                        bg_code
+                                        for bg_s, bg_code in bg_map[bg_tid]
+                                        if bg_s > tr_s
+                                    ),
+                                    None,
+                                )
+                                if bg_match is not None:
+                                    out_code = bg_match
+                                    out_err = 1 if bg_match not in (None, 0) else 0
                         new_exit_code = out_code
                         new_is_error = out_err
 
@@ -2509,28 +2518,30 @@ def backfill_workflow_metrics_from_db(
                 goldfish_minors = gv.minors
 
             wm_rows.append(
-                (
+                build_workflow_metrics_row(
                     cid,
-                    first_repo_edit_step,
-                    float(pre_edit_pair),
-                    float(post_edit_pair),
-                    float(pre_edit_agent),
-                    float(post_edit_agent),
-                    has_plan_artifact,
-                    swarm_tool_calls,
-                    post_edit_user_turns,
-                    post_edit_approvals,
-                    post_edit_defects,
-                    post_edit_reworks,
-                    post_edit_gates,
-                    goldfish_verdict_name,
-                    goldfish_blockers,
-                    goldfish_majors,
-                    goldfish_minors,
-                    verify_cmds,
-                    verify_passes,
-                    verify_fails,
-                    first_verify_passed,
+                    {
+                        "first_repo_edit_step": first_repo_edit_step,
+                        "pre_edit_pairing_seconds": pre_edit_pair,
+                        "post_edit_pairing_seconds": post_edit_pair,
+                        "pre_edit_agent_seconds": pre_edit_agent,
+                        "post_edit_agent_seconds": post_edit_agent,
+                        "has_plan_artifact": has_plan_artifact,
+                        "swarm_tool_calls": swarm_tool_calls,
+                        "post_edit_user_turns": post_edit_user_turns,
+                        "post_edit_approvals": post_edit_approvals,
+                        "post_edit_defects": post_edit_defects,
+                        "post_edit_reworks": post_edit_reworks,
+                        "post_edit_gates": post_edit_gates,
+                        "goldfish_verdict": goldfish_verdict_name,
+                        "goldfish_blockers": goldfish_blockers,
+                        "goldfish_majors": goldfish_majors,
+                        "goldfish_minors": goldfish_minors,
+                        "verify_cmds": verify_cmds,
+                        "verify_passes": verify_passes,
+                        "verify_fails": verify_fails,
+                        "first_verify_passed": first_verify_passed,
+                    },
                 )
             )
 
@@ -2538,7 +2549,7 @@ def backfill_workflow_metrics_from_db(
             conn.executemany(te_update_sql, te_updates)
             tools_updated += len(te_updates)
         if wm_rows:
-            conn.executemany(wm_insert_sql, wm_rows)
+            conn.executemany(WORKFLOW_METRICS_UPSERT_SQL, wm_rows)
             conversations_updated += len(wm_rows)
         conn.commit()
 
@@ -2621,8 +2632,16 @@ if __name__ == "__main__":
     target_db = Path(args.db_path) if args.db_path else DEFAULT_DB_PATH
     init_db(target_db)
 
+    has_backfill_flags = bool(
+        args.force
+        or args.missing_only
+        or args.since
+        or args.conversation_id
+        or args.include_children
+        or args.recalibrate_quota
+    )
     run_full = (not args.workflow_roi_only and not args.correlate_git) or (
-        args.correlate_git and args.force and not args.workflow_roi_only
+        args.correlate_git and has_backfill_flags and not args.workflow_roi_only
     )
     if run_full:
         run_backfill(

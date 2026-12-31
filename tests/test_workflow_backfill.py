@@ -692,3 +692,283 @@ def test_correlate_git_standalone_cli(tmp_path: Path) -> None:
             ).fetchall()
         }
         assert "git_session_correlations" in tables
+
+
+def test_parse_conversation_preserves_pending_tool_calls_and_guards_bg_tasks(
+    tmp_path: Path,
+) -> None:
+    cid = "eeee5555-5555-4555-8555-555555555555"
+    task_id = f"{cid}/task-2"
+    _write_transcript(
+        tmp_path,
+        cid,
+        [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "source": "user",
+                "created_at": "2026-12-20T10:00:00Z",
+                "content": "<USER_REQUEST>Run tools</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "assistant",
+                "created_at": "2026-12-20T10:00:05Z",
+                "content": "",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "pytest slow/"}},
+                    {"name": "manage_task", "args": {"Action": "status", "TaskId": task_id}},
+                ],
+            },
+            {
+                "step_index": 2,
+                "type": "EPHEMERAL_MESSAGE",
+                "source": "system",
+                "created_at": "2026-12-20T10:00:06Z",
+                "content": "Context: 4.2%",
+            },
+            {
+                "step_index": 3,
+                "type": "SYSTEM_MESSAGE",
+                "source": "system",
+                "created_at": "2026-12-20T10:00:07Z",
+                "content": "[Message] sender=other content=hi",
+            },
+            {
+                "step_index": 4,
+                "type": "GENERIC",
+                "source": "tool",
+                "created_at": "2026-12-20T10:00:08Z",
+                "content": f"Tool is running as a background task with task id: {task_id}",
+            },
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "source": "tool",
+                "created_at": "2026-12-20T10:00:09Z",
+                "content": f"Tool is running as a background task with task id: {task_id}",
+            },
+            {
+                "step_index": 6,
+                "type": "SYSTEM_MESSAGE",
+                "source": "system",
+                "created_at": "2026-12-20T10:00:20Z",
+                "content": f'Task id "{task_id}" finished with result:\nCommand exited with code 3.',
+            },
+        ],
+    )
+    parsed = backfill_analytics.parse_conversation(tmp_path / cid)
+    assert parsed is not None
+    by_call = {t["call_id"]: t for t in parsed["tool_executions"]}
+    assert by_call["1_0"]["exit_code"] == 3
+    assert by_call["1_0"]["is_error"] == 1
+    assert by_call["1_1"]["exit_code"] is None
+
+
+def test_backfill_workflow_metrics_duplicate_cmds_bg_order_and_non_send_message(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "analytics.db"
+    init_db(db_file)
+    root_cid = "ffff1111-1111-4111-8111-111111111111"
+    gf_cid = "ffff2222-2222-4222-8222-222222222222"
+    bg_tid = f"{root_cid}/task-42"
+
+    root_steps = [
+        {
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-20T10:00:00Z",
+            "content": "<USER_REQUEST>Run tests</USER_REQUEST>",
+        },
+        # Earlier reused bg_tid completion BEFORE tool_result at step 8
+        {
+            "step_index": 1,
+            "type": "SYSTEM_MESSAGE",
+            "created_at": "2026-12-20T10:00:05Z",
+            "content": f'Task id "{bg_tid}" finished with result:\nCommand exited with code 1.',
+        },
+        # Duplicate identical run_command calls in step 5
+        {
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:10Z",
+            "content": "",
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "pytest"}},
+                {"name": "run_command", "args": {"CommandLine": "pytest"}},
+                {"name": "run_command", "args": {"CommandLine": "pytest slow/"}},
+            ],
+        },
+        {
+            "step_index": 6,
+            "type": "GENERIC",
+            "created_at": "2026-12-20T10:00:11Z",
+            "content": "Command exited with code 0.",
+        },
+        {
+            "step_index": 7,
+            "type": "GENERIC",
+            "created_at": "2026-12-20T10:00:12Z",
+            "content": "Command exited with code 1.",
+        },
+        {
+            "step_index": 8,
+            "type": "GENERIC",
+            "created_at": "2026-12-20T10:00:13Z",
+            "content": f"Tool is running as a background task with task id: {bg_tid}",
+        },
+        # Later completion AFTER step 8 with exit code 0
+        {
+            "step_index": 9,
+            "type": "SYSTEM_MESSAGE",
+            "created_at": "2026-12-20T10:00:30Z",
+            "content": f'Task id "{bg_tid}" finished with result:\nCommand exited with code 0.',
+        },
+    ]
+
+    gf_steps = [
+        {
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:10Z",
+            "content": "",
+            "tool_calls": [
+                {
+                    "name": "post_message",
+                    "args": {
+                        "Message": "## Findings\n- **[Blocker]** fake blocker from post_message",
+                    },
+                }
+            ],
+        }
+    ]
+
+    parser = BlockParser()
+    with get_db_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversations (id, title, created_at, updated_at, root_id, depth)
+            VALUES (?, 'Root', '2026-12-20T10:00:00Z', '2026-12-20T10:00:30Z', ?, 0)
+            """,
+            (root_cid, root_cid),
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (id, title, created_at, updated_at, parent_id, root_id, depth, subagent_type)
+            VALUES (?, 'GF', '2026-12-20T10:00:10Z', '2026-12-20T10:00:12Z', ?, ?, 1, 'codebase-reality-goldfish')
+            """,
+            (gf_cid, root_cid, root_cid),
+        )
+        for s in root_steps:
+            conn.execute(
+                """
+                INSERT INTO steps (conversation_id, step_index, created_at, step_type, characters, est_tokens, thinking_tokens, is_inherited)
+                VALUES (?, ?, ?, ?, 100, 26, 0, 0)
+                """,
+                (root_cid, s["step_index"], s["created_at"], s["type"]),
+            )
+            for b in parser.parse_step(s, s["step_index"]):
+                conn.execute(
+                    """
+                    INSERT INTO transcript_blocks (conversation_id, step_index, block_type, content, block_hash, call_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (root_cid, b.step_index, b.kind.value, format_block_storage_content(b), b.hash, b.call_id),
+                )
+        for s in gf_steps:
+            conn.execute(
+                """
+                INSERT INTO steps (conversation_id, step_index, created_at, step_type, characters, est_tokens, thinking_tokens, is_inherited)
+                VALUES (?, ?, ?, ?, 80, 20, 0, 0)
+                """,
+                (gf_cid, s["step_index"], s["created_at"], s["type"]),
+            )
+            for b in parser.parse_step(s, s["step_index"]):
+                conn.execute(
+                    """
+                    INSERT INTO transcript_blocks (conversation_id, step_index, block_type, content, block_hash, call_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (gf_cid, b.step_index, b.kind.value, format_block_storage_content(b), b.hash, b.call_id),
+                )
+
+        conn.executemany(
+            """
+            INSERT INTO tool_executions (conversation_id, step_index, tool_name, target_path, command_line, exit_code, is_error, is_inherited, call_id, is_verify_cmd)
+            VALUES (?, ?, ?, ?, ?, NULL, 0, 0, NULL, 0)
+            """,
+            [
+                (root_cid, 5, "run_command", None, "pytest"),
+                (root_cid, 5, "run_command", None, "pytest"),
+                (root_cid, 5, "run_command", None, "pytest slow/"),
+                (gf_cid, 0, "post_message", None, None),
+            ],
+        )
+        conn.commit()
+
+        backfill_analytics.backfill_workflow_metrics_from_db(conn)
+        tools = {t["call_id"]: t for t in _fetch_tool_execs(conn, root_cid)}
+        assert tools["5_0"]["exit_code"] == 0
+        assert tools["5_0"]["is_error"] == 0
+        assert tools["5_1"]["exit_code"] == 1
+        assert tools["5_1"]["is_error"] == 1
+        # Must pick step 9 completion (exit_code=0), NOT step 1 completion (exit_code=1)
+        assert tools["5_2"]["exit_code"] == 0
+        assert tools["5_2"]["is_error"] == 0
+
+        # post_message must NOT be mistaken for send_message Goldfish verdict
+        gf_wm = _fetch_workflow_metrics(conn, gf_cid)
+        assert gf_wm is not None
+        assert gf_wm["goldfish_verdict"] == "aborted"
+        assert gf_wm["goldfish_blockers"] == 0
+
+
+def test_correlate_git_with_missing_only_runs_full_backfill(tmp_path: Path) -> None:
+    import os
+
+    db_file = tmp_path / "analytics.db"
+    (tmp_path / ".gemini" / "antigravity" / "brain").mkdir(parents=True)
+    script_path = Path(backfill_analytics.__file__)
+    env = {**os.environ, "HOME": str(tmp_path)}
+    # Run with --correlate-git --missing-only: must invoke run_backfill (which prints the backfill header)
+    # as well as correlate_all_projects (which prints "Git correlation complete:").
+    proc_both = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--correlate-git",
+            "--missing-only",
+            "--db-path",
+            str(db_file),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc_both.returncode == 0, proc_both.stderr
+    assert "Git correlation complete:" in proc_both.stdout
+    assert "Database Location" in proc_both.stdout
+
+    # Standalone --correlate-git --git-days 90 must still skip run_backfill.
+    proc_git_only = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--correlate-git",
+            "--git-days",
+            "90",
+            "--db-path",
+            str(db_file),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc_git_only.returncode == 0, proc_git_only.stderr
+    assert "Git correlation complete:" in proc_git_only.stdout
+    assert "Database Location" not in proc_git_only.stdout
+
